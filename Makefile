@@ -15,7 +15,7 @@ test:
 	go test ./...
 
 lint:
-	go vet ./...
+	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else echo "golangci-lint not found; falling back to go vet (CI runs golangci-lint, see docs/adr/0005-ci-pinning-and-scope.md)"; go vet ./...; fi
 
 up:
 	@echo "make up is not yet implemented: the local stack arrives in T0.3 (deploy/compose) and the mock Decider in T0.5. See docs/adr/0002-stubbed-up-down-e2e.md"

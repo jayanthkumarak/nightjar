@@ -27,6 +27,17 @@ make test
 On a clean checkout these should pass on macOS. Linux is checked
 by CI from T0.2 onward. There is no CI yet.
 
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull
+request and on pushes to `main`: golangci-lint, eslint for the
+console, `make test`, govulncheck, and per-service image builds
+scanned with Trivy (gated on critical fixes) with a Syft SBOM
+artifact each. On `main` only, images are also pushed to GHCR
+(`ghcr.io/jayanthkumarak/nightjar-<service>:<commit-sha>`).
+See `docs/adr/0004-dockerfile-builder-toolchain.md` and
+`docs/adr/0005-ci-pinning-and-scope.md`.
+
 ## Layout
 
 - `cmd/` — one Go entrypoint per service, from the spec appendix.
