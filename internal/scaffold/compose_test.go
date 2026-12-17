@@ -41,6 +41,9 @@ func TestComposeStackServicesAndImages(t *testing.T) {
 	if !strings.Contains(compose, `"silo", "healthcheck", "ready"`) {
 		t.Error("minio (Silo) service should use the upstream silo healthcheck probe")
 	}
+	if !strings.Contains(compose, "clickhouse-client") {
+		t.Error("clickhouse service should probe with clickhouse-client (the alpine image has no working wget probe; CI run 50187152543)")
+	}
 }
 
 func TestComposeHostPorts(t *testing.T) {

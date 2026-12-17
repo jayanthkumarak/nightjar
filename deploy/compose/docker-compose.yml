@@ -67,7 +67,7 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping"]
+      test: ["CMD-SHELL", "clickhouse-client --user nightjar --password nightjar --query 'SELECT 1'"]
       interval: 5s
       timeout: 3s
       retries: 20
