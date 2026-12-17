@@ -15,3 +15,11 @@ ci:
   builder_image: golang:1.27.5-bookworm
   runtime_image: gcr.io/distroless/static-debian13:nonroot
   golangci_lint: v2.16.0
+local_stack:
+  # T0.3 compose images, exact tags verified 2026-12-17 (ADR 0006).
+  redpanda: redpandadata/redpanda:v26.1.22
+  postgres: postgres:16-alpine
+  clickhouse: clickhouse/clickhouse-server:26.9.59-alpine
+  minio: docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+  redis: redis:7-alpine
+  mailpit: axllent/mailpit:v1.34.1

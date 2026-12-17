@@ -18,13 +18,11 @@ lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else echo "golangci-lint not found; falling back to go vet (CI runs golangci-lint, see docs/adr/0005-ci-pinning-and-scope.md)"; go vet ./...; fi
 
 up:
-	@echo "make up is not yet implemented: the local stack arrives in T0.3 (deploy/compose) and the mock Decider in T0.5. See docs/adr/0002-stubbed-up-down-e2e.md"
-	@exit 1
+	docker compose -f deploy/compose/docker-compose.yml up -d --wait --wait-timeout 90
 
 down:
-	@echo "make down is not yet implemented: it will remove the T0.3 local stack volumes. See docs/adr/0002-stubbed-up-down-e2e.md"
-	@exit 1
+	docker compose -f deploy/compose/docker-compose.yml down -v
 
 e2e:
-	@echo "make e2e is not yet implemented: it needs the T0.3 local stack, the T0.5 mock Decider, and the Phase 1/2 pipeline. See docs/adr/0002-stubbed-up-down-e2e.md"
+	@echo "make e2e is not yet implemented: the T0.3 local stack is wired (make up), but e2e still needs the T0.5 mock Decider and the Phase 1/2 pipeline. See docs/adr/0002-stubbed-up-down-e2e.md"
 	@exit 1

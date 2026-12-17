@@ -3,15 +3,16 @@
 AI agent log anomaly detection platform. See `docs/PRODUCT_SPEC.md`
 for the full product spec. Do not edit that file without being asked.
 
-## Status (T0.1)
+## Status
 
-This is a scaffold only. The layout from the spec exists. The Go
-command and internal packages are placeholders with empty `main`
-functions. Nothing runs yet.
+T0.1 (scaffold) and T0.2 (CI) are merged. The Go command and
+internal packages are still placeholders with empty `main`
+functions; nothing of the product runs yet.
 
-`make up`, `make down` and `make e2e` are stubs. They say so and
-exit non-zero. The local stack arrives in T0.3. The mock Decider
-arrives in T0.5. See `docs/adr/0002-stubbed-up-down-e2e.md`.
+`make up` starts the local dev stack (T0.3, see below).
+`make down` stops it and removes volumes. `make e2e` is still a
+stub: it needs the T0.5 mock Decider and the Phase 1/2 pipeline.
+See `docs/adr/0002-stubbed-up-down-e2e.md`.
 
 ## Build and test
 
@@ -25,7 +26,7 @@ make test
 ```
 
 On a clean checkout these should pass on macOS. Linux is checked
-by CI from T0.2 onward. There is no CI yet.
+by CI (see below).
 
 ## CI
 
@@ -44,15 +45,16 @@ See `docs/adr/0004-dockerfile-builder-toolchain.md` and
 - `internal/` — shared Go packages. Each is a placeholder for now.
 - `console/` — React app placeholder, wired as a pnpm workspace.
   The real app scaffold arrives in Phase 3.
-- `api/`, `migrations/`, `policy/`, `deploy/`, `tools/`,
+- `deploy/compose/` — local dev stack (`make up` / `make down`, T0.3).
+- `api/`, `migrations/`, `policy/`, `tools/`,
   `testdata/`, `eval/` — empty directories for their tasks.
 - `docs/adr/` — architecture decision records for deviations.
 
 ## Repository state
 
-Remote: `github.com/jayanthkumarak/nightjar`. T0.1 work is on
-branch `t0.1-monorepo-scaffold` for PR review. See
-`docs/adr/0001-local-repo-before-remote.md`.
+Remote: `github.com/jayanthkumarak/nightjar` (private).
+`main` carries merged PR #1 (T0.1) and PR #2 (T0.2); git history
+is the work record. See `docs/adr/` for decisions.
 
 Pinned upstream versions (Numbat, Gleaner, Guardian model,
 tokenizer) will live in `versions.yaml`. Values are filled in
