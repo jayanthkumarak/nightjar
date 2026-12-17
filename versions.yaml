@@ -1,0 +1,11 @@
+# Pinned upstream versions (spec: Conventions).
+# A null value means: not pinned yet. The task that first uses the
+# component pins it here after reading the upstream source/docs.
+# CI must fail if any service uses a different value (from T0.2).
+
+numbat: null        # pin in T1.2 / Phase 4, after reading upstream
+gleaner: null       # pin the commit in T2.2, after reading upstream
+guardian:
+  model: guardian-1-decider   # spec, Component grounding (confirm before Phase 1)
+  tokenizer: null   # pin file + SHA-256 in T2.2
+tokenizer: null     # SHA-256 pin for the tokenizer file, set in T2.2
