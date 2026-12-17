@@ -9,3 +9,9 @@ guardian:
   model: guardian-1-decider   # spec, Component grounding (confirm before Phase 1)
   tokenizer: null   # pin file + SHA-256 in T2.2
 tokenizer: null     # SHA-256 pin for the tokenizer file, set in T2.2
+ci:
+  # T0.2 image bases. The Dockerfile defaults must match these values;
+  # go.mod's Go floor stays 1.23 (see ADR 0004).
+  builder_image: golang:1.27.5-bookworm
+  runtime_image: gcr.io/distroless/static-debian13:nonroot
+  golangci_lint: v2.16.0
