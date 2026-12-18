@@ -121,13 +121,13 @@ jobs:
           OWNER="host=localhost user=nightjar password=nightjar dbname=nightjar"
           APP="host=localhost user=nightjar_app password=nightjar-app-dev dbname=nightjar"
           docker run --rm --network host postgres:16-alpine psql "$OWNER" -v ON_ERROR_STOP=1 -c "INSERT INTO tenants (id, name) VALUES ('tenant-a', 'A'), ('tenant-b', 'B')" -c "INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-1', 'LAPTOP-1')"
-          UNSET=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SELECT count(*) FROM devices")
+          UNSET=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
           echo "devices visible with app.tenant_id unset: $UNSET"
           test "$UNSET" = "0"
-          WRONG=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SET app.tenant_id = 'tenant-b'; SELECT count(*) FROM devices")
+          WRONG=$(docker run --rm --network host -e PGOPTIONS="-c app.tenant_id=tenant-b" postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
           echo "devices visible as tenant-b: $WRONG"
           test "$WRONG" = "0"
-          RIGHT=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SET app.tenant_id = 'tenant-a'; SELECT count(*) FROM devices")
+          RIGHT=$(docker run --rm --network host -e PGOPTIONS="-c app.tenant_id=tenant-a" postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
           echo "devices visible as tenant-a: $RIGHT"
           test "$RIGHT" = "1"
           if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "SET app.tenant_id = 'tenant-b'; INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-2', 'LAPTOP-2')"; then
