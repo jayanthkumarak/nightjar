@@ -1,7 +1,6 @@
 -- +goose NO TRANSACTION
 -- +goose Up
 CREATE TABLE IF NOT EXISTS nightjar.decider_scores (
-    tenant_id String,
     ts DateTime64(3, 'UTC'),
     event_id String,
     origin LowCardinality(String),
@@ -14,7 +13,7 @@ CREATE TABLE IF NOT EXISTS nightjar.decider_scores (
     output_tokens UInt64
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
-ORDER BY (tenant_id, ts, event_id)
+ORDER BY (ts, event_id)
 TTL ts + INTERVAL 180 DAY;
 
 -- +goose Down

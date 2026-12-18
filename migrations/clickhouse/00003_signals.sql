@@ -1,7 +1,6 @@
 -- +goose NO TRANSACTION
 -- +goose Up
 CREATE TABLE IF NOT EXISTS nightjar.signals (
-    tenant_id String,
     session_key String,
     ts DateTime64(3, 'UTC'),
     signal_id String,
@@ -12,7 +11,7 @@ CREATE TABLE IF NOT EXISTS nightjar.signals (
     severity LowCardinality(String)
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
-ORDER BY (tenant_id, session_key, ts)
+ORDER BY (session_key, ts)
 TTL ts + INTERVAL 180 DAY;
 
 -- +goose Down

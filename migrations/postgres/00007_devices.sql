@@ -1,6 +1,5 @@
 -- +goose Up
 CREATE TABLE devices (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id),
     id TEXT NOT NULL,
     group_id TEXT,
     hostname TEXT,
@@ -15,16 +14,10 @@ CREATE TABLE devices (
     last_seen_at TIMESTAMPTZ,
     health TEXT CHECK (health IN ('ok', 'degraded', 'stale', 'offline')),
     revoked_at TIMESTAMPTZ,
-    PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, group_id) REFERENCES device_groups(tenant_id, id)
+    PRIMARY KEY (id),
+    FOREIGN KEY (group_id) REFERENCES device_groups(id)
 );
 
-ALTER TABLE devices ENABLE ROW LEVEL SECURITY;
-ALTER TABLE devices FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON devices
-    FOR ALL TO nightjar_app
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 GRANT SELECT, INSERT, UPDATE, DELETE ON devices TO nightjar_app;
 
 -- +goose Down

@@ -48,7 +48,7 @@ func TestScaffoldLayoutExists(t *testing.T) {
 		"cmd/decider-gateway", "cmd/screen-worker", "cmd/correlator",
 		"cmd/investigation-worker", "cmd/sentinel-connector",
 		"cmd/batch-scheduler", "cmd/notifier", "cmd/api-server",
-		"internal/auth", "internal/hmac", "internal/tenancy",
+		"internal/auth", "internal/hmac",
 		"internal/kafka", "internal/pg", "internal/ch", "internal/s3",
 		"internal/schema", "internal/verdict", "internal/redact",
 		"internal/telemetry", "internal/scaffold",

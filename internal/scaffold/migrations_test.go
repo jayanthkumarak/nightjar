@@ -10,29 +10,18 @@ import (
 
 // T0.4 Accept: migrations with goose for PostgreSQL and versioned SQL
 // for ClickHouse, covering every table in Data model; migrate up and
-// down cleanly; RLS policies present on every tenant table.
-// Decisions (ADR 0007): child tables carry tenant_id + RLS (19 tenant
-// tables); ClickHouse uses the goose driver (NO TRANSACTION); the
-// spec's ClickHouse `usage` table is deferred (no detail anywhere).
+// down cleanly; nightjar_app least-privilege grants applied.
+// Tenancy was removed completely after T0.4 (ADR 0013): no
+// tenant_id columns, no RLS; append-only audit_log is enforced by
+// grants (SELECT/INSERT only), verified here and live in CI.
 
 var pgTables = []string{
-	"tenants", "users", "policies", "device_groups", "memberships",
+	"deployment_settings", "users", "policies", "device_groups",
 	"api_keys", "sso_configs", "devices", "device_users",
 	"enrollment_tokens", "connectors", "connector_cursors",
 	"batch_jobs", "batch_chunks", "investigations", "alerts",
 	"alert_activity", "suppressions", "notification_channels",
 	"audit_log", "usage_daily", "releases",
-}
-
-// Tenant-owned tables: RLS required. Includes the four child tables
-// (device_users, connector_cursors, batch_chunks, alert_activity)
-// which gained a tenant_id column by decision (ADR 0007).
-var tenantTables = []string{
-	"memberships", "api_keys", "sso_configs", "device_groups",
-	"enrollment_tokens", "devices", "device_users", "policies",
-	"connectors", "connector_cursors", "batch_jobs", "batch_chunks",
-	"investigations", "alerts", "alert_activity", "suppressions",
-	"notification_channels", "audit_log", "usage_daily",
 }
 
 var chTables = []string{
@@ -94,48 +83,46 @@ func TestPostgresMigrationsCoverEveryTable(t *testing.T) {
 	}
 }
 
-func TestRLSOnEveryTenantTable(t *testing.T) {
+func TestNightjarAppGrantsAndNoRLS(t *testing.T) {
 	root := repoRoot(t)
 	dir := filepath.Join(root, "migrations/postgres")
-	isTenant := map[string]bool{}
-	for _, table := range tenantTables {
-		isTenant[table] = true
-	}
 
 	for _, table := range pgTables {
 		_, content := migrationFile(t, dir, table)
-		if isTenant[table] {
-			for _, want := range []string{
-				"ENABLE ROW LEVEL SECURITY",
-				"FORCE ROW LEVEL SECURITY",
-				"CREATE POLICY",
-				"current_setting('app.tenant_id', true)",
-				"WITH CHECK",
-			} {
-				if !strings.Contains(content, want) {
-					t.Errorf("%s: tenant table missing %q", table, want)
-				}
+		if !strings.Contains(content, "TO nightjar_app") {
+			t.Errorf("%s: missing nightjar_app grant", table)
+		}
+		for _, banned := range []string{
+			"tenant_id", "ROW LEVEL SECURITY", "CREATE POLICY",
+			"current_setting('app.tenant_id'",
+		} {
+			if strings.Contains(content, banned) {
+				t.Errorf("%s: tenancy/RLS remnant %q found (ADR 0013)", table, banned)
 			}
-		} else if strings.Contains(content, "CREATE POLICY") {
-			t.Errorf("%s: global table should not carry a tenant RLS policy", table)
 		}
 	}
 
-	// audit_log is append-only: SELECT/INSERT policies only, no FOR ALL.
+	// audit_log stays append-only through grants alone: SELECT/INSERT
+	// only for nightjar_app, never UPDATE/DELETE.
 	_, audit := migrationFile(t, dir, "audit_log")
-	if !strings.Contains(audit, "FOR SELECT") || !strings.Contains(audit, "FOR INSERT") {
-		t.Error("audit_log: expected FOR SELECT and FOR INSERT policies (append-only)")
+	if !strings.Contains(audit, "GRANT SELECT, INSERT ON audit_log TO nightjar_app") {
+		t.Error("audit_log: expected SELECT/INSERT-only grant to nightjar_app")
 	}
-	if strings.Contains(audit, "FOR ALL") {
-		t.Error("audit_log: FOR ALL policy would allow UPDATE/DELETE")
+	if strings.Contains(audit, "UPDATE") && strings.Contains(audit, "GRANT") && strings.Contains(audit, "INSERT, UPDATE") {
+		t.Error("audit_log: UPDATE grant would break append-only immutability")
 	}
 
-	// Child tables gained tenant_id as first column (decision, ADR 0007).
-	for _, table := range []string{"device_users", "connector_cursors", "batch_chunks", "alert_activity"} {
-		_, content := migrationFile(t, dir, table)
-		if !strings.Contains(content, "tenant_id TEXT NOT NULL") {
-			t.Errorf("%s: expected tenant_id TEXT NOT NULL column", table)
-		}
+	// deployment_settings is the singleton row; nightjar_app may
+	// insert/update it (PATCH /settings) but never delete it.
+	_, settings := migrationFile(t, dir, "deployment_settings")
+	if !strings.Contains(settings, "CHECK (id = 'default')") {
+		t.Error("deployment_settings: expected singleton CHECK (id = 'default')")
+	}
+	if !strings.Contains(settings, "GRANT SELECT, INSERT, UPDATE ON deployment_settings TO nightjar_app") {
+		t.Error("deployment_settings: expected SELECT/INSERT/UPDATE grant")
+	}
+	if strings.Contains(settings, "DELETE ON deployment_settings") {
+		t.Error("deployment_settings: DELETE grant must not be granted")
 	}
 }
 
@@ -179,6 +166,8 @@ func TestGoosePinnedAndCIMigrationJob(t *testing.T) {
 		"GOTOOLCHAIN: auto",
 		"down-to 0",
 		"nightjar_app",
+		"zero RLS tables",
+		"deployment_settings",
 		"migrations/clickhouse",
 	} {
 		if !strings.Contains(wf, want) {
