@@ -3,26 +3,70 @@
 AI agent log anomaly detection platform. See `docs/PRODUCT_SPEC.md`
 for the full product spec. Do not edit that file without being asked.
 
+## Quickstart
+
+This is the Gate 0 path: clone to a running local stack, in order.
+
+Prerequisites:
+
+- Git.
+- Go 1.26 or newer (`go.mod` floor; needed to build and test).
+- Docker with Compose v2 (`docker compose version` works). Needed
+  for the local stack and migrations. First `make up` pulls images
+  and can take a few minutes; after that, bring-up is under a minute.
+- Optional, only for console work: Node 24+ and pnpm 12.15.0
+  (`npm install --global pnpm@12.15.0`, matching `packageManager`).
+
+```sh
+git clone https://github.com/jayanthkumarak/nightjar.git
+cd nightjar
+make up
+```
+
+`make up` starts six services and waits until all are healthy
+(90s budget after images are pulled). Verify with:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml ps
+make test   # Go tests; no Docker needed
+make down   # stop the stack and remove its volumes
+```
+
+Host ports in the local stack:
+
+| Service | Host port(s) | Notes |
+| --- | --- | --- |
+| Redpanda (Kafka API) | 9092 | Host clients dial `localhost:9092`; inside compose use `redpanda:9092` |
+| PostgreSQL 16 | 5432 | user/password/db `nightjar` (local only) |
+| ClickHouse | 8123 (HTTP), 9000 (native) | user/password `nightjar` (local only) |
+| Object storage (Silo, MinIO-compatible) | 9100 (API), 9101 (console) | user `nightjar` (local only) |
+| Redis | 6379 | |
+| Mailpit | 1025 (SMTP), 8025 (UI) | fake mail server for local testing |
+
 ## Status
 
-T0.1 (scaffold) and T0.2 (CI) are merged. The Go command and
-internal packages are still placeholders with empty `main`
-functions; nothing of the product runs yet.
+Phase 0 is complete: T0.1–T0.7 merged as PRs #1–#7 (scaffold, CI,
+local stack, database migrations + RLS, mock Decider, fixture
+corpus, OpenAPI skeleton). Most product services in `cmd/` are still
+placeholders; the real pieces so far are the compose stack, the
+migrations, `tools/mock-decider` + `tools/fixturegen`, and the API
+skeleton server in `cmd/api-server` (fixture identity/tenant data
+until Phase 3 auth). `make e2e` is still a stub: it needs the
+Phase 1/2 pipeline (see `docs/adr/0002-stubbed-up-down-e2e.md`).
 
-`make up` starts the local dev stack (T0.3, see below).
-`make down` stops it and removes volumes. `make e2e` is still a
-stub: it needs the T0.5 mock Decider and the Phase 1/2 pipeline.
-See `docs/adr/0002-stubbed-up-down-e2e.md`.
+Branch protection on `main` is waived, not enabled: repository
+rulesets on this private repo require GitHub Pro (API returned 403
+on 2026-12-17). See `docs/adr/0011-branch-protection-waived-plan-gated.md`.
+CI therefore runs on every PR but does not block merges by itself;
+check `gh pr checks` is fully green before merging.
 
 ## Build and test
-
-You need Go 1.23 or newer. Node and pnpm are only needed later,
-for the console.
 
 ```sh
 make build
 make lint
 make test
+make generate   # regenerate API bindings from api/openapi.yaml
 ```
 
 On a clean checkout these should pass on macOS. Linux is checked
@@ -31,15 +75,19 @@ by CI (see below).
 ## CI
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull
-request and on pushes to `main`: golangci-lint, eslint for the
-console, `make test`, govulncheck, and per-service image builds
+request and on pushes to `main`: golangci-lint, eslint + TypeScript
+check for the console, `make test` (including generated-binding
+drift checks for Go and TypeScript), govulncheck, the container
+`local-stack` and `migrations` jobs, a `mock-decider-e2e` job that
+builds pinned Gleaner and proves the screen-shaped task end to end
+against the mock Decider over HTTPS, and per-service image builds
 scanned with Trivy (gated on critical fixes) with a Syft SBOM
-artifact each. A `mock-decider-e2e` job builds pinned Gleaner and
-proves the screen-shaped task end to end against the mock Decider
-(`tools/mock-decider/`) over HTTPS. On `main` only, images are also pushed to GHCR
+artifact each. On `main` only, images are also pushed to GHCR
 (`ghcr.io/jayanthkumarak/nightjar-<service>:<commit-sha>`).
-See `docs/adr/0004-dockerfile-builder-toolchain.md` and
-`docs/adr/0005-ci-pinning-and-scope.md`.
+See `docs/adr/0004-dockerfile-builder-toolchain.md`,
+`docs/adr/0005-ci-pinning-and-scope.md`, and
+`docs/adr/0011-branch-protection-waived-plan-gated.md` (why checks
+are advisory until the repo plan changes).
 
 ## Migrations
 
@@ -63,7 +111,8 @@ use the `nightjar_app` role (never the table owner). See
 ## Layout
 
 - `cmd/` — one Go entrypoint per service, from the spec appendix.
-- `internal/` — shared Go packages. Each is a placeholder for now.
+- `internal/` — shared Go packages. Most are placeholders for now;
+  `internal/api/` holds the generated OpenAPI bindings.
 - `console/` — React app placeholder, wired as a pnpm workspace.
   The real app scaffold arrives in Phase 3. Generated API types
   and client live in `console/src/api/` (T0.7).
@@ -81,12 +130,15 @@ use the `nightjar_app` role (never the table owner). See
 
 ## Repository state
 
-Remote: `github.com/jayanthkumarak/nightjar` (private).
-`main` carries merged PR #1 (T0.1) and PR #2 (T0.2); git history
-is the work record. See `docs/adr/` for decisions.
+Remote: `github.com/jayanthkumarak/nightjar` (private). `main`
+carries merged PRs #1–#7 (Phase 0, T0.1–T0.7); git history is the
+work record. See `docs/adr/` for decisions.
 
-Pinned upstream versions (Numbat, Gleaner, Guardian model,
-tokenizer) will live in `versions.yaml`. Values are filled in
-by the tasks that first use each component.
+Pinned versions live in `versions.yaml` and are filled in by the
+tasks that first use each component (goose, oapi-codegen, the
+Gleaner commit, and the compose images are pinned; the Numbat
+binary, Guardian model, and tokenizer top-level pins land with the
+tasks that first use them, T1.2/T2.2).
 
-Never commit secrets. `.env` files are git-ignored.
+Never commit secrets. `.env` files are git-ignored. Local-stack
+credentials above are for local development only.

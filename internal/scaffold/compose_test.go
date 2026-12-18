@@ -1,6 +1,7 @@
 package scaffold_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -68,6 +69,28 @@ func TestComposeHostPorts(t *testing.T) {
 		if !strings.Contains(compose, p) {
 			t.Errorf("compose missing host port mapping %q", p)
 		}
+	}
+}
+
+// Gate 0 fix (Neon review): the broker must advertise the address
+// host clients actually dial. Compose publishes container listener
+// 19092 as host port 9092, so the advertised external address must
+// be localhost:9092 — advertising localhost:19092 sends host
+// clients to a port nothing publishes.
+func TestRedpandaAdvertisedExternalPortMatchesPublishedHostPort(t *testing.T) {
+	root := repoRoot(t)
+	compose := readFile(t, root, "deploy/compose/docker-compose.yml")
+
+	host := regexp.MustCompile(`"(\d+):19092"`).FindStringSubmatch(compose)
+	if host == nil {
+		t.Fatal("redpanda port mapping <host>:19092 not found")
+	}
+	adv := regexp.MustCompile(`external://localhost:(\d+)`).FindStringSubmatch(compose)
+	if adv == nil {
+		t.Fatal("redpanda advertised external localhost address not found")
+	}
+	if adv[1] != host[1] {
+		t.Errorf("advertised external port %s != published host port %s: host Kafka clients would be redirected to an unpublished port", adv[1], host[1])
 	}
 }
 
