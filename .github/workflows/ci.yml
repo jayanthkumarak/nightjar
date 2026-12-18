@@ -70,6 +70,71 @@ jobs:
         if: always()
         run: test -z "$(docker volume ls -q --filter name=nightjar-dev_)" && echo "nightjar-dev volumes removed"
 
+  migrations:
+    name: migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install goose (pinned in versions.yaml)
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Start local stack
+        run: make up
+      - name: Postgres migrate up, down to zero, up again
+        run: |
+          DSN="postgres://nightjar:nightjar@localhost:5432/nightjar?sslmode=disable"
+          goose -dir migrations/postgres postgres "$DSN" up
+          goose -dir migrations/postgres postgres "$DSN" down-to 0
+          TABLES=$(docker run --rm --network host postgres:16-alpine psql "host=localhost user=nightjar password=nightjar dbname=nightjar" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name != 'goose_db_version'")
+          echo "tables after down-to 0: $TABLES"
+          test "$TABLES" = "0"
+          goose -dir migrations/postgres postgres "$DSN" up
+          goose -dir migrations/postgres postgres "$DSN" status
+      - name: ClickHouse migrate up, down to zero, up again
+        run: |
+          DSN="tcp://nightjar:nightjar@localhost:9000/nightjar"
+          goose -dir migrations/clickhouse clickhouse "$DSN" up
+          goose -dir migrations/clickhouse clickhouse "$DSN" down-to 0
+          TABLES=$(docker run --rm --network host clickhouse/clickhouse-server:26.9.59-alpine clickhouse-client --host 127.0.0.1 --port 9000 --user nightjar --password nightjar --database nightjar --query "SELECT count() FROM system.tables WHERE database = 'nightjar' AND name != 'goose_db_version'")
+          echo "clickhouse tables after down-to 0: $TABLES"
+          test "$TABLES" = "0"
+          goose -dir migrations/clickhouse clickhouse "$DSN" up
+          goose -dir migrations/clickhouse clickhouse "$DSN" status
+      - name: RLS catalog assertions
+        run: |
+          COUNT=$(docker run --rm --network host postgres:16-alpine psql "host=localhost user=nightjar password=nightjar dbname=nightjar" -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity")
+          echo "RLS forced tenant tables: $COUNT"
+          test "$COUNT" = "19"
+      - name: Tenant isolation test as nightjar_app
+        run: |
+          OWNER="host=localhost user=nightjar password=nightjar dbname=nightjar"
+          APP="host=localhost user=nightjar_app password=nightjar-app-dev dbname=nightjar"
+          docker run --rm --network host postgres:16-alpine psql "$OWNER" -v ON_ERROR_STOP=1 -c "INSERT INTO tenants (id, name) VALUES ('tenant-a', 'A'), ('tenant-b', 'B')" -c "INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-1', 'LAPTOP-1')"
+          UNSET=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SELECT count(*) FROM devices")
+          echo "devices visible with app.tenant_id unset: $UNSET"
+          test "$UNSET" = "0"
+          WRONG=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SET app.tenant_id = 'tenant-b'; SELECT count(*) FROM devices")
+          echo "devices visible as tenant-b: $WRONG"
+          test "$WRONG" = "0"
+          RIGHT=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tAc "SET app.tenant_id = 'tenant-a'; SELECT count(*) FROM devices")
+          echo "devices visible as tenant-a: $RIGHT"
+          test "$RIGHT" = "1"
+          if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "SET app.tenant_id = 'tenant-b'; INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-2', 'LAPTOP-2')"; then
+            echo "cross-tenant INSERT unexpectedly succeeded"
+            exit 1
+          fi
+          echo "cross-tenant INSERT correctly refused"
+      - name: Stop local stack and remove volumes
+        if: always()
+        run: make down
+
   govulncheck:
     name: govulncheck
     runs-on: ubuntu-latest
