@@ -1,0 +1,215 @@
+openapi: 3.1.0
+info:
+  title: Nightjar API
+  version: 0.1.0
+  description: >-
+    Nightjar control-plane API. Base path /api/v1. The tenant is
+    resolved from the authenticated principal (session cookie or
+    API key), never from a request parameter. Errors are RFC 7807
+    problem documents. This skeleton covers health, auth context
+    and the current tenant; resource APIs arrive with their phases.
+tags:
+  - name: health
+  - name: auth
+  - name: tenant
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+paths:
+  /api/v1/health:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      operationId: getAuthMe
+      summary: Current principal and tenant membership
+      responses:
+        "200":
+          description: The authenticated user in their current tenant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserContext"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: postAuthLogout
+      summary: End the console session
+      responses:
+        "204":
+          description: Session cleared.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/tenant:
+    get:
+      tags: [tenant]
+      operationId: getTenant
+      summary: Current tenant settings (tenant resolved from auth)
+      responses:
+        "200":
+          description: The current tenant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tenant"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    patch:
+      tags: [tenant]
+      operationId: patchTenant
+      summary: Update current tenant settings (owner/admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TenantUpdate"
+      responses:
+        "200":
+          description: The updated tenant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tenant"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: nj_session
+      description: Console session cookie (OIDC, HttpOnly).
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API key (nj_live_...), scoped by role.
+  schemas:
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, version]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        version:
+          type: string
+          description: Service build version.
+    UserContext:
+      type: object
+      additionalProperties: false
+      required: [user_id, email, tenant_id, role]
+      properties:
+        user_id:
+          type: string
+          example: user_7f3a
+        email:
+          type: string
+          format: email
+          example: alice@example.com
+        display_name:
+          type: string
+        tenant_id:
+          type: string
+          pattern: ^t_[a-z0-9]+$
+          example: t_7f3a
+        role:
+          type: string
+          enum: [owner, admin, analyst, fleet_operator, read_only]
+    Tenant:
+      type: object
+      additionalProperties: false
+      required: [id, name, status, region, zero_retention, retention_days, created_at]
+      properties:
+        id:
+          type: string
+          pattern: ^t_[a-z0-9]+$
+          example: t_7f3a
+        name:
+          type: string
+          example: Acme Corp
+        status:
+          type: string
+          enum: [trial, active, suspended]
+        region:
+          type: string
+          enum: [us, eu]
+        zero_retention:
+          type: boolean
+          description: When true, record content is not stored.
+        retention_days:
+          type: integer
+          minimum: 1
+          description: Content retention window in days.
+        created_at:
+          type: string
+          format: date-time
+    TenantUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Partial tenant settings update (owner/admin only).
+      properties:
+        name:
+          type: string
+          minLength: 1
+        zero_retention:
+          type: boolean
+        retention_days:
+          type: integer
+          minimum: 1
+    Problem:
+      type: object
+      description: RFC 7807 problem document.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+          example: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri
+  responses:
+    BadRequest:
+      description: The request could not be understood or validated.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unauthorized:
+      description: Authentication is required or has expired.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Forbidden:
+      description: The principal lacks permission for this operation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"

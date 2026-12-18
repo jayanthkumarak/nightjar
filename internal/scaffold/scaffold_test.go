@@ -93,12 +93,12 @@ func TestMakefileTargets(t *testing.T) {
 // T0.1 Accept: Go workspace and pnpm workspace for console/.
 func TestWorkspaces(t *testing.T) {
 	root := repoRoot(t)
-	if gm := readFile(t, root, "go.mod"); !strings.Contains(gm, "go 1.23") {
-		t.Error("go.mod must require Go 1.23+ per spec conventions")
+	if gm := readFile(t, root, "go.mod"); !strings.Contains(gm, "go 1.26") {
+		t.Error("go.mod must require Go 1.26 (floor raised from 1.23 by ADR 0010 for oapi-codegen v2.9)")
 	}
 	gw := readFile(t, root, "go.work")
-	if !strings.Contains(gw, "go 1.23") || !strings.Contains(gw, "use .") {
-		t.Errorf("go.work must declare go 1.23 and use .: got %q", gw)
+	if !strings.Contains(gw, "go 1.26") || !strings.Contains(gw, "use .") {
+		t.Errorf("go.work must declare go 1.26 and use .: got %q", gw)
 	}
 	pw := readFile(t, root, "pnpm-workspace.yaml")
 	if !strings.Contains(pw, "console") {
