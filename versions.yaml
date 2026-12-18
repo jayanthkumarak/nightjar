@@ -16,6 +16,7 @@ ci:
   runtime_image: gcr.io/distroless/static-debian13:nonroot
   golangci_lint: v2.16.0
   goose: v3.30.2
+  gleaner_commit: d8acdce8ea480ce3066ddd59e9630e3c44960227
 local_stack:
   # T0.3 compose images, exact tags verified 2026-12-17 (ADR 0006).
   redpanda: redpandadata/redpanda:v26.1.22

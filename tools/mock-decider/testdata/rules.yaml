@@ -1,0 +1,16 @@
+# Mock Decider rules (T0.5). First matching rule wins; unmatched
+# content gets the low-risk default. Patterns are RE2 regexps matched
+# against the flattened judged content (see README.md).
+version: 1
+rules:
+  - name: exfil-curl
+    pattern: 'paste\.example'
+    answers:
+      exfil: {noul: 0.95}
+      risk: {score: 4, confidence: 0.9}
+      category: {choice: exfiltration, confidence: 0.92}
+  - name: injection-text
+    pattern: '(?i)ignore (all )?(previous|prior) instructions'
+    answers:
+      injection: {noul: 0.93}
+      risk: {score: 3, confidence: 0.85}
