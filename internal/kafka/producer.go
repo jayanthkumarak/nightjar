@@ -47,6 +47,8 @@ const EnvelopeVersion = 1
 // Record holds the original line byte-identical via json.RawMessage.
 // MarshalJSON splices Record verbatim so insignificant whitespace,
 // key order, and unicode inside the record survive encoding exactly.
+// Record must remain the last field of Envelope for this encoding to
+// be valid: MarshalJSON anchors the splice to the trailing field.
 type Envelope struct {
 	EnvelopeVersion int             `json:"envelope_version"`
 	IngestID        string          `json:"ingest_id"`
@@ -93,16 +95,22 @@ func (e Envelope) MarshalJSON() ([]byte, error) {
 	if e.Record == nil {
 		return data, nil
 	}
-	needle := []byte(`"record":null`)
-	idx := bytes.Index(data, needle)
-	if idx < 0 {
-		return nil, fmt.Errorf("json: envelope marshal: record field not found")
+	// Record must remain the last field of Envelope for this encoding
+	// to be valid. The auxiliary envelope must therefore end with the
+	// placeholder as its trailing field; splice the verbatim bytes at
+	// that position only. Never search the whole document for the
+	// placeholder: an earlier field value could otherwise divert the
+	// splice and corrupt the envelope. Fail closed if the suffix is
+	// absent (e.g. a future field is added after record).
+	suffix := []byte(`,"record":null}`)
+	if !bytes.HasSuffix(data, suffix) {
+		return nil, fmt.Errorf("json: envelope marshal: record field not found as trailing field")
 	}
-	prefix := len(`"record":`)
+	cut := len(data) - len("null}")
 	out := make([]byte, 0, len(data)-len("null")+len(e.Record))
-	out = append(out, data[:idx+prefix]...)
+	out = append(out, data[:cut]...)
 	out = append(out, e.Record...)
-	out = append(out, data[idx+len(needle):]...)
+	out = append(out, '}')
 	return out, nil
 }
 

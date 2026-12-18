@@ -129,6 +129,65 @@ func TestEnvelopeMarshalVerbatimRecord(t *testing.T) {
 	}
 }
 
+// Regression: a UserRef containing the literal `"record":null` must not
+// divert the verbatim-record splice into the user_ref value. `record`
+// is the trailing field, so the splice is anchored to the suffix
+// `,"record":null}` of the marshaled auxiliary envelope.
+func TestEnvelopeMarshalUserRefContainsRecordNull(t *testing.T) {
+	received := time.Date(2026, 12, 17, 18, 4, 11, 231000000, time.UTC)
+	raw := `{ "b": 2,   "a": "héllo wörld → 世界 🚀" }`
+	env := Envelope{
+		EnvelopeVersion: 1,
+		IngestID:        "01JF6Z8Q4M2D3K9V7T1R5B8N0C",
+		DeviceID:        "d_19c2",
+		UserRef:         `"record":null`,
+		ReceivedAt:      received,
+		Source:          SourceNumbat,
+		SchemaVersion:   "0.5.0",
+		RecordType:      "event",
+		DedupeKey:       "d_19c2:event:evt_01",
+		Record:          json.RawMessage(raw),
+	}
+	for _, encode := range []struct {
+		name string
+		fn   func(Envelope) ([]byte, error)
+	}{
+		{"MarshalEnvelope", MarshalEnvelope},
+		{"MarshalJSON", func(e Envelope) ([]byte, error) { return e.MarshalJSON() }},
+	} {
+		data, err := encode.fn(env)
+		if err != nil {
+			t.Fatalf("%s: %v", encode.name, err)
+		}
+		if !strings.Contains(string(data), raw) {
+			t.Fatalf("%s: wire does not contain record verbatim:\n wire %s\n want substring %q", encode.name, data, raw)
+		}
+		if !strings.HasSuffix(string(data), `,"record":`+raw+`}`) {
+			t.Fatalf("%s: wire does not end with verbatim record: %s", encode.name, data)
+		}
+		var decoded Envelope
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("%s: unmarshal: %v", encode.name, err)
+		}
+		if string(decoded.Record) != raw {
+			t.Fatalf("%s: record not byte-identical: got %q want %q", encode.name, decoded.Record, raw)
+		}
+		if decoded.EnvelopeVersion != env.EnvelopeVersion ||
+			decoded.IngestID != env.IngestID ||
+			decoded.DeviceID != env.DeviceID ||
+			decoded.UserRef != env.UserRef ||
+			decoded.Source != env.Source ||
+			decoded.SchemaVersion != env.SchemaVersion ||
+			decoded.RecordType != env.RecordType ||
+			decoded.DedupeKey != env.DedupeKey {
+			t.Fatalf("%s: envelope fields drifted: got %+v want %+v", encode.name, decoded, env)
+		}
+		if !decoded.ReceivedAt.Equal(received) {
+			t.Fatalf("%s: received_at = %v, want %v", encode.name, decoded.ReceivedAt, received)
+		}
+	}
+}
+
 func TestDLQMessageJSON(t *testing.T) {
 	m := DLQMessage{
 		IngestID:      "01ABC",
