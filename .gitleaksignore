@@ -1,0 +1,2 @@
+# False positive: public model name `pplx-decider-v1.3` in ADR 0008 prose ("Tokenizers: ...").
+b0e4729ff3a7b2140f72bd220f24c2490ff56d45:docs/adr/0008-mock-decider-and-gleaner-e2e.md:generic-api-key:32
