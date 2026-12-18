@@ -504,7 +504,7 @@ func TestIntegrationNumbatShipAcceptance(t *testing.T) {
 		"--http-auth", "hmac-sha256",
 		"--http-gzip",
 		"--http-allow-insecure",
-		"--poll", "1",
+		"--poll", "200ms",
 	)
 	cmd.Env = append(os.Environ(), "NUMBAT_HTTP_HMAC_KEY="+shipSecret)
 	var shipOut bytes.Buffer
@@ -516,25 +516,46 @@ func TestIntegrationNumbatShipAcceptance(t *testing.T) {
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
 
-	// Zero loss: every fixture record lands in raw.numbat.
-	fx.awaitCounts(n, 0, 8*time.Minute)
-	if len(fx.uniqueSeen) != n {
+	// Zero loss: every fixture record lands in raw.numbat. Fail fast if ship exits early.
+	consumeCtx, consumeCancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer consumeCancel()
+	var earlyExitErr error
+	var earlyExited bool
+	doneConsume := make(chan struct{})
+	go func() {
+		defer close(doneConsume)
+		fx.consumeUntil(consumeCtx, n, 0)
+	}()
+	select {
+	case <-doneConsume:
+	case err := <-waitCh:
+		earlyExited = true
+		earlyExitErr = err
+		// Give consumer a short window in case ship exited cleanly right after final batch.
 		select {
-		case err := <-waitCh:
-			t.Fatalf("ship exited early (%v) with %d/%d unique dedupe_keys; output:\n%s", err, len(fx.uniqueSeen), n, shipOut.String())
-		default:
+		case <-doneConsume:
+		case <-time.After(5 * time.Second):
+			consumeCancel()
+			<-doneConsume
 		}
-		t.Fatalf("unique dedupe_keys = %d, want %d (zero loss)", len(fx.uniqueSeen), n)
+	}
+	if len(fx.uniqueSeen) != n {
+		if earlyExited {
+			t.Fatalf("ship exited early (%v) with %d/%d unique dedupe_keys; output:\n%s", earlyExitErr, len(fx.uniqueSeen), n, shipOut.String())
+		}
+		t.Fatalf("unique dedupe_keys = %d, want %d (zero loss); ship output:\n%s", len(fx.uniqueSeen), n, shipOut.String())
 	}
 	// Ship has delivered everything; stop it before the negative probes.
 	cancel()
-	select {
-	case err := <-waitCh:
-		// Ship may exit 0 once the checkpoint reaches EOF, or die on
-		// cancel; either is fine now that delivery is verified.
-		_ = err
-	case <-time.After(30 * time.Second):
-		t.Fatal("numbat ship did not exit after cancel")
+	if !earlyExited {
+		select {
+		case err := <-waitCh:
+			// Ship may exit 0 once the checkpoint reaches EOF, or die on
+			// cancel; either is fine now that delivery is verified.
+			_ = err
+		case <-time.After(30 * time.Second):
+			t.Fatal("numbat ship did not exit after cancel")
+		}
 	}
 	if len(fx.rawSeen) != n {
 		t.Fatalf("raw.numbat records = %d, want exactly %d (zero duplicates)", len(fx.rawSeen), n)
