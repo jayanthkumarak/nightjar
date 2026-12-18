@@ -12,7 +12,9 @@ import (
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/hmac"
+	"github.com/jayanthkumarak/nightjar/internal/kafka"
 	"github.com/jayanthkumarak/nightjar/internal/pg"
+	"github.com/jayanthkumarak/nightjar/internal/schema"
 	"github.com/jayanthkumarak/nightjar/internal/telemetry"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -60,6 +62,15 @@ type server struct {
 	ingestBaseURL string
 	metrics       *telemetry.Metrics
 	logger        *slog.Logger
+
+	ingestAuth            IngestAuthStore
+	ingestProducer        kafka.Producer
+	ingestReplay          ReplayCache
+	ingestValidator       *schema.Validator
+	ingestLimiter         *RateLimiter
+	ingestMaxCompressed   int64
+	ingestMaxDecompressed int64
+	ingestNow             func() time.Time
 }
 
 var _ agentapi.StrictServerInterface = (*server)(nil)
@@ -75,16 +86,29 @@ func writeProblem(w http.ResponseWriter, status int, title, detail string) {
 	})
 }
 
-func newHandler(store AgentStore, cipher *hmac.SecretCipher, ingestBaseURL string, metrics *telemetry.Metrics, logger *slog.Logger) http.Handler {
+func newHandler(store AgentStore, cipher *hmac.SecretCipher, ingestBaseURL string, metrics *telemetry.Metrics, logger *slog.Logger, opts ...IngestOption) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	srv := &server{
-		store:         store,
-		cipher:        cipher,
-		ingestBaseURL: strings.TrimRight(ingestBaseURL, "/"),
-		metrics:       metrics,
-		logger:        logger,
+		store:                 store,
+		cipher:                cipher,
+		ingestBaseURL:         strings.TrimRight(ingestBaseURL, "/"),
+		metrics:               metrics,
+		logger:                logger,
+		ingestValidator:       schema.NewValidator(),
+		ingestLimiter:         NewRateLimiter(defaultRatePerSecond, defaultRateBurst, 0, 0),
+		ingestMaxCompressed:   defaultMaxCompressedBytes,
+		ingestMaxDecompressed: defaultMaxDecompressedBytes,
+		ingestNow:             time.Now,
+	}
+	if auth, ok := store.(IngestAuthStore); ok {
+		srv.ingestAuth = auth
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(srv)
+		}
 	}
 	strict := agentapi.NewStrictHandlerWithOptions(srv, nil, agentapi.StrictHTTPServerOptions{
 		RequestErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -120,6 +144,7 @@ func newHandler(store AgentStore, cipher *hmac.SecretCipher, ingestBaseURL strin
 		apiHandler.ServeHTTP(w, r)
 	}))
 	outer.Handle("/v1/agent/", hmacMW(apiHandler))
+	outer.HandleFunc("POST /v1/ingest/numbat/{device_id}/{user_ref}", srv.handleIngest)
 
 	return telemetry.TraceMiddleware(requestMetaMiddleware(outer))
 }

@@ -3,7 +3,7 @@
 # component pins it here after reading the upstream source/docs.
 # CI must fail if any service uses a different value (from T0.2).
 
-numbat: null        # pin in T1.2 / Phase 4, after reading upstream
+numbat: v0.3.0       # pinned in T1.2; CI acceptance uses Linux amd64 asset
 gleaner: null       # pin the commit in T2.2, after reading upstream
 guardian:
   model: guardian-1-decider   # spec, Component grounding (confirm before Phase 1)
@@ -20,6 +20,7 @@ ci:
   gleaner_commit: d8acdce8ea480ce3066ddd59e9630e3c44960227
   gitleaks: v8.30.1
   gitleaks_linux_x64_sha256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  numbat_linux_amd64_sha256: bb5d32d53d71e9222ace0e9b072a32fec87f26d4a211fd557175d1a6e5413d1d
 local_stack:
   # T0.3 compose images, exact tags verified 2026-12-17 (ADR 0006).
   redpanda: redpandadata/redpanda:v26.1.22

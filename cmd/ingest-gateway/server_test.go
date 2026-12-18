@@ -279,9 +279,11 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "valid config",
 			env: map[string]string{
-				"NJ_DATABASE_DSN":          "postgres://nightjar_app:pw@localhost/nightjar",
+				"NJ_DATABASE_DSN":          "postgres://nightjar_app:nightjar-app-dev@localhost/nightjar",
 				"NJ_INGEST_BASE_URL":       "https://ingest.example.com/",
 				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092, kafka2:9092",
+				"NJ_REDIS_ADDR":            "redis:6379",
 			},
 		},
 		{
@@ -289,6 +291,8 @@ func TestConfigValidation(t *testing.T) {
 			env: map[string]string{
 				"NJ_INGEST_BASE_URL":       "https://ingest.example.com",
 				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092",
+				"NJ_REDIS_ADDR":            "redis:6379",
 			},
 			wantErr: true,
 		},
@@ -298,6 +302,8 @@ func TestConfigValidation(t *testing.T) {
 				"NJ_DATABASE_DSN":          "postgres://x",
 				"NJ_INGEST_BASE_URL":       "not-a-url",
 				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092",
+				"NJ_REDIS_ADDR":            "redis:6379",
 			},
 			wantErr: true,
 		},
@@ -307,6 +313,76 @@ func TestConfigValidation(t *testing.T) {
 				"NJ_DATABASE_DSN":          "postgres://x",
 				"NJ_INGEST_BASE_URL":       "https://ingest.example.com",
 				"NJ_SECRET_ENCRYPTION_KEY": shortKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092",
+				"NJ_REDIS_ADDR":            "redis:6379",
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing kafka brokers",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":          "postgres://x",
+				"NJ_INGEST_BASE_URL":       "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_REDIS_ADDR":            "redis:6379",
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing redis addr",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":          "postgres://x",
+				"NJ_INGEST_BASE_URL":       "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid rate per second",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":           "postgres://x",
+				"NJ_INGEST_BASE_URL":        "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY":  goodKey,
+				"NJ_KAFKA_BROKERS":          "kafka1:9092",
+				"NJ_REDIS_ADDR":             "redis:6379",
+				"NJ_INGEST_RATE_PER_SECOND": "zero",
+			},
+			wantErr: true,
+		},
+		{
+			name: "zero rate burst",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":          "postgres://x",
+				"NJ_INGEST_BASE_URL":       "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY": goodKey,
+				"NJ_KAFKA_BROKERS":         "kafka1:9092",
+				"NJ_REDIS_ADDR":            "redis:6379",
+				"NJ_INGEST_RATE_BURST":     "0",
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative device rate",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":                  "postgres://x",
+				"NJ_INGEST_BASE_URL":               "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY":         goodKey,
+				"NJ_KAFKA_BROKERS":                 "kafka1:9092",
+				"NJ_REDIS_ADDR":                    "redis:6379",
+				"NJ_INGEST_DEVICE_RATE_PER_SECOND": "-1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid max compressed bytes",
+			env: map[string]string{
+				"NJ_DATABASE_DSN":                "postgres://x",
+				"NJ_INGEST_BASE_URL":             "https://ingest.example.com",
+				"NJ_SECRET_ENCRYPTION_KEY":       goodKey,
+				"NJ_KAFKA_BROKERS":               "kafka1:9092",
+				"NJ_REDIS_ADDR":                  "redis:6379",
+				"NJ_INGEST_MAX_COMPRESSED_BYTES": "-5",
 			},
 			wantErr: true,
 		},
@@ -325,6 +401,23 @@ func TestConfigValidation(t *testing.T) {
 			}
 			if cfg.IngestBaseURL != "https://ingest.example.com" {
 				t.Fatalf("base url = %q, want trimmed trailing slash", cfg.IngestBaseURL)
+			}
+			if tc.name == "valid config" {
+				if len(cfg.KafkaBrokers) != 2 || cfg.KafkaBrokers[0] != "kafka1:9092" || cfg.KafkaBrokers[1] != "kafka2:9092" {
+					t.Fatalf("brokers = %v, want split list", cfg.KafkaBrokers)
+				}
+				if cfg.RedisAddr != "redis:6379" {
+					t.Fatalf("redis addr = %q", cfg.RedisAddr)
+				}
+				if cfg.KafkaClientID != "nightjar-ingest-gateway" {
+					t.Fatalf("client id = %q, want default", cfg.KafkaClientID)
+				}
+				if cfg.MaxCompressedBytes != 4194304 || cfg.MaxDecompressedBytes != 8388608 {
+					t.Fatalf("caps = %d/%d, want defaults", cfg.MaxCompressedBytes, cfg.MaxDecompressedBytes)
+				}
+				if cfg.RatePerSecond != 5000 || cfg.RateBurst != 20000 || cfg.DeviceRatePerSecond != 0 {
+					t.Fatalf("rates = %d/%d/%d, want defaults", cfg.RatePerSecond, cfg.RateBurst, cfg.DeviceRatePerSecond)
+				}
 			}
 		})
 	}

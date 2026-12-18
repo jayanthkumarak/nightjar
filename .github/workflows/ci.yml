@@ -74,8 +74,60 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Integration tests (testcontainers-go PostgreSQL)
+      - name: Install pinned numbat (checksum-verified, versions.yaml)
+        run: |
+          set -eu
+          VERSION="$(sed -n 's/^numbat: *//p' versions.yaml | awk '{print $1}')"
+          SHA="$(sed -n 's/^  numbat_linux_amd64_sha256: *//p' versions.yaml | awk '{print $1}')"
+          test -n "$VERSION" && test -n "$SHA"
+          NUM="${VERSION#v}"
+          TARBALL="numbat_${NUM}_linux_amd64.tar.gz"
+          curl -sSL -o "/tmp/${TARBALL}" "https://github.com/perplexityai/numbat/releases/download/${VERSION}/${TARBALL}"
+          echo "${SHA}  /tmp/${TARBALL}" | sha256sum -c -
+          rm -rf /tmp/numbat-dist && mkdir -p /tmp/numbat-dist
+          tar -xzf "/tmp/${TARBALL}" -C /tmp/numbat-dist
+          BIN="$(find /tmp/numbat-dist -type f -name numbat | head -n 1)"
+          test -n "$BIN"
+          chmod +x "$BIN"
+          echo "NJ_NUMBAT_BIN=${BIN}" >> "$GITHUB_ENV"
+      - name: Integration tests (testcontainers-go PostgreSQL + ingest gateway)
+        env:
+          NJ_NUMBAT_BIN: ${{ env.NJ_NUMBAT_BIN }}
+          NJ_ACCEPTANCE_RECORDS: "1000"
         run: make test-integration
+
+  ingest-acceptance:
+    name: ingest-acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install pinned numbat v0.3.0 Linux amd64 (checksum-verified, versions.yaml)
+        run: |
+          set -eu
+          VERSION="$(sed -n 's/^numbat: *//p' versions.yaml | awk '{print $1}')"
+          SHA="$(sed -n 's/^  numbat_linux_amd64_sha256: *//p' versions.yaml | awk '{print $1}')"
+          test -n "$VERSION" && test -n "$SHA"
+          NUM="${VERSION#v}"
+          TARBALL="numbat_${NUM}_linux_amd64.tar.gz"
+          curl -sSL -o "/tmp/${TARBALL}" "https://github.com/perplexityai/numbat/releases/download/${VERSION}/${TARBALL}"
+          echo "${SHA}  /tmp/${TARBALL}" | sha256sum -c -
+          rm -rf /tmp/numbat-dist && mkdir -p /tmp/numbat-dist
+          tar -xzf "/tmp/${TARBALL}" -C /tmp/numbat-dist
+          BIN="$(find /tmp/numbat-dist -type f -name numbat | head -n 1)"
+          test -n "$BIN"
+          chmod +x "$BIN"
+          echo "NJ_NUMBAT_BIN=${BIN}" >> "$GITHUB_ENV"
+      - name: Ingest acceptance (real numbat ship, 100k records)
+        env:
+          NJ_NUMBAT_BIN: ${{ env.NJ_NUMBAT_BIN }}
+          NJ_ACCEPTANCE_RECORDS: "100000"
+        run: go test -tags=integration -v -timeout 10m ./cmd/ingest-gateway/...
 
   local-stack:
     name: local-stack
