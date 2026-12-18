@@ -176,6 +176,7 @@ func TestGoosePinnedAndCIMigrationJob(t *testing.T) {
 	for _, want := range []string{
 		"migrations:",
 		"goose@v3.30.2",
+		"GOTOOLCHAIN: auto",
 		"down-to 0",
 		"nightjar_app",
 		"migrations/clickhouse",

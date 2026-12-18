@@ -81,7 +81,11 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # goose v3.30.2 needs Go >= 1.26 to build; GOTOOLCHAIN=auto fetches
+      # a newer toolchain for this install only (go.mod stays at 1.23).
       - name: Install goose (pinned in versions.yaml)
+        env:
+          GOTOOLCHAIN: auto
         run: |
           go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
