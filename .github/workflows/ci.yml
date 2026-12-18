@@ -53,6 +53,23 @@ jobs:
       - name: Unit tests
         run: make test
 
+  local-stack:
+    name: local-stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start local stack (all healthy within 90s of starting)
+        run: make up
+      - name: Stop local stack and remove volumes
+        if: always()
+        run: make down
+      - name: Verify volumes removed
+        if: always()
+        run: test -z "$(docker volume ls -q --filter name=nightjar-dev_)" && echo "nightjar-dev volumes removed"
+
   govulncheck:
     name: govulncheck
     runs-on: ubuntu-latest
