@@ -67,8 +67,11 @@ use the `nightjar_app` role (never the table owner). See
 - `console/` — React app placeholder, wired as a pnpm workspace.
   The real app scaffold arrives in Phase 3.
 - `deploy/compose/` — local dev stack (`make up` / `make down`, T0.3).
-- `api/`, `migrations/`, `policy/`, `tools/`,
-  `testdata/`, `eval/` — empty directories for their tasks.
+- `testdata/numbat/` — synthetic fixture corpus, 130 labelled
+  sessions (T0.6, see its README).
+- `policy/`, `eval/` — empty directories for their tasks.
+  (`api/events/`, `migrations/` and `tools/` hold earlier tasks'
+  files alongside placeholders for later ones.)
 - `docs/adr/` — architecture decision records for deviations.
 
 ## Repository state
