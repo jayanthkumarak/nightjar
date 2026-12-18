@@ -3,15 +3,15 @@ info:
   title: Nightjar API
   version: 0.1.0
   description: >-
-    Nightjar control-plane API. Base path /api/v1. The tenant is
-    resolved from the authenticated principal (session cookie or
-    API key), never from a request parameter. Errors are RFC 7807
-    problem documents. This skeleton covers health, auth context
-    and the current tenant; resource APIs arrive with their phases.
+    Nightjar control-plane API. Base path /api/v1. Every endpoint
+    enforces role permissions from the authenticated principal
+    (session cookie or API key). Errors are RFC 7807 problem
+    documents. This skeleton covers health, auth context and
+    deployment settings; resource APIs arrive with their phases.
 tags:
   - name: health
   - name: auth
-  - name: tenant
+  - name: settings
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -33,10 +33,10 @@ paths:
     get:
       tags: [auth]
       operationId: getAuthMe
-      summary: Current principal and tenant membership
+      summary: Current principal
       responses:
         "200":
-          description: The authenticated user in their current tenant.
+          description: The authenticated user.
           content:
             application/json:
               schema:
@@ -53,37 +53,37 @@ paths:
           description: Session cleared.
         "401":
           $ref: "#/components/responses/Unauthorized"
-  /api/v1/tenant:
+  /api/v1/settings:
     get:
-      tags: [tenant]
-      operationId: getTenant
-      summary: Current tenant settings (tenant resolved from auth)
+      tags: [settings]
+      operationId: getSettings
+      summary: Current deployment settings
       responses:
         "200":
-          description: The current tenant.
+          description: The deployment settings.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Tenant"
+                $ref: "#/components/schemas/DeploymentSettings"
         "401":
           $ref: "#/components/responses/Unauthorized"
     patch:
-      tags: [tenant]
-      operationId: patchTenant
-      summary: Update current tenant settings (owner/admin)
+      tags: [settings]
+      operationId: patchSettings
+      summary: Update deployment settings (owner/admin)
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/TenantUpdate"
+              $ref: "#/components/schemas/DeploymentSettingsUpdate"
       responses:
         "200":
-          description: The updated tenant.
+          description: The updated settings.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Tenant"
+                $ref: "#/components/schemas/DeploymentSettings"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -116,7 +116,7 @@ components:
     UserContext:
       type: object
       additionalProperties: false
-      required: [user_id, email, tenant_id, role]
+      required: [user_id, email, role]
       properties:
         user_id:
           type: string
@@ -127,31 +127,21 @@ components:
           example: alice@example.com
         display_name:
           type: string
-        tenant_id:
-          type: string
-          pattern: ^t_[a-z0-9]+$
-          example: t_7f3a
         role:
           type: string
           enum: [owner, admin, analyst, fleet_operator, read_only]
-    Tenant:
+    DeploymentSettings:
       type: object
       additionalProperties: false
-      required: [id, name, status, region, zero_retention, retention_days, created_at]
+      required: [id, org_name, zero_retention, retention_days, created_at, updated_at]
       properties:
         id:
           type: string
-          pattern: ^t_[a-z0-9]+$
-          example: t_7f3a
-        name:
+          example: default
+          description: Singleton row identifier for the deployment settings.
+        org_name:
           type: string
           example: Acme Corp
-        status:
-          type: string
-          enum: [trial, active, suspended]
-        region:
-          type: string
-          enum: [us, eu]
         zero_retention:
           type: boolean
           description: When true, record content is not stored.
@@ -162,13 +152,16 @@ components:
         created_at:
           type: string
           format: date-time
-    TenantUpdate:
+        updated_at:
+          type: string
+          format: date-time
+    DeploymentSettingsUpdate:
       type: object
       additionalProperties: false
       minProperties: 1
-      description: Partial tenant settings update (owner/admin only).
+      description: Partial deployment settings update (owner/admin only).
       properties:
-        name:
+        org_name:
           type: string
           minLength: 1
         zero_retention:
