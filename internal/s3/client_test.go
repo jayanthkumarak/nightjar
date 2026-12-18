@@ -24,8 +24,8 @@ type fakeS3 struct {
 func (f *fakeS3) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	switch {
-	case r.Method == http.MethodPut:
+	switch r.Method {
+	case http.MethodPut:
 		// CreateBucket is PUT /bucket; PutObject is PUT /bucket/key...
 		parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
 		if len(parts) == 1 || parts[1] == "" {
@@ -46,7 +46,7 @@ func (f *fakeS3) handler(w http.ResponseWriter, r *http.Request) {
 		f.putPaths = append(f.putPaths, r.Method+" "+r.URL.Path)
 		w.Header().Set("ETag", `"abc123"`)
 		w.WriteHeader(http.StatusOK)
-	case r.Method == http.MethodHead:
+	case http.MethodHead:
 		if f.headCode != 0 {
 			w.WriteHeader(f.headCode)
 			return
