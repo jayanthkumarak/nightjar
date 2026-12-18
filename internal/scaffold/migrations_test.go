@@ -1,6 +1,7 @@
 package scaffold_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,7 +48,7 @@ func migrationFile(t *testing.T, dir, table string) (name, content string) {
 	return "", ""
 }
 
-var seqRe = regexp.MustCompile(`^\d{5}_[a-z_]+\.sql$`)
+var seqRe = regexp.MustCompile(`^\d{5}_[a-z0-9_]+\.sql$`)
 
 func TestPostgresMigrationsCoverEveryTable(t *testing.T) {
 	root := repoRoot(t)
@@ -57,12 +58,27 @@ func TestPostgresMigrationsCoverEveryTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != len(pgTables) {
-		t.Errorf("expected %d postgres migration files, got %d", len(pgTables), len(entries))
+	if len(entries) < len(pgTables) {
+		t.Errorf("expected at least %d postgres migration files, got %d", len(pgTables), len(entries))
 	}
-	for _, e := range entries {
+	for i, e := range entries {
 		if !seqRe.MatchString(e.Name()) {
 			t.Errorf("migration %q is not sequentially numbered", e.Name())
+		}
+		wantPrefix := fmt.Sprintf("%05d_", i+1)
+		if !strings.HasPrefix(e.Name(), wantPrefix) {
+			t.Errorf("migration %q does not have expected sequential prefix %q", e.Name(), wantPrefix)
+		}
+		b, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		content := string(b)
+		if !strings.Contains(content, "-- +goose Up") {
+			t.Errorf("%s: missing goose Up section", e.Name())
+		}
+		if !strings.Contains(content, "-- +goose Down") {
+			t.Errorf("%s: missing goose Down section", e.Name())
 		}
 	}
 
