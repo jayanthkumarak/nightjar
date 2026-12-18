@@ -28,8 +28,12 @@ const (
 	TopicSignals = "signals"
 	// TopicDLQNormalize carries records the normalizer could not map.
 	TopicDLQNormalize = "dlq.normalize"
+	// TopicDLQArchive carries envelopes the raw archiver could not archive.
+	TopicDLQArchive = "dlq.archive"
 	// ConsumerGroupNormal is the normalizer consumer group.
 	ConsumerGroupNormal = "nightjar-normalizer"
+	// ConsumerGroupArchive is the raw archiver consumer group.
+	ConsumerGroupArchive = "nightjar-raw-archiver"
 )
 
 // SourceNumbat is the envelope source label for Numbat records.
