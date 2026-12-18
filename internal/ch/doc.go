@@ -1,3 +1,3 @@
-// Package ch. Scaffold placeholder created in T0.1;
-// implemented by its task in docs/PRODUCT_SPEC.md.
+// Package ch writes normalized rows to ClickHouse in batches of up
+// to 10,000 rows or 1 second. Implemented in T1.3.
 package ch

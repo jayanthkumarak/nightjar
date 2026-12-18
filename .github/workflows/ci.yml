@@ -9,6 +9,199 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      console: ${{ steps.gate.outputs.console }}
+      mock_decider: ${{ steps.gate.outputs.mock_decider }}
+      test_integration: ${{ steps.gate.outputs.test_integration }}
+      ingest: ${{ steps.gate.outputs.ingest }}
+      stack: ${{ steps.gate.outputs.stack }}
+      images_matrix: ${{ steps.gate.outputs.images_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            console:
+              - 'console/**'
+              - 'api/openapi.yaml'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+            mock_decider:
+              - 'tools/mock-decider/**'
+              - 'cmd/decider-gateway/**'
+              - 'api/**'
+              - '.github/workflows/ci.yml'
+            test_integration:
+              - 'cmd/ingest-gateway/**'
+              - 'internal/kafka/**'
+              - 'internal/hmac/**'
+              - 'internal/schema/**'
+              - 'internal/ch/**'
+              - 'internal/normalize/**'
+              - 'api/events/**'
+              - 'testdata/numbat/**'
+              - 'migrations/clickhouse/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Makefile'
+              - 'versions.yaml'
+              - '.github/workflows/ci.yml'
+            ingest:
+              - 'cmd/ingest-gateway/**'
+              - 'internal/kafka/**'
+              - 'internal/hmac/**'
+              - 'internal/schema/**'
+              - 'api/events/**'
+              - 'testdata/numbat/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'versions.yaml'
+              - '.github/workflows/ci.yml'
+            stack:
+              - 'migrations/**'
+              - 'deploy/**'
+              - '**/docker-compose.yml'
+              - '**/docker-compose.yaml'
+              - 'Dockerfile'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+            img_api_server:
+              - 'cmd/api-server/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_batch_scheduler:
+              - 'cmd/batch-scheduler/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_correlator:
+              - 'cmd/correlator/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_decider_gateway:
+              - 'cmd/decider-gateway/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_ingest_gateway:
+              - 'cmd/ingest-gateway/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_investigation_worker:
+              - 'cmd/investigation-worker/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_njagent:
+              - 'cmd/njagent/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_normalizer:
+              - 'cmd/normalizer/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_notifier:
+              - 'cmd/notifier/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_screen_worker:
+              - 'cmd/screen-worker/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+            img_sentinel_connector:
+              - 'cmd/sentinel-connector/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+      - name: Compute gated outputs (push to main forces all true)
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          F_CONSOLE: ${{ steps.filter.outputs.console }}
+          F_MOCK_DECIDER: ${{ steps.filter.outputs.mock_decider }}
+          F_TEST_INTEGRATION: ${{ steps.filter.outputs.test_integration }}
+          F_INGEST: ${{ steps.filter.outputs.ingest }}
+          F_STACK: ${{ steps.filter.outputs.stack }}
+          IMG_API_SERVER: ${{ steps.filter.outputs.img_api_server }}
+          IMG_BATCH_SCHEDULER: ${{ steps.filter.outputs.img_batch_scheduler }}
+          IMG_CORRELATOR: ${{ steps.filter.outputs.img_correlator }}
+          IMG_DECIDER_GATEWAY: ${{ steps.filter.outputs.img_decider_gateway }}
+          IMG_INGEST_GATEWAY: ${{ steps.filter.outputs.img_ingest_gateway }}
+          IMG_INVESTIGATION_WORKER: ${{ steps.filter.outputs.img_investigation_worker }}
+          IMG_NJAGENT: ${{ steps.filter.outputs.img_njagent }}
+          IMG_NORMALIZER: ${{ steps.filter.outputs.img_normalizer }}
+          IMG_NOTIFIER: ${{ steps.filter.outputs.img_notifier }}
+          IMG_SCREEN_WORKER: ${{ steps.filter.outputs.img_screen_worker }}
+          IMG_SENTINEL_CONNECTOR: ${{ steps.filter.outputs.img_sentinel_connector }}
+        run: |
+          set -eu
+          force=false
+          if [ "$EVENT_NAME" != "pull_request" ]; then force=true; fi
+          pick() { if [ "$force" = "true" ]; then echo "true"; elif [ "$1" = "true" ]; then echo "true"; else echo "false"; fi; }
+          {
+            echo "console=$(pick "$F_CONSOLE")"
+            echo "mock_decider=$(pick "$F_MOCK_DECIDER")"
+            echo "test_integration=$(pick "$F_TEST_INTEGRATION")"
+            echo "ingest=$(pick "$F_INGEST")"
+            echo "stack=$(pick "$F_STACK")"
+          } >> "$GITHUB_OUTPUT"
+          services=""
+          add() { if [ "$force" = "true" ] || [ "$2" = "true" ]; then services="${services}\"${1}\","; fi; }
+          add api-server "$IMG_API_SERVER"
+          add batch-scheduler "$IMG_BATCH_SCHEDULER"
+          add correlator "$IMG_CORRELATOR"
+          add decider-gateway "$IMG_DECIDER_GATEWAY"
+          add ingest-gateway "$IMG_INGEST_GATEWAY"
+          add investigation-worker "$IMG_INVESTIGATION_WORKER"
+          add njagent "$IMG_NJAGENT"
+          add normalizer "$IMG_NORMALIZER"
+          add notifier "$IMG_NOTIFIER"
+          add screen-worker "$IMG_SCREEN_WORKER"
+          add sentinel-connector "$IMG_SENTINEL_CONNECTOR"
+          services="${services%,}"
+          echo "images_matrix={\"service\":[${services}]}" >> "$GITHUB_OUTPUT"
+
   lint-go:
     name: lint-go
     runs-on: ubuntu-latest
@@ -25,6 +218,8 @@ jobs:
 
   lint-console:
     name: lint-console
+    needs: [changes]
+    if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,8 +260,25 @@ jobs:
 
   test-integration:
     name: test-integration
+    needs: [changes]
+    if: needs.changes.outputs.test_integration == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.9.59-alpine
+        env:
+          CLICKHOUSE_USER: nightjar
+          CLICKHOUSE_PASSWORD: nightjar
+          CLICKHOUSE_DB: nightjar
+        ports:
+          - 9000:9000
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --user nightjar --password nightjar --query 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,14 +302,27 @@ jobs:
           test -n "$BIN"
           chmod +x "$BIN"
           echo "NJ_NUMBAT_BIN=${BIN}" >> "$GITHUB_ENV"
-      - name: Integration tests (testcontainers-go PostgreSQL + ingest gateway)
+      # goose v3.30.2 needs Go >= 1.26 (the go.mod floor, ADR 0010);
+      # GOTOOLCHAIN=auto is kept for the install step.
+      - name: Install goose (pinned in versions.yaml)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: ClickHouse migrate up (for replay test)
+        run: goose -dir migrations/clickhouse clickhouse "tcp://nightjar:nightjar@localhost:9000/nightjar" up
+      - name: Integration tests (testcontainers-go PostgreSQL + ingest gateway + ClickHouse replay)
         env:
           NJ_NUMBAT_BIN: ${{ env.NJ_NUMBAT_BIN }}
           NJ_ACCEPTANCE_RECORDS: "1000"
+          NJ_CLICKHOUSE_DSN: "clickhouse://nightjar:nightjar@localhost:9000/nightjar"
         run: make test-integration
 
   ingest-acceptance:
     name: ingest-acceptance
+    needs: [changes]
+    if: needs.changes.outputs.ingest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -131,6 +356,8 @@ jobs:
 
   local-stack:
     name: local-stack
+    needs: [changes]
+    if: needs.changes.outputs.stack == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -148,6 +375,8 @@ jobs:
 
   migrations:
     name: migrations
+    needs: [changes]
+    if: needs.changes.outputs.stack == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -215,6 +444,8 @@ jobs:
 
   mock-decider-e2e:
     name: mock-decider-e2e
+    needs: [changes]
+    if: needs.changes.outputs.mock_decider == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -273,25 +504,15 @@ jobs:
 
   images:
     name: images (${{ matrix.service }})
+    needs: [changes]
+    if: needs.changes.outputs.images_matrix != '{"service":[]}'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        service:
-          - api-server
-          - batch-scheduler
-          - correlator
-          - decider-gateway
-          - ingest-gateway
-          - investigation-worker
-          - njagent
-          - normalizer
-          - notifier
-          - screen-worker
-          - sentinel-connector
+      matrix: ${{ fromJson(needs.changes.outputs.images_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
