@@ -65,7 +65,12 @@ use the `nightjar_app` role (never the table owner). See
 - `cmd/` — one Go entrypoint per service, from the spec appendix.
 - `internal/` — shared Go packages. Each is a placeholder for now.
 - `console/` — React app placeholder, wired as a pnpm workspace.
-  The real app scaffold arrives in Phase 3.
+  The real app scaffold arrives in Phase 3. Generated API types
+  and client live in `console/src/api/` (T0.7).
+- `api/openapi.yaml` — OpenAPI 3.1 contract (health, auth,
+  tenant). `internal/api/gen.go` and
+  `console/src/api/schema.d.ts` are generated from it
+  (`make generate`); CI fails on drift (T0.7, ADR 0010).
 - `deploy/compose/` — local dev stack (`make up` / `make down`, T0.3).
 - `testdata/numbat/` — synthetic fixture corpus, 130 labelled
   sessions (T0.6, see its README).

@@ -37,8 +37,14 @@ jobs:
         run: npm install --global pnpm@12.15.0
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
+      - name: Check generated TypeScript API types are current
+        run: |
+          make generate-ts
+          git diff --exit-code -- console/src/api/schema.d.ts
       - name: Lint console
         run: pnpm --filter @nightjar/console run lint
+      - name: Type-check console
+        run: pnpm --filter @nightjar/console exec tsc --noEmit -p tsconfig.json
 
   test:
     name: test
@@ -50,6 +56,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: Check generated Go API bindings are current
+        run: |
+          make generate-go
+          git diff --exit-code -- internal/api/gen.go
       - name: Unit tests
         run: make test
 
@@ -81,8 +91,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      # goose v3.30.2 needs Go >= 1.26 to build; GOTOOLCHAIN=auto fetches
-      # a newer toolchain for this install only (go.mod stays at 1.23).
+      # goose v3.30.2 needs Go >= 1.26 (the go.mod floor, ADR 0010);
+      # GOTOOLCHAIN=auto is kept for the install step.
       - name: Install goose (pinned in versions.yaml)
         env:
           GOTOOLCHAIN: auto

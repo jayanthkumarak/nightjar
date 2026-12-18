@@ -1,12 +1,13 @@
-.PHONY: build test lint up down e2e help
+.PHONY: build test lint generate generate-go generate-ts up down e2e help
 
 help:
 	@echo "build  - compile all Go packages"
 	@echo "test   - run all Go tests"
-	@echo "lint   - go vet (golangci-lint arrives with CI in T0.2)"
-	@echo "up     - not yet implemented (see T0.3)"
-	@echo "down   - not yet implemented (see T0.3)"
-	@echo "e2e    - not yet implemented (see T0.3 and T0.5)"
+	@echo "lint   - golangci-lint if present, else go vet (CI runs golangci-lint)"
+	@echo "generate - regenerate Go + TypeScript API bindings from api/openapi.yaml"
+	@echo "up     - start local dev stack (deploy/compose, T0.3)"
+	@echo "down   - stop local dev stack and remove its volumes"
+	@echo "e2e    - not yet implemented (needs the Phase 1/2 pipeline)"
 
 build:
 	go build ./...
@@ -16,6 +17,14 @@ test:
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else echo "golangci-lint not found; falling back to go vet (CI runs golangci-lint, see docs/adr/0005-ci-pinning-and-scope.md)"; go vet ./...; fi
+
+generate-go: ## Regenerate Go API bindings from api/openapi.yaml (pinned oapi-codegen, ADR 0010)
+	cd api && go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0 -config oapi-codegen.yaml openapi.yaml
+
+generate-ts: ## Regenerate console TypeScript types from api/openapi.yaml
+	pnpm --filter @nightjar/console exec openapi-typescript ../api/openapi.yaml -o src/api/schema.d.ts
+
+generate: generate-go generate-ts ## Regenerate all API bindings
 
 up:
 	docker compose -f deploy/compose/docker-compose.yml up -d --wait --wait-timeout 90
