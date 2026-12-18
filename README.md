@@ -8,6 +8,21 @@ screens and investigates sessions. Alerts go to the web console and to
 Microsoft Sentinel. There is no multi-tenancy (see
 `docs/adr/0013-remove-tenancy-completely.md`).
 
+## Architecture
+
+![Nightjar architecture — built pipeline vs. T1.3 normalizer](docs/architecture/nightjar-t1.3.svg)
+
+Solid gray is already built; orange/blue with a ★ is what the T1.3
+normalizer added in PR #16; dashed gray is future work that does not
+exist yet. See [Architecture diagrams](docs/architecture/README.md)
+for the full breakdown, and edit the source at
+[nightjar-t1.3.excalidraw](docs/architecture/nightjar-t1.3.excalidraw)
+(open it at excalidraw.com, then re-export the SVG). This figure uses
+a relative path on purpose: on this private repo a
+`raw.githubusercontent.com` embed returns 404 to anonymous fetchers
+(including GitHub's image proxy), while a committed relative path
+renders for signed-in readers.
+
 ## Quickstart
 
 This is the Gate 0 path: clone to a running local stack, in order.
