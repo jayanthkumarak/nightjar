@@ -1,17 +1,17 @@
 // Command api-server serves the Nightjar control-plane API
-// (api/openapi.yaml). Skeleton from T0.7: generated handlers with
-// fixture data behind the real routing and contract tests;
-// persistence and auth arrive in Phase 3.
+// (api/openapi.yaml).
 package main
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/pg"
+	"github.com/jayanthkumarak/nightjar/internal/telemetry"
 )
 
 // version is reported by GET /api/v1/health; packaging sets it via
@@ -19,26 +19,38 @@ import (
 var version = "dev"
 
 func main() {
-	addr := os.Getenv("NJ_HTTP_ADDR")
-	if addr == "" {
-		addr = ":8080"
+	logger := telemetry.NewJSONLogger(os.Stdout)
+
+	cfg, err := loadConfigFromEnv()
+	if err != nil {
+		logger.Error("api-server configuration error", "err", err)
+		os.Exit(1)
 	}
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           newHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	store, err := pg.NewStore(ctx, cfg.DatabaseDSN)
+	if err != nil {
+		logger.Error("api-server database connection failed", "err", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           newHandler(store, logger),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	slog.Info("api-server listening", "addr", addr, "version", version)
+	logger.Info("api-server listening", "addr", cfg.HTTPAddr, "version", version)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		slog.Error("api-server exited", "err", err)
+		logger.Error("api-server exited", "err", err)
 		os.Exit(1)
 	}
 }

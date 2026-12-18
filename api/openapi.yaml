@@ -12,6 +12,8 @@ tags:
   - name: health
   - name: auth
   - name: settings
+  - name: enrolment
+  - name: devices
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -90,6 +92,112 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /api/v1/enrolment-tokens:
+    post:
+      tags: [enrolment]
+      operationId: postEnrolmentTokens
+      summary: Create an enrolment token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrolmentTokenCreateRequest"
+      responses:
+        "201":
+          description: Enrolment token created. Plaintext token is returned once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrolmentTokenCreateResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    get:
+      tags: [enrolment]
+      operationId: getEnrolmentTokens
+      summary: List enrolment tokens
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Opaque cursor returned by a previous list response.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+          description: Maximum number of items to return (default 50, max 500).
+      responses:
+        "200":
+          description: Page of enrolment tokens (hashes are never returned).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrolmentTokenListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/enrolment-tokens/{token_id}/revoke:
+    post:
+      tags: [enrolment]
+      operationId: postEnrolmentTokenRevoke
+      summary: Revoke an enrolment token (idempotent)
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Token revoked (or already revoked).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrolmentToken"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/devices/{device_id}/rotate-secret:
+    post:
+      tags: [devices]
+      operationId: postDeviceRotateSecret
+      summary: Request device secret rotation on next config poll (idempotent)
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Device marked for secret rotation (or already pending).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
 components:
   securitySchemes:
     cookieAuth:
@@ -169,6 +277,112 @@ components:
         retention_days:
           type: integer
           minimum: 1
+    EnrolmentTokenCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        group_id:
+          type: ["string", "null"]
+          description: Optional device group assigned to devices enrolled with this token.
+        max_uses:
+          type: ["integer", "null"]
+          description: Maximum number of enrolments allowed (null means unlimited; must be >= 1 when set).
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Expiration timestamp (null means never expires; must be in the future when set).
+    EnrolmentToken:
+      type: object
+      additionalProperties: false
+      required: [id, uses, created_at]
+      properties:
+        id:
+          type: string
+          example: etok_0123456789abcdef
+        group_id:
+          type: ["string", "null"]
+        uses:
+          type: integer
+          minimum: 0
+        max_uses:
+          type: ["integer", "null"]
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    EnrolmentTokenCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [id, token, uses, created_at]
+      properties:
+        id:
+          type: string
+          example: etok_0123456789abcdef
+        token:
+          type: string
+          description: Plaintext enrolment token returned once at creation.
+        group_id:
+          type: ["string", "null"]
+        uses:
+          type: integer
+          minimum: 0
+        max_uses:
+          type: ["integer", "null"]
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    EnrolmentTokenListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrolmentToken"
+        next_cursor:
+          type: ["string", "null"]
+    DeviceSummary:
+      type: object
+      additionalProperties: false
+      required: [id, hostname, os, arch, mode, health, rotate_secret_pending]
+      properties:
+        id:
+          type: string
+          example: d_0123456789abcdef
+        group_id:
+          type: ["string", "null"]
+        hostname:
+          type: string
+        os:
+          type: string
+        arch:
+          type: string
+        mode:
+          type: string
+          enum: [full, lite]
+        health:
+          type: string
+          enum: [ok, degraded, stale, offline]
+        rotate_secret_pending:
+          type: boolean
+        last_seen_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
     Problem:
       type: object
       description: RFC 7807 problem document.
@@ -187,6 +401,9 @@ components:
         instance:
           type: string
           format: uri
+        code:
+          type: string
+          description: Optional machine-readable error code.
   responses:
     BadRequest:
       description: The request could not be understood or validated.
@@ -202,6 +419,18 @@ components:
             $ref: "#/components/schemas/Problem"
     Forbidden:
       description: The principal lacks permission for this operation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: The requested resource was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Conflict:
+      description: The request conflicts with the current state of the resource.
       content:
         application/problem+json:
           schema:
