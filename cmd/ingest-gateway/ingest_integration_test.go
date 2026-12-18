@@ -36,6 +36,7 @@ import (
 	tcredpanda "github.com/testcontainers/testcontainers-go/modules/redpanda"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // integrationInfra is the live backing stack for gateway integration tests:
@@ -125,6 +126,7 @@ func startIntegrationInfra(t *testing.T) *integrationInfra {
 	if err != nil {
 		t.Fatalf("redpanda seed broker: %v", err)
 	}
+	waitForKafkaProduceReady(t, seedBroker)
 
 	// Redis for the replay cache.
 	redisContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -194,6 +196,107 @@ func startIntegrationInfra(t *testing.T) *integrationInfra {
 		cipher: cipher, handler: handler, server: server, consumer: consumer,
 		uniqueSeen: map[string]int{},
 	}
+}
+
+// waitForKafkaProduceReady blocks until Redpanda can actually accept a
+// produce for the gateway's topics. The redpanda module's own wait only
+// proves the broker process started: it renders auto_create_topics_enabled
+// from its default (false) and nothing else in this repo creates topics,
+// so a produce to raw.numbat/dlq.ingest otherwise fails with
+// UNKNOWN_TOPIC_OR_PARTITION forever — CI run 50264296285 answered 503 for
+// the whole 8-minute ship window, not just during startup. Port mapping
+// (and even broker startup) is therefore not readiness: create both topics
+// explicitly, then poll metadata until each has a partition with a leader.
+func waitForKafkaProduceReady(t *testing.T, seedBroker string) {
+	t.Helper()
+	topics := []string{kafka.TopicRawNumbat, kafka.TopicDLQIngest}
+	client, err := kgo.NewClient(kgo.SeedBrokers(seedBroker))
+	if err != nil {
+		t.Fatalf("kafka readiness client: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	var lastErr error
+	for {
+		if err := createTopicsOnce(ctx, client, topics); err != nil {
+			lastErr = err
+		} else if err := topicsHaveLeader(ctx, client, topics); err != nil {
+			lastErr = err
+		} else {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("redpanda not produce-ready for %v within 90s: %v", topics, lastErr)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func createTopicsOnce(ctx context.Context, client *kgo.Client, topics []string) error {
+	req := &kmsg.CreateTopicsRequest{TimeoutMillis: 10_000}
+	for _, topic := range topics {
+		req.Topics = append(req.Topics, kmsg.CreateTopicsRequestTopic{
+			Topic:             topic,
+			NumPartitions:     1,
+			ReplicationFactor: 1,
+		})
+	}
+	resp, err := client.Request(ctx, req)
+	if err != nil {
+		return err
+	}
+	createResp, ok := resp.(*kmsg.CreateTopicsResponse)
+	if !ok {
+		return fmt.Errorf("create topics: unexpected response %T", resp)
+	}
+	for _, topic := range createResp.Topics {
+		// 0 = ok, 36 = TOPIC_ALREADY_EXISTS (a poll retry after a lost ack).
+		if topic.ErrorCode != 0 && topic.ErrorCode != 36 {
+			return fmt.Errorf("create topic %s: kafka error code %d", topic.Topic, topic.ErrorCode)
+		}
+	}
+	return nil
+}
+
+func topicsHaveLeader(ctx context.Context, client *kgo.Client, topics []string) error {
+	req := &kmsg.MetadataRequest{}
+	for _, topic := range topics {
+		name := topic
+		req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &name})
+	}
+	resp, err := client.Request(ctx, req)
+	if err != nil {
+		return err
+	}
+	metaResp, ok := resp.(*kmsg.MetadataResponse)
+	if !ok {
+		return fmt.Errorf("metadata: unexpected response %T", resp)
+	}
+	if len(metaResp.Topics) != len(topics) {
+		return fmt.Errorf("metadata: got %d topics, want %d", len(metaResp.Topics), len(topics))
+	}
+	for _, topic := range metaResp.Topics {
+		name := ""
+		if topic.Topic != nil {
+			name = *topic.Topic
+		}
+		if topic.ErrorCode != 0 {
+			return fmt.Errorf("metadata topic %s: kafka error code %d", name, topic.ErrorCode)
+		}
+		leaderReady := false
+		for _, partition := range topic.Partitions {
+			if partition.ErrorCode == 0 && partition.Leader >= 0 {
+				leaderReady = true
+			}
+		}
+		if !leaderReady {
+			return fmt.Errorf("metadata topic %s: no partition leader yet", name)
+		}
+	}
+	return nil
 }
 
 func (fx *integrationInfra) createFullDevice(t *testing.T, deviceID, secret string) {

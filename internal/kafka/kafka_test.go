@@ -3,11 +3,13 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/twmb/franz-go/pkg/kerr"
 )
 
 func TestTopicConstants(t *testing.T) {
@@ -122,4 +124,63 @@ func TestNewFranzProducerValidation(t *testing.T) {
 	}
 	nilProducer.Close() // must not panic
 	var _ Producer = p
+}
+
+func TestProduceWithRetrySucceedsAfterTransientFailures(t *testing.T) {
+	attempts := 0
+	err := produceWithRetry(context.Background(), []time.Duration{0, 0}, func(context.Context) error {
+		attempts++
+		if attempts < 3 {
+			return kerr.LeaderNotAvailable
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("produceWithRetry: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}
+
+func TestProduceWithRetryDoesNotRetryPermanentError(t *testing.T) {
+	attempts := 0
+	err := produceWithRetry(context.Background(), []time.Duration{0, 0}, func(context.Context) error {
+		attempts++
+		return kerr.MessageTooLarge
+	})
+	if !errors.Is(err, kerr.MessageTooLarge) {
+		t.Fatalf("err = %v, want MessageTooLarge", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (permanent errors are not retried)", attempts)
+	}
+}
+
+func TestProduceWithRetryBoundsAttemptsAndStopsOnCancel(t *testing.T) {
+	attempts := 0
+	err := produceWithRetry(context.Background(), []time.Duration{0, 0}, func(context.Context) error {
+		attempts++
+		return errors.New("dial tcp: connect: connection refused")
+	})
+	if err == nil {
+		t.Fatal("want error after bounded attempts")
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attempts = 0
+	err = produceWithRetry(ctx, []time.Duration{0, 0}, func(context.Context) error {
+		attempts++
+		return kerr.LeaderNotAvailable
+	})
+	if err == nil {
+		t.Fatal("want error for cancelled context")
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (no retry once ctx is done)", attempts)
+	}
 }

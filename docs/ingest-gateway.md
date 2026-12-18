@@ -154,7 +154,13 @@ never logged.
   replay-cache hit and Redis fail-open, per-device limiter eviction bound.
 - Integration (`//go:build integration`, needs Docker):
   `go test -tags=integration ./cmd/ingest-gateway/` starts PostgreSQL 16
-  (goose migrations), Redpanda, and Redis via testcontainers and covers
+  (goose migrations), Redpanda, and Redis via testcontainers. Redpanda is
+  not produce-ready when its ports map or its process starts: the harness
+  creates `raw.numbat`/`dlq.ingest` explicitly (testcontainers renders
+  `auto_create_topics_enabled=false` by default, so nothing else creates
+  them) and polls metadata until both topics have a partition leader
+  before the gateway is called; the producer also retries a transient
+  produce failure a bounded number of times before answering `503`. It covers
   end-to-end HMAC/bearer ingest, replay suppression, DLQ routing, `503`
   on broker failure, and the `TestIntegrationNumbatShipAcceptance` run:
   real `numbat ship` (`NJ_NUMBAT_BIN`, `NJ_ACCEPTANCE_RECORDS`, default

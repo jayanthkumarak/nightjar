@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -104,8 +105,56 @@ func NewFranzProducer(brokers []string, clientID string) (*FranzProducer, error)
 	return &FranzProducer{client: client}, nil
 }
 
+// produceRetryBackoffs bounds the in-request retry of a transient produce
+// failure: 3 attempts in total, so a broker that is still starting (or
+// briefly unreachable during a deploy) does not fail a whole batch, while
+// a down broker still surfaces 503 promptly for ship to replay.
+var produceRetryBackoffs = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+
+// isTransientProduceError reports whether a produce failure may clear on a
+// prompt retry. Kafka errors franz-go marks non-retriable (too large,
+// authorization, invalid config, ...) are permanent and never retried.
+// Non-Kafka errors here are dial/metadata/timeout failures from a broker
+// that is not yet accepting produces, which are transient by nature.
+func isTransientProduceError(err error) bool {
+	var kerrErr *kerr.Error
+	if errors.As(err, &kerrErr) {
+		return kerrErr.Retriable
+	}
+	return true
+}
+
+// produceWithRetry runs attempt until it succeeds, fails permanently, the
+// context ends, or the bounded backoff schedule is exhausted.
+func produceWithRetry(ctx context.Context, backoffs []time.Duration, attempt func(context.Context) error) error {
+	var err error
+	for i := 0; ; i++ {
+		if err = attempt(ctx); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || !isTransientProduceError(err) || i >= len(backoffs) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoffs[i]):
+		}
+	}
+}
+
 // ProduceBatch produces every message and returns an error if any record
-// fails, so the handler can answer 503 and let ship replay the batch.
+// fails, so the handler can answer 503 and let ship replay the batch. A
+// transient failure is retried a bounded number of times first (see
+// produceRetryBackoffs); permanent errors return immediately.
+//
+// Retry safety: franz-go's idempotent producer already dedupes retries
+// inside one ProduceSync call. A re-attempt here is a new ProduceSync, so
+// if the first attempt landed but its ack was lost, the broker may store
+// the records twice. That is the same duplicate ship's whole-batch replay
+// after a 503 already creates: every envelope carries an identical
+// dedupe_key and the T1.3 normalizer dedupes on it, so no new semantic
+// duplicate is introduced.
 func (p *FranzProducer) ProduceBatch(ctx context.Context, msgs []Message) error {
 	if p == nil || p.client == nil {
 		return errors.New("kafka producer is not initialized")
@@ -113,21 +162,23 @@ func (p *FranzProducer) ProduceBatch(ctx context.Context, msgs []Message) error 
 	if len(msgs) == 0 {
 		return nil
 	}
-	records := make([]*kgo.Record, 0, len(msgs))
-	for _, m := range msgs {
-		records = append(records, &kgo.Record{
-			Topic: m.Topic,
-			Key:   []byte(m.Key),
-			Value: m.Value,
-		})
-	}
-	results := p.client.ProduceSync(ctx, records...)
-	for _, r := range results {
-		if r.Err != nil {
-			return fmt.Errorf("produce to %s: %w", r.Record.Topic, r.Err)
+	return produceWithRetry(ctx, produceRetryBackoffs, func(ctx context.Context) error {
+		records := make([]*kgo.Record, 0, len(msgs))
+		for _, m := range msgs {
+			records = append(records, &kgo.Record{
+				Topic: m.Topic,
+				Key:   []byte(m.Key),
+				Value: m.Value,
+			})
 		}
-	}
-	return nil
+		results := p.client.ProduceSync(ctx, records...)
+		for _, r := range results {
+			if r.Err != nil {
+				return fmt.Errorf("produce to %s: %w", r.Record.Topic, r.Err)
+			}
+		}
+		return nil
+	})
 }
 
 // Close flushes and shuts down the client.
