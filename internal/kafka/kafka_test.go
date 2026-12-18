@@ -92,7 +92,7 @@ func TestNewIngestIDUniqueSorted(t *testing.T) {
 	if _, err := ulid.Parse(a); err != nil {
 		t.Fatalf("parse ULID: %v", err)
 	}
-	if !(a < b) {
+	if a >= b {
 		t.Fatalf("ULIDs not monotonic: %s >= %s", a, b)
 	}
 }
@@ -121,8 +121,5 @@ func TestNewFranzProducerValidation(t *testing.T) {
 		t.Fatal("want error for nil producer")
 	}
 	nilProducer.Close() // must not panic
-	var iface Producer = p
-	if iface == nil {
-		t.Fatal("FranzProducer must satisfy Producer")
-	}
+	var _ Producer = p
 }
