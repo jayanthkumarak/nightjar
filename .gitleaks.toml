@@ -1,0 +1,34 @@
+# Nightjar secret-scanning config for gitleaks (pinned in versions.yaml: ci.gitleaks).
+# Extends the default gitleaks rules with Nightjar-specific secret formats.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "nightjar-enrolment-token"
+description = "Nightjar device enrolment token (enr_...)."
+regex = '''enr_[A-Za-z0-9_-]{32,}'''
+tags = ["nightjar", "token"]
+
+[[rules]]
+id = "nightjar-api-key"
+description = "Nightjar live API key (nj_live_...)."
+regex = '''nj_live_[A-Za-z0-9_-]{20,}'''
+tags = ["nightjar", "api-key"]
+
+[[rules]]
+id = "nightjar-master-key-assignment"
+description = "Nightjar master secret-encryption key assignment."
+regex = '''NJ_SECRET_ENCRYPTION_KEY\s*[:=]\s*["']?[A-Za-z0-9+/=]{32,}["']?'''
+tags = ["nightjar", "encryption-key"]
+
+# Narrow allowlists: local-dev fixtures and synthetic tests only.
+# Appended to (not replacing) the default allowlists when extending.
+[allowlist]
+description = "Local-dev fixtures and synthetic test data that intentionally contain placeholder secrets."
+paths = [
+  '''(?:^|/)deploy/compose/.*$''',
+  '''(?:^|/)migrations/postgres/00001_deployment_settings\.sql$''',
+  '''(?:^|/)testdata/.*$''',
+  '''.*_test\.go$''',
+]

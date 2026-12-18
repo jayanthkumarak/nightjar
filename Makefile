@@ -1,10 +1,11 @@
-.PHONY: build test test-integration lint generate generate-go generate-ts up down e2e help
+.PHONY: build test test-integration lint secret-scan generate generate-go generate-ts up down e2e help
 
 help:
 	@echo "build            - compile all Go packages"
 	@echo "test             - run all Go unit and contract tests"
 	@echo "test-integration - run Go integration tests (requires Docker)"
 	@echo "lint             - golangci-lint if present, else go vet (CI runs golangci-lint)"
+	@echo "secret-scan      - scan git history for secrets (pinned gitleaks, see versions.yaml)"
 	@echo "generate         - regenerate Go + TypeScript API bindings from OpenAPI specs"
 	@echo "up               - start local dev stack (deploy/compose, T0.3)"
 	@echo "down             - stop local dev stack and remove its volumes"
@@ -21,6 +22,27 @@ test-integration:
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else echo "golangci-lint not found; falling back to go vet (CI runs golangci-lint, see docs/adr/0005-ci-pinning-and-scope.md)"; go vet ./...; fi
+
+secret-scan: ## Scan git history for secrets with the pinned gitleaks release (see versions.yaml)
+	@set -eu; \
+	version=$$(sed -n 's/^  gitleaks: *//p' versions.yaml); \
+	sha=$$(sed -n 's/^  gitleaks_linux_x64_sha256: *//p' versions.yaml); \
+	num=$$(printf '%s' "$$version" | sed 's/^v//'); \
+	os=$$(uname -s); arch=$$(uname -m); \
+	if [ "$$os" = Linux ] && [ "$$arch" = x86_64 ]; then plat=linux_x64; want="$$sha"; \
+	elif [ "$$os" = Darwin ] && [ "$$arch" = arm64 ]; then plat=darwin_arm64; want=""; \
+	elif [ "$$os" = Darwin ] && [ "$$arch" = x86_64 ]; then plat=darwin_x64; want=""; \
+	elif [ "$$os" = Linux ] && [ "$$arch" = aarch64 ]; then plat=linux_arm64; want=""; \
+	else echo "secret-scan: unsupported platform $$os/$$arch" >&2; exit 1; fi; \
+	if command -v sha256sum >/dev/null 2>&1; then sum256="sha256sum"; else sum256="shasum -a 256"; fi; \
+	tarball="gitleaks_$${num}_$${plat}.tar.gz"; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	curl -sSL -o "$$tmp/$$tarball" "https://github.com/gitleaks/gitleaks/releases/download/$$version/$$tarball"; \
+	if [ -n "$$want" ]; then printf '%s  %s\n' "$$want" "$$tmp/$$tarball" | $$sum256 -c -; \
+	else curl -sSL -o "$$tmp/checksums.txt" "https://github.com/gitleaks/gitleaks/releases/download/$$version/gitleaks_$${num}_checksums.txt"; \
+	(cd "$$tmp" && grep -F " $$tarball" checksums.txt | $$sum256 -c -); fi; \
+	tar -xzf "$$tmp/$$tarball" -C "$$tmp" gitleaks; \
+	"$$tmp/gitleaks" git --config .gitleaks.toml --redact -v
 
 generate-go: ## Regenerate Go API bindings from api/openapi.yaml and api/agent-openapi.yaml (pinned oapi-codegen, ADR 0010)
 	mkdir -p internal/api internal/agentapi

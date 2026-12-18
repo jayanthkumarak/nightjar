@@ -194,6 +194,31 @@ jobs:
           go-version-file: go.mod
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
 
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: gitleaks scans every commit, not just HEAD.
+          fetch-depth: 0
+      # gitleaks version + SHA-256 pinned in versions.yaml (ci.gitleaks*).
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          set -eu
+          VERSION="v8.30.1"
+          NUM="${VERSION#v}"
+          SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          TARBALL="gitleaks_${NUM}_linux_x64.tar.gz"
+          curl -sSL -o /tmp/"${TARBALL}" "https://github.com/gitleaks/gitleaks/releases/download/${VERSION}/${TARBALL}"
+          echo "${SHA256}  /tmp/${TARBALL}" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/"${TARBALL}" -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Scan git history for secrets
+        run: gitleaks git --config .gitleaks.toml --redact -v
+
   images:
     name: images (${{ matrix.service }})
     runs-on: ubuntu-latest
