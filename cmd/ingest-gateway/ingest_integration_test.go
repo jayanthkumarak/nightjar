@@ -182,7 +182,6 @@ func startIntegrationInfra(t *testing.T) *integrationInfra {
 		kgo.SeedBrokers(seedBroker),
 		kgo.ConsumeTopics(kafka.TopicRawNumbat, kafka.TopicDLQIngest),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.DisableAutoCommit(),
 	)
 	if err != nil {
 		t.Fatalf("kafka consumer: %v", err)
