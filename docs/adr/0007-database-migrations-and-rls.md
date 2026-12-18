@@ -7,6 +7,12 @@ adoption. Three decisions were put to the user and answered:
 child tables gain tenant_id, five detailed ClickHouse tables now
 (usage deferred), and the goose ClickHouse driver.
 
+Superseded in part by ADR 0013 (2026-12-17): every tenancy and
+row-level-security decision below is superseded by complete
+removal of tenancy. The remaining migration decisions (goose for
+PostgreSQL, versioned SQL for ClickHouse, TEXT ids, timestamptz,
+jsonb, append-only audit grants) stand.
+
 ## Context
 
 Spec T0.4 requires goose migrations for PostgreSQL and versioned
