@@ -1,7 +1,6 @@
 -- +goose NO TRANSACTION
 -- +goose Up
 CREATE TABLE IF NOT EXISTS nightjar.agent_events (
-    tenant_id String,
     device_id String,
     user_ref String,
     session_key String,
@@ -35,7 +34,7 @@ CREATE TABLE IF NOT EXISTS nightjar.agent_events (
     raw String CODEC(ZSTD(1))
 ) ENGINE = ReplacingMergeTree(received_at)
 PARTITION BY toYYYYMM(ts)
-ORDER BY (tenant_id, device_id, session_key, ts, event_id)
+ORDER BY (device_id, session_key, ts, event_id)
 TTL expire_at;
 
 -- +goose Down

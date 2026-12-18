@@ -121,30 +121,28 @@ jobs:
           test "$TABLES" = "0"
           goose -dir migrations/clickhouse clickhouse "$DSN" up
           goose -dir migrations/clickhouse clickhouse "$DSN" status
-      - name: RLS catalog assertions
-        run: |
-          COUNT=$(docker run --rm --network host postgres:16-alpine psql "host=localhost user=nightjar password=nightjar dbname=nightjar" -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity")
-          echo "RLS forced tenant tables: $COUNT"
-          test "$COUNT" = "19"
-      - name: Tenant isolation test as nightjar_app
+      - name: Verify no RLS remains and nightjar_app grants are least-privilege
         run: |
           OWNER="host=localhost user=nightjar password=nightjar dbname=nightjar"
           APP="host=localhost user=nightjar_app password=nightjar-app-dev dbname=nightjar"
-          docker run --rm --network host postgres:16-alpine psql "$OWNER" -v ON_ERROR_STOP=1 -c "INSERT INTO tenants (id, name) VALUES ('tenant-a', 'A'), ('tenant-b', 'B')" -c "INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-1', 'LAPTOP-1')"
-          UNSET=$(docker run --rm --network host postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
-          echo "devices visible with app.tenant_id unset: $UNSET"
-          test "$UNSET" = "0"
-          WRONG=$(docker run --rm --network host -e PGOPTIONS="-c app.tenant_id=tenant-b" postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
-          echo "devices visible as tenant-b: $WRONG"
-          test "$WRONG" = "0"
-          RIGHT=$(docker run --rm --network host -e PGOPTIONS="-c app.tenant_id=tenant-a" postgres:16-alpine psql "$APP" -tqAc "SELECT count(*) FROM devices")
-          echo "devices visible as tenant-a: $RIGHT"
-          test "$RIGHT" = "1"
-          if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "SET app.tenant_id = 'tenant-b'; INSERT INTO devices (tenant_id, id, hostname) VALUES ('tenant-a', 'device-2', 'LAPTOP-2')"; then
-            echo "cross-tenant INSERT unexpectedly succeeded"
+          RLS=$(docker run --rm --network host postgres:16-alpine psql "$OWNER" -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relrowsecurity")
+          echo "zero RLS tables expected, got: $RLS"
+          test "$RLS" = "0"
+          docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "INSERT INTO deployment_settings (id, org_name) VALUES ('default', 'Grant Check')" -c "UPDATE deployment_settings SET org_name = 'Grant Check 2' WHERE id = 'default'" -c "SELECT id, org_name FROM deployment_settings"
+          if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "DELETE FROM deployment_settings WHERE id = 'default'"; then
+            echo "DELETE on deployment_settings unexpectedly succeeded for nightjar_app"
             exit 1
           fi
-          echo "cross-tenant INSERT correctly refused"
+          docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "INSERT INTO audit_log (id, action) VALUES ('audit-grant-check', 'grant_check')" -c "SELECT count(*) FROM audit_log WHERE id = 'audit-grant-check'"
+          if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "UPDATE audit_log SET action = 'tampered' WHERE id = 'audit-grant-check'"; then
+            echo "UPDATE on audit_log unexpectedly succeeded for nightjar_app"
+            exit 1
+          fi
+          if docker run --rm --network host postgres:16-alpine psql "$APP" -v ON_ERROR_STOP=1 -c "DELETE FROM audit_log WHERE id = 'audit-grant-check'"; then
+            echo "DELETE on audit_log unexpectedly succeeded for nightjar_app"
+            exit 1
+          fi
+          echo "nightjar_app grant checks passed"
       - name: Stop local stack and remove volumes
         if: always()
         run: make down

@@ -46,7 +46,7 @@ Host ports in the local stack:
 ## Status
 
 Phase 0 is complete: T0.1–T0.7 merged as PRs #1–#7 (scaffold, CI,
-local stack, database migrations + RLS, mock Decider, fixture
+local stack, database migrations, mock Decider, fixture
 corpus, OpenAPI skeleton). Most product services in `cmd/` are still
 placeholders; the real pieces so far are the compose stack, the
 migrations, `tools/mock-decider` + `tools/fixturegen`, and the API
@@ -103,10 +103,10 @@ goose -dir migrations/postgres postgres "postgres://nightjar:nightjar@localhost:
 goose -dir migrations/clickhouse clickhouse "tcp://nightjar:nightjar@localhost:9000/nightjar" up
 ```
 
-Tenant tables carry `tenant_id` first and RLS policies keyed on
-`current_setting('app.tenant_id', true)`; application connections
-use the `nightjar_app` role (never the table owner). See
-`docs/adr/0007-database-migrations-and-rls.md`.
+Application connections use the non-owner `nightjar_app` role with
+least-privilege grants per table (on `audit_log`, `SELECT` and
+`INSERT` only, enforcing append-only). See
+`docs/adr/0013-remove-tenancy-completely.md`.
 
 ## Layout
 
