@@ -25,3 +25,4 @@ local_stack:
   minio: docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z
   redis: redis:7-alpine
   mailpit: axllent/mailpit:v1.34.1
+  numbat_schema_commit: 3cf9fadfaeb60e63c570f1448feedbeecb23d544
