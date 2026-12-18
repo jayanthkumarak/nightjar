@@ -39,18 +39,29 @@ func (e *pgEnricher) Lookup(ctx context.Context, deviceID, userRef string) (norm
 	err = e.pool.QueryRow(ctx,
 		`SELECT display_name FROM device_users WHERE device_id = $1 AND user_ref = $2`,
 		deviceID, userRef).Scan(&displayName)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return normalize.Enrichment{}, err
+	}
 	if err == nil && displayName != nil {
 		enr.DisplayName = *displayName
 	}
 
 	if enr.DeviceGroupID != "" {
 		var policyID *string
-		if err := e.pool.QueryRow(ctx,
-			`SELECT policy_id FROM device_groups WHERE id = $1`, enr.DeviceGroupID).Scan(&policyID); err == nil && policyID != nil {
+		err = e.pool.QueryRow(ctx,
+			`SELECT policy_id FROM device_groups WHERE id = $1`, enr.DeviceGroupID).Scan(&policyID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return normalize.Enrichment{}, err
+		}
+		if err == nil && policyID != nil {
 			var version int
 			var policyJSON []byte
-			if err := e.pool.QueryRow(ctx,
-				`SELECT version, "json" FROM policies WHERE id = $1`, *policyID).Scan(&version, &policyJSON); err == nil {
+			err = e.pool.QueryRow(ctx,
+				`SELECT version, "json" FROM policies WHERE id = $1`, *policyID).Scan(&version, &policyJSON)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return normalize.Enrichment{}, err
+			}
+			if err == nil {
 				enr.PolicyVersion = version
 				enr.AllowDisplayName, enr.AllowProjectPath = normalize.ParsePolicyFlags(policyJSON)
 			}
@@ -58,8 +69,12 @@ func (e *pgEnricher) Lookup(ctx context.Context, deviceID, userRef string) (norm
 	}
 
 	var retention *int
-	if err := e.pool.QueryRow(ctx,
-		`SELECT retention_days FROM deployment_settings WHERE id = 'default'`).Scan(&retention); err == nil && retention != nil && *retention > 0 {
+	err = e.pool.QueryRow(ctx,
+		`SELECT retention_days FROM deployment_settings WHERE id = 'default'`).Scan(&retention)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return normalize.Enrichment{}, err
+	}
+	if err == nil && retention != nil && *retention > 0 {
 		enr.RetentionDays = *retention
 	}
 	// A missing device row is not an error: enrichment stays empty and

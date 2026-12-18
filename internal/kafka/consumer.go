@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -44,7 +45,9 @@ func NewFranzConsumer(brokers []string, clientID, group string, topics []string)
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topics...),
 		kgo.DisableAutoCommit(),
-		kgo.FetchMaxWait(500_000_000), // 500ms in nanoseconds via Duration below
+		// Broker waits at most 500ms for a fetch to fill. A bare integer
+		// here is nanoseconds, not milliseconds.
+		kgo.FetchMaxWait(500 * time.Millisecond),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("new kafka consumer: %w", err)
