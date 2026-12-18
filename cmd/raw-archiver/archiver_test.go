@@ -139,11 +139,11 @@ var testReceived = time.Date(2026, 12, 17, 18, 4, 11, 231_000_000, time.UTC)
 
 func envelopeBytes(t *testing.T, ingestID, deviceID string, receivedAt time.Time, record string) []byte {
 	t.Helper()
-	// Splice the record into the envelope verbatim: the Kafka wire
+	// Splice the record into the envelope verbatim, mirroring the
+	// gateway's kafka.MarshalEnvelope encoding: the Kafka wire
 	// carries the original line byte-identical (see
-	// docs/normalizer.md), and json.Marshal of an Envelope would
-	// compact insignificant whitespace out of the record before the
-	// archiver ever saw it.
+	// docs/normalizer.md), and this helper produces the same wire
+	// bytes while letting tests omit fields for malformed cases.
 	var b strings.Builder
 	b.WriteString(`{"envelope_version":1,"ingest_id":`)
 	writeJSONString(&b, ingestID)

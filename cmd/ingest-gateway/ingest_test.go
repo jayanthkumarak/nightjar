@@ -374,6 +374,43 @@ func TestIngestHMACValidPlain(t *testing.T) {
 	}
 }
 
+func TestIngestPreservesSpacedRecordVerbatim(t *testing.T) {
+	fx := newIngestFixture(t)
+	const devID, secret = "d_9999999999999999", "test-device-secret-spaced"
+	fx.store.addFullDevice(t, fx.cipher, devID, secret)
+
+	// Spaced, key-order-variant, unicode line that still carries every
+	// field the event schema requires.
+	spaced := `{ "evidence": {"artifact_type": "a"},  "confidence": "high", "event_type": "command.exec", "source_type": "hook", "source_agent": "claude-code", "event_id": "evt_spaced", "endpoint": {"uid": "1",  "username": "u", "arch": "amd64", "os": "linux", "hostname": "h"}, "run_id": "run1", "record_type": "event", "schema_version": "0.5.0", "content_preview": "héllo → 世界" }`
+	body := []byte(spaced + "\n")
+	call := fx.post(devID, "u_alice", body, hmacHeaders(secret, ingestFixedNow, body))
+	if call.status != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", call.status, call.body)
+	}
+	got := decodeIngestSuccess(t, call.body)
+	if got.Accepted != 1 || got.Rejected != 0 {
+		t.Fatalf("accepted/rejected = %d/%d, want 1/0 (body %s)", got.Accepted, got.Rejected, call.body)
+	}
+	raw := fx.producer.forTopic(kafka.TopicRawNumbat)
+	if len(raw) != 1 {
+		t.Fatalf("raw.numbat produces = %d, want 1", len(raw))
+	}
+	// The Kafka wire itself must carry the record verbatim.
+	if !bytes.Contains(raw[0].Value, []byte(spaced)) {
+		t.Fatalf("produced wire does not contain record verbatim:\n wire %s\n want substring %q", raw[0].Value, spaced)
+	}
+	var env kafka.Envelope
+	if err := json.Unmarshal(raw[0].Value, &env); err != nil {
+		t.Fatal(err)
+	}
+	if string(env.Record) != spaced {
+		t.Fatalf("record not byte-identical:\n got %q\nwant %q", env.Record, spaced)
+	}
+	if env.DedupeKey != devID+":event:evt_spaced" {
+		t.Fatalf("dedupe_key = %q", env.DedupeKey)
+	}
+}
+
 func TestIngestHMACValidGzipped(t *testing.T) {
 	fx := newIngestFixture(t)
 	const devID, secret = "d_bbbbbbbbbbbbbbbb", "test-device-secret-002"

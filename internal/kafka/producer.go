@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -44,6 +45,8 @@ const EnvelopeVersion = 1
 
 // Envelope wraps one accepted Numbat line (spec lines 292-305).
 // Record holds the original line byte-identical via json.RawMessage.
+// MarshalJSON splices Record verbatim so insignificant whitespace,
+// key order, and unicode inside the record survive encoding exactly.
 type Envelope struct {
 	EnvelopeVersion int             `json:"envelope_version"`
 	IngestID        string          `json:"ingest_id"`
@@ -55,6 +58,60 @@ type Envelope struct {
 	RecordType      string          `json:"record_type"`
 	DedupeKey       string          `json:"dedupe_key"`
 	Record          json.RawMessage `json:"record"`
+}
+
+// MarshalJSON encodes the envelope with the Record bytes spliced in
+// verbatim. encoding/json would compact a json.RawMessage, rewriting
+// insignificant whitespace inside the original line, so the record is
+// inserted after marshaling the remaining fields. The alias type is
+// derived from Envelope itself, so field names, order, and types track
+// the struct definition without duplicating it.
+//
+// Call MarshalJSON directly (or MarshalEnvelope) to produce Kafka wire
+// bytes: json.Marshal(env) invokes MarshalJSON but then compacts its
+// result, so it does not preserve the record verbatim.
+func (e Envelope) MarshalJSON() ([]byte, error) {
+	if e.Record != nil && !json.Valid(e.Record) {
+		// Surface the same kind of failure json.Marshal returns for an
+		// invalid RawMessage (invalid JSON or an empty non-nil slice).
+		var probe bytes.Buffer
+		if err := json.Compact(&probe, e.Record); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("json: invalid record")
+	}
+	// Marshal a copy with a null placeholder for record; the placeholder
+	// keeps the field present and in struct order while the verbatim
+	// bytes are spliced in below.
+	type Alias Envelope
+	aux := Alias(e)
+	aux.Record = json.RawMessage("null")
+	data, err := json.Marshal(aux)
+	if err != nil {
+		return nil, err
+	}
+	if e.Record == nil {
+		return data, nil
+	}
+	needle := []byte(`"record":null`)
+	idx := bytes.Index(data, needle)
+	if idx < 0 {
+		return nil, fmt.Errorf("json: envelope marshal: record field not found")
+	}
+	prefix := len(`"record":`)
+	out := make([]byte, 0, len(data)-len("null")+len(e.Record))
+	out = append(out, data[:idx+prefix]...)
+	out = append(out, e.Record...)
+	out = append(out, data[idx+len(needle):]...)
+	return out, nil
+}
+
+// MarshalEnvelope encodes env with its Record bytes verbatim; it is the
+// canonical way to produce raw.numbat wire bytes. It delegates to
+// Envelope.MarshalJSON directly so the result is not re-compacted by
+// encoding/json.
+func MarshalEnvelope(e Envelope) ([]byte, error) {
+	return e.MarshalJSON()
 }
 
 // DLQMessage is a rejected line routed to dlq.ingest for inspection.
