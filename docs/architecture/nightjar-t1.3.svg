@@ -3,101 +3,130 @@
 <rect x="0" y="0" width="1460" height="710" fill="#ffffff"/>
 <g filter="url(#rough)">
 <text x="30" y="34" font-size="26" fill="#1e1e1e">Nightjar — T1.3 Normalizer (PR #16)</text>
-<text x="30" y="58" font-size="14" fill="#495057">What exists today, and exactly what the normalizer adds: raw Numbat records in → AgentEvents in ClickHouse + Kafka out.</text>
-<rect x="30" y="150" width="190" height="96" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
-<text x="125.0" y="174" font-size="14" fill="#1e1e1e" text-anchor="middle">Numbat (endpoint)</text>
-<text x="125.0" y="192" font-size="12" fill="#343a40" text-anchor="middle">external sensor</text>
-<text x="125.0" y="210" font-size="12" fill="#343a40" text-anchor="middle">numbat ship · NDJSON</text>
-<rect x="260" y="150" width="220" height="96" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
+<text x="30" y="58" font-size="14" fill="#495057">What exists today, and exactly what the normalizer adds: raw records in → AgentEvents in ClickHouse + Kafka out.</text>
+<rect x="30" y="150" width="170" height="96" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
+<text x="115.0" y="174" font-size="14" fill="#1e1e1e" text-anchor="middle">Numbat (endpoint)</text>
+<text x="115.0" y="192" font-size="12" fill="#343a40" text-anchor="middle">external sensor</text>
+<text x="115.0" y="210" font-size="12" fill="#343a40" text-anchor="middle">numbat ship · NDJSON</text>
+
+<rect x="270" y="150" width="200" height="96" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
 <text x="370.0" y="174" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/ingest-gateway</text>
 <text x="370.0" y="192" font-size="12" fill="#343a40" text-anchor="middle">HMAC + schema valid.</text>
 <text x="370.0" y="210" font-size="12" fill="#343a40" text-anchor="middle">Redis replay cache</text>
-<rect x="520" y="140" width="210" height="116" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
-<text x="625.0" y="164" font-size="14" fill="#1e1e1e" text-anchor="middle">Kafka / Redpanda</text>
-<text x="625.0" y="182" font-size="12" fill="#343a40" text-anchor="middle">raw.numbat</text>
-<text x="625.0" y="200" font-size="12" fill="#343a40" text-anchor="middle">dlq.ingest</text>
-<rect x="520" y="52" width="210" height="56" rx="8" fill="#ffffff" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="625.0" y="76" font-size="14" fill="#1e1e1e" text-anchor="middle">raw.sentinel</text>
-<text x="625.0" y="94" font-size="12" fill="#343a40" text-anchor="middle">input topic · no writer yet</text>
-<rect x="770" y="120" width="300" height="176" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="3"/>
-<text x="920.0" y="144" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/normalizer  ★ NEW</text>
-<text x="920.0" y="162" font-size="12" fill="#343a40" text-anchor="middle">group: nightjar-normalizer</text>
-<text x="920.0" y="180" font-size="12" fill="#343a40" text-anchor="middle">manual offset commit</text>
-<text x="920.0" y="198" font-size="12" fill="#343a40" text-anchor="middle">map → AgentEvent (golden-tested)</text>
-<text x="920.0" y="216" font-size="12" fill="#343a40" text-anchor="middle">batch writer: 10,000 rows / 1s</text>
-<rect x="1110" y="120" width="320" height="176" rx="8" fill="#e7f5ff" stroke="#1971c2" stroke-width="3"/>
-<text x="1270.0" y="144" font-size="14" fill="#1e1e1e" text-anchor="middle">ClickHouse  nightjar.*</text>
-<text x="1270.0" y="162" font-size="12" fill="#343a40" text-anchor="middle">agent_events · signals</text>
-<text x="1270.0" y="180" font-size="12" fill="#343a40" text-anchor="middle">device_health · indicators</text>
-<text x="1270.0" y="198" font-size="12" fill="#343a40" text-anchor="middle">tables exist — first writes in PR #16</text>
-<rect x="260" y="340" width="270" height="110" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
+
+<rect x="540" y="140" width="180" height="116" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
+<text x="630.0" y="164" font-size="14" fill="#1e1e1e" text-anchor="middle">Kafka / Redpanda</text>
+<text x="630.0" y="182" font-size="12" fill="#343a40" text-anchor="middle">raw.numbat</text>
+<text x="630.0" y="200" font-size="12" fill="#343a40" text-anchor="middle">dlq.ingest</text>
+
+<rect x="800" y="52" width="260" height="56" rx="8" fill="#ffffff" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="930.0" y="76" font-size="14" fill="#1e1e1e" text-anchor="middle">raw.sentinel</text>
+<text x="930.0" y="94" font-size="12" fill="#343a40" text-anchor="middle">input topic · no writer yet</text>
+
+<rect x="800" y="120" width="260" height="176" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="3"/>
+<text x="930.0" y="152" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/normalizer  ★ NEW</text>
+<text x="930.0" y="170" font-size="12" fill="#343a40" text-anchor="middle">group: nightjar-normalizer</text>
+<text x="930.0" y="188" font-size="12" fill="#343a40" text-anchor="middle">manual offset commit</text>
+<text x="930.0" y="206" font-size="12" fill="#343a40" text-anchor="middle">map → AgentEvent (golden-tested)</text>
+<text x="930.0" y="224" font-size="12" fill="#343a40" text-anchor="middle">batch writer: 10,000 rows / 1s</text>
+
+<rect x="1140" y="120" width="290" height="176" rx="8" fill="#e7f5ff" stroke="#1971c2" stroke-width="3"/>
+<text x="1285.0" y="144" font-size="14" fill="#1e1e1e" text-anchor="middle">ClickHouse  nightjar.*</text>
+<text x="1285.0" y="162" font-size="12" fill="#343a40" text-anchor="middle">agent_events · signals</text>
+<text x="1285.0" y="180" font-size="12" fill="#343a40" text-anchor="middle">device_health · indicators</text>
+<text x="1285.0" y="198" font-size="12" fill="#343a40" text-anchor="middle">tables exist — first writes in PR #16</text>
+
+<rect x="270" y="340" width="250" height="110" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
 <text x="395.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Postgres (registry)</text>
 <text x="395.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">devices · device_groups · policies</text>
 <text x="395.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">device_users · deployment_settings</text>
 <text x="395.0" y="418" font-size="12" fill="#343a40" text-anchor="middle">via cmd/api-server enrolment API</text>
-<rect x="560" y="340" width="240" height="110" rx="8" fill="#f1f3f5" stroke="#495057" stroke-width="2"/>
-<text x="680.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Redis</text>
-<text x="680.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">replay cache (built)</text>
-<text x="680.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">nj:dedupe:&lt;key&gt; NX EX 604800 ★</text>
-<text x="680.0" y="418" font-size="12" fill="#343a40" text-anchor="middle">drop on hit</text>
-<rect x="30" y="340" width="190" height="110" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
-<text x="125.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Test fixtures</text>
-<text x="125.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">testdata/numbat/</text>
-<text x="125.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">tools/mock-decider</text>
-<rect x="1110" y="340" width="320" height="130" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="2"/>
-<text x="1270.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Normalizer routing ★</text>
-<text x="1270.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">events → events.normalized</text>
-<text x="1270.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">findings → signals + nightjar.signals</text>
-<text x="1270.0" y="418" font-size="12" fill="#343a40" text-anchor="middle">indicators → nightjar.indicators</text>
-<text x="1270.0" y="436" font-size="12" fill="#343a40" text-anchor="middle">diag / scan → nightjar.device_health</text>
-<text x="1270.0" y="454" font-size="12" fill="#343a40" text-anchor="middle">malformed → dlq.normalize</text>
+
+<rect x="550" y="340" width="220" height="110" rx="8" fill="#f1f3f5" stroke="#495057" stroke-width="2"/>
+<text x="660.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Redis</text>
+<text x="660.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">replay cache (built)</text>
+<text x="660.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">nj:dedupe:&lt;key&gt; NX EX 604800 ★</text>
+<text x="660.0" y="418" font-size="12" fill="#343a40" text-anchor="middle">drop on hit</text>
+
+<rect x="30" y="340" width="170" height="110" rx="8" fill="#e9ecef" stroke="#495057" stroke-width="2"/>
+<text x="115.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Test fixtures</text>
+<text x="115.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">testdata/numbat/</text>
+<text x="115.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">tools/mock-decider</text>
+
+<rect x="1140" y="340" width="290" height="130" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="2"/>
+<text x="1285.0" y="364" font-size="14" fill="#1e1e1e" text-anchor="middle">Normalizer routing ★</text>
+<text x="1285.0" y="382" font-size="12" fill="#343a40" text-anchor="middle">events → events.normalized</text>
+<text x="1285.0" y="400" font-size="12" fill="#343a40" text-anchor="middle">findings → signals + nightjar.signals</text>
+<text x="1285.0" y="418" font-size="12" fill="#343a40" text-anchor="middle">indicators → nightjar.indicators</text>
+<text x="1285.0" y="436" font-size="12" fill="#343a40" text-anchor="middle">diag / scan → nightjar.device_health</text>
+<text x="1285.0" y="454" font-size="12" fill="#343a40" text-anchor="middle">malformed → dlq.normalize</text>
+
 <rect x="30" y="520" width="190" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
 <text x="125.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/sentinel-connector</text>
 <text x="125.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
-<rect x="260" y="520" width="200" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="360.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/screen-worker</text>
-<text x="360.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">reads events.normalized</text>
-<text x="360.0" y="580" font-size="12" fill="#343a40" text-anchor="middle">+ Guardian Decider · future</text>
-<rect x="500" y="520" width="170" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="585.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/correlator</text>
-<text x="585.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
-<rect x="710" y="520" width="210" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="815.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/investigation-worker</text>
-<text x="815.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
-<rect x="960" y="520" width="170" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="1045.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">console</text>
-<text x="1045.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
-<rect x="1170" y="520" width="260" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
-<text x="1300.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/decider-gateway → Guardian</text>
-<text x="1300.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future · no Decider API call yet</text>
-<rect x="770" y="100" width="130" height="26" rx="6" fill="#fd7e14" stroke="#e8590c" stroke-width="2"/>
-<text x="835" y="118" font-size="12" fill="#ffffff" text-anchor="middle">NEW in PR #16</text>
-<path d="M220,198.0 L260,198.0" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
-<text x="240.0" y="192.0" font-size="11" fill="#343a40" text-anchor="middle">HTTPS ship</text>
-<path d="M480,198.0 L520,198.0" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
-<path d="M730,198.0 L770,208.0" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
-<text x="750.0" y="192.0" font-size="11" fill="#e8590c" text-anchor="middle">raw.numbat</text>
-<path d="M730,80.0 C730,100.0 920.0,100.0 920.0,120" fill="none" stroke="#e8590c" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrO)"/>
-<text x="825.0" y="74.0" font-size="11" fill="#e8590c" text-anchor="middle">raw.sentinel</text>
-<path d="M1070,208.0 L1110,208.0" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
-<text x="1090.0" y="202.0" font-size="11" fill="#e8590c" text-anchor="middle">batches</text>
-<path d="M530,395.0 C530,345.5 920.0,345.5 920.0,296" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
-<text x="665.0" y="256" font-size="11" fill="#e8590c" text-anchor="middle">enrichment cache (60s)</text>
-<path d="M800,395.0 C800,345.5 920.0,345.5 920.0,296" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
-<text x="900.0" y="304" font-size="11" fill="#e8590c" text-anchor="middle">dedupe</text>
-<path d="M370.0,246 C370.0,293.0 680.0,293.0 680.0,340" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
-<path d="M920.0,296 C920.0,318.0 1270.0,318.0 1270.0,340" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
-<path d="M125.0,520 L125.0,80 L520,80.0" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
-<path d="M460,552.0 L500,552.0" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
-<text x="480.0" y="546.0" font-size="11" fill="#868e96" text-anchor="middle">signals</text>
-<path d="M670,552.0 L710,552.0" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
-<text x="690.0" y="546.0" font-size="11" fill="#868e96" text-anchor="middle">investigations.requests</text>
-<path d="M920,552.0 L960,552.0" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
-<text x="940.0" y="546.0" font-size="11" fill="#868e96" text-anchor="middle">alerts</text>
-<path d="M460,552.0 L1170,552.0" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
-<rect x="30" y="610" width="1400" height="56" rx="8" fill="#ffffff" stroke="#495057" stroke-width="2"/>
-<text x="42" y="634" font-size="13" fill="#1e1e1e">Legend:  solid gray = already built  ·  orange/blue accent + ★ = added by PR #16 (normalizer)  ·  dashed gray = future / not in this PR</text>
-<text x="42" y="654" font-size="12" fill="#495057">Enrichment: hostname, group, policy version, retention (display name / project_path gated OFF by default)</text>
+
+<rect x="250" y="520" width="200" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="350.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/screen-worker</text>
+<text x="350.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">reads events.normalized</text>
+<text x="350.0" y="580" font-size="12" fill="#343a40" text-anchor="middle">+ Guardian Decider · future</text>
+
+<rect x="480" y="520" width="180" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="570.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/correlator</text>
+<text x="570.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
+
+<rect x="690" y="520" width="220" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="800.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/investigation-worker</text>
+<text x="800.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
+
+<rect x="940" y="520" width="170" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="1025.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">console</text>
+<text x="1025.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future / not in this PR</text>
+
+<rect x="1140" y="520" width="290" height="64" rx="8" fill="#f8f9fa" stroke="#868e96" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="1285.0" y="544" font-size="14" fill="#1e1e1e" text-anchor="middle">cmd/decider-gateway → Guardian</text>
+<text x="1285.0" y="562" font-size="12" fill="#343a40" text-anchor="middle">future · no Decider API call yet</text>
+
+<rect x="930" y="110" width="120" height="24" rx="6" fill="#fd7e14" stroke="#e8590c" stroke-width="2"/>
+<text x="990" y="127" font-size="12" fill="#ffffff" text-anchor="middle">NEW in PR #16</text>
+<path d="M200,198 L270,198" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
+<text x="235" y="186" font-size="11" fill="#343a40" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">HTTPS ship</text>
+
+<path d="M470,198 L540,198" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
+
+<path d="M720,198 L800,208" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
+<text x="760" y="186" font-size="11" fill="#e8590c" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">raw.numbat</text>
+
+<path d="M860,108 L860,120" fill="none" stroke="#e8590c" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrO)"/>
+
+<path d="M1060,208 L1140,208" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
+<text x="1100" y="196" font-size="11" fill="#e8590c" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">batches</text>
+
+<path d="M430,340 C430,312 850,312 850,296" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
+<text x="640" y="304" font-size="11" fill="#e8590c" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">enrichment cache (60s)</text>
+
+<path d="M770,395 C860,395 880,340 880,296" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
+<text x="859" y="348" font-size="12" fill="#e8590c" text-anchor="middle" font-weight="bold" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">dedupe</text>
+
+<path d="M370,246 C370,295 630,295 630,340" fill="none" stroke="#343a40" stroke-width="2" marker-end="url(#arr)"/>
+
+<path d="M1000,296 C1000,320 1285,320 1285,340" fill="none" stroke="#e8590c" stroke-width="2" marker-end="url(#arrO)"/>
+
+<path d="M125,520 L125,502 L18,502 L18,80 L800,80" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
+
+<path d="M450,552 L480,552" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
+<text x="465" y="506" font-size="11" fill="#868e96" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">signals</text>
+
+<path d="M660,552 L690,552" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
+<text x="675" y="506" font-size="11" fill="#868e96" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">investigations.requests</text>
+
+<path d="M910,552 L940,552" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
+<text x="925" y="506" font-size="11" fill="#868e96" text-anchor="middle" style="paint-order:stroke" stroke="#ffffff" stroke-width="3">alerts</text>
+
+<path d="M350,584 L350,600 L1285,600 L1285,584" fill="none" stroke="#868e96" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrG)"/>
+
 </g>
-<text x="30" y="692" font-size="11" fill="#868e96">Sources: docs/PRODUCT_SPEC.md · docs/normalizer.md · docs/PROGRESS.md · cmd/ tree on t1.3-normalizer. No Decider / Perplexity API call exists yet — shown dashed as future only.</text>
+<rect x="30" y="618" width="1400" height="56" rx="8" fill="#ffffff" stroke="#495057" stroke-width="2"/>
+<text x="42" y="642" font-size="13" fill="#1e1e1e">Legend:  solid gray = already built  ·  orange/blue accent + ★ = added by PR #16 (normalizer)  ·  dashed gray = future / not in this PR</text>
+<text x="42" y="662" font-size="12" fill="#495057">Enrichment: hostname, group, policy version, retention (display name / project_path gated OFF by default)</text>
+<text x="30" y="700" font-size="11" fill="#868e96">Sources: docs/PRODUCT_SPEC.md · docs/normalizer.md · docs/PROGRESS.md · cmd/ tree on t1.3-normalizer. No Decider / Perplexity API call exists yet — shown dashed as future only.</text>
 </svg>
