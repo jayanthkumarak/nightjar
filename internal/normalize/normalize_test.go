@@ -80,7 +80,9 @@ func TestGoldenCorpus(t *testing.T) {
 			}
 			out = append(out, string(b))
 		}
-		fh.Close()
+		if err := fh.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if err := sc.Err(); err != nil {
 			t.Fatal(err)
 		}

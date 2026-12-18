@@ -46,13 +46,21 @@ func run() error {
 	defer stop()
 
 	deduper := normalize.NewRedisDeduper(cfg.RedisAddr)
-	defer deduper.Close()
+	defer func() {
+		if err := deduper.Close(); err != nil {
+			slog.Error("close deduper", "error", err.Error())
+		}
+	}()
 
 	writer, err := ch.NewWriter(cfg.ClickHouseDSN, cfg.CHBatchRows, cfg.CHBatchInterval)
 	if err != nil {
 		return err
 	}
-	defer writer.Close()
+	defer func() {
+		if err := writer.Close(); err != nil {
+			slog.Error("close clickhouse writer", "error", err.Error())
+		}
+	}()
 
 	pool, err := pgxpool.New(ctx, cfg.PostgresDSN)
 	if err != nil {
