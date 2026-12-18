@@ -60,7 +60,7 @@ Status values: `Implemented` (works for its task scope),
 | `cmd/decider-gateway` | Placeholder | Scaffold only | T2.1 |
 | `cmd/investigation-worker` | Placeholder | Scaffold only | T2.5 |
 | `cmd/njagent` | Placeholder | Scaffold only | T4.1 |
-| `cmd/normalizer` | Placeholder | Scaffold only | T1.3 |
+| `cmd/normalizer` | Implemented | Consumes `raw.numbat`/`raw.sentinel`, dedupes in Redis, maps to `AgentEvent`, enriches from Postgres, writes ClickHouse batches, publishes `events.normalized`/`signals`/`dlq.normalize` (T1.3, see [normalizer.md](normalizer.md)) | None pending for T1.3 |
 | `cmd/notifier` | Placeholder | Scaffold only | T2.6 |
 | `cmd/screen-worker` | Placeholder | Scaffold only | T2.3 |
 | `cmd/sentinel-connector` | Placeholder | Scaffold only | T5.1/T5.2 |
@@ -72,9 +72,10 @@ Status values: `Implemented` (works for its task scope),
 | `internal/agentapi` | Implemented | Generated agent API bindings (`gen.go`) | Regenerated per spec change |
 | `internal/api` | Implemented | Generated admin API bindings (`gen.go`) | Regenerated per spec change |
 | `internal/auth` | Implemented | Fixture admin principal (dev only) | T3.1 (OIDC sessions, API keys) |
-| `internal/ch` | Placeholder | Doc only | T1.3 |
+| `internal/ch` | Implemented | ClickHouse batch writer (10,000 rows or 1 s) plus in-memory `ReplacingMergeTree` stand-in for tests (T1.3) | None pending for T1.3 |
 | `internal/hmac` | Implemented | HMAC-SHA256 verify, middleware, AES-256-GCM secret cipher | None pending |
-| `internal/kafka` | Placeholder | Doc only | T1.2 |
+| `internal/kafka` | Partial | franz-go producer and manual-commit consumer for the normalizer, keeping the T1.2 producer API (T1.3) | T1.2 (ingest gateway producer and envelope) |
+| `internal/normalize` | Implemented | Pure `AgentEvent` mapping, routing, Redis dedupe decision, enrichment cache, batch pipeline (T1.3) | None pending for T1.3 |
 | `internal/pg` | Implemented | PostgreSQL store: devices, tokens, policies, audit | Extended per task |
 | `internal/redact` | Placeholder | Doc only | T1.3 or later |
 | `internal/s3` | Placeholder | Doc only | T1.4 |
@@ -118,7 +119,7 @@ Status values: `Implemented` (works for its task scope),
 Remaining Phase 1 tasks (then Gate 1):
 
 - T1.2: ingest gateway, Numbat batch ingest endpoint.
-- T1.3: normalizer (dedupe, map to `AgentEvent`, ClickHouse writer).
+- T1.3: normalizer (dedupe, map to `AgentEvent`, ClickHouse writer). Implemented on `t1.3-normalizer`; live ClickHouse replay is covered by an `integration`-tagged test for CI (no Docker on the dev machine).
 - T1.4: raw archive (Kafka Connect S3 sink or small Go consumer).
 - T1.5: lite-mode guide and scripts (`deploy/lite/`).
 - T1.6: load test (k6 or Go load generator).

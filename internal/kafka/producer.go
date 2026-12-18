@@ -20,6 +20,16 @@ const (
 	TopicRawNumbat = "raw.numbat"
 	// TopicDLQIngest carries rejected lines for operator inspection.
 	TopicDLQIngest = "dlq.ingest"
+	// TopicRawSentinel carries Sentinel envelopes to the normalizer.
+	TopicRawSentinel = "raw.sentinel"
+	// TopicEventsNorm carries mapped AgentEvents from the normalizer.
+	TopicEventsNorm = "events.normalized"
+	// TopicSignals carries high-confidence signals from the normalizer.
+	TopicSignals = "signals"
+	// TopicDLQNormalize carries records the normalizer could not map.
+	TopicDLQNormalize = "dlq.normalize"
+	// ConsumerGroupNormal is the normalizer consumer group.
+	ConsumerGroupNormal = "nightjar-normalizer"
 )
 
 // SourceNumbat is the envelope source label for Numbat records.
