@@ -105,6 +105,13 @@ func NewFranzProducer(brokers []string, clientID string) (*FranzProducer, error)
 	return &FranzProducer{client: client}, nil
 }
 
+// produceTimeout bounds one ProduceBatch call. franz-go's ProduceSync
+// otherwise waits indefinitely for a broker that never answers (a refused
+// port blocks past 30s), so without this a down broker hangs the request
+// instead of surfacing 503 promptly for ship to replay. A healthy
+// acks=all batch lands in well under a second; 10s leaves ample headroom.
+const produceTimeout = 10 * time.Second
+
 // produceRetryBackoffs bounds the in-request retry of a transient produce
 // failure: 3 attempts in total, so a broker that is still starting (or
 // briefly unreachable during a deploy) does not fail a whole batch, while
@@ -162,6 +169,8 @@ func (p *FranzProducer) ProduceBatch(ctx context.Context, msgs []Message) error 
 	if len(msgs) == 0 {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, produceTimeout)
+	defer cancel()
 	return produceWithRetry(ctx, produceRetryBackoffs, func(ctx context.Context) error {
 		records := make([]*kgo.Record, 0, len(msgs))
 		for _, m := range msgs {

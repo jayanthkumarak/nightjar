@@ -126,6 +126,26 @@ func TestNewFranzProducerValidation(t *testing.T) {
 	var _ Producer = p
 }
 
+// A broker that never answers must fail ProduceBatch within
+// produceTimeout, not hang: the gateway answers 503 from this error, and
+// its caller's deadline (e.g. a ship client timeout) must not fire first.
+func TestProduceBatchUnreachableBrokerFailsWithinTimeout(t *testing.T) {
+	p, err := NewFranzProducer([]string{"127.0.0.1:1"}, "test-unreachable")
+	if err != nil {
+		t.Fatalf("new producer: %v", err)
+	}
+	defer p.Close()
+	start := time.Now()
+	err = p.ProduceBatch(context.Background(), []Message{{Topic: TopicRawNumbat, Key: "d_1", Value: []byte(`{}`)}})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("want error for unreachable broker")
+	}
+	if elapsed > 3*produceTimeout {
+		t.Fatalf("ProduceBatch took %s, want within %s", elapsed, 3*produceTimeout)
+	}
+}
+
 func TestProduceWithRetrySucceedsAfterTransientFailures(t *testing.T) {
 	attempts := 0
 	err := produceWithRetry(context.Background(), []time.Duration{0, 0}, func(context.Context) error {

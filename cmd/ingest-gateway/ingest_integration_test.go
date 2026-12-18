@@ -433,12 +433,12 @@ func TestIntegrationIngestEndToEnd(t *testing.T) {
 			`{"not-valid-json` + "\n" +
 			`{"schema_version":"9.9.9","record_type":"event","event_id":"it-evt-x"}` + "\n",
 	)
-	status, out := fx.post(hmacDev, "u_it", hmacBody, signHeaders(hmacSecret, now, hmacBody, nil))
+	status, hmacOut := fx.post(hmacDev, "u_it", hmacBody, signHeaders(hmacSecret, now, hmacBody, nil))
 	if status != http.StatusOK {
-		t.Fatalf("hmac status = %d, body = %s", status, out)
+		t.Fatalf("hmac status = %d, body = %s", status, hmacOut)
 	}
 	var got ingestSuccess
-	if err := json.Unmarshal(out, &got); err != nil {
+	if err := json.Unmarshal(hmacOut, &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Accepted != 2 || got.Rejected != 2 {
@@ -446,7 +446,7 @@ func TestIntegrationIngestEndToEnd(t *testing.T) {
 	}
 
 	liteBody := []byte(validIntegrationEvent("it-evt-101", "run-2") + "\n")
-	status, out = fx.post(liteDev, "u_lite", liteBody, map[string]string{
+	status, out := fx.post(liteDev, "u_lite", liteBody, map[string]string{
 		"Content-Type":  "application/x-ndjson",
 		"Authorization": "Bearer " + liteToken,
 	})
@@ -489,8 +489,8 @@ func TestIntegrationIngestEndToEnd(t *testing.T) {
 
 	// Replay the identical HMAC batch: stored 200, zero new produces.
 	status, replayOut := fx.post(hmacDev, "u_it", hmacBody, signHeaders(hmacSecret, now, hmacBody, nil))
-	if status != http.StatusOK || string(replayOut) != string(out) {
-		t.Fatalf("replay status = %d, body = %s, want stored %s", status, replayOut, out)
+	if status != http.StatusOK || string(replayOut) != string(hmacOut) {
+		t.Fatalf("replay status = %d, body = %s, want stored %s", status, replayOut, hmacOut)
 	}
 	fx.drainFor(15 * time.Second)
 	if len(fx.rawSeen) != 3 || len(fx.dlqSeen) != 2 {
