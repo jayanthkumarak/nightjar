@@ -34,7 +34,7 @@ func envelopeValue(t *testing.T) []byte {
 		DedupeKey: "d_1:event:evt_1",
 		Record:    json.RawMessage(`{"record_type":"event","run_id":"run_1","event_id":"evt_1","source_agent":"claude-code","source_type":"hook","timestamp":"2026-12-17T14:00:20Z","session_id":"ses_1","event_type":"session.start"}`),
 	}
-	b, err := json.Marshal(env)
+	b, err := env.MarshalJSON()
 	if err != nil {
 		t.Fatal(err)
 	}

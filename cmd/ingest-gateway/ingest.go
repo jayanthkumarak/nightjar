@@ -438,7 +438,7 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			DedupeKey:       dedupeKey,
 			Record:          append(json.RawMessage(nil), lineCopy...),
 		}
-		data, err := json.Marshal(env)
+		data, err := kafka.MarshalEnvelope(env)
 		if err != nil {
 			s.logger.Error("ingest envelope marshal failed", "trace_id", traceID, "device_id", deviceID, "err", err)
 			s.metrics.IncIngestBatch("kafka_error")

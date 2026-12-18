@@ -45,6 +45,8 @@ jobs:
               - '.github/workflows/ci.yml'
             test_integration:
               - 'cmd/ingest-gateway/**'
+              - 'cmd/raw-archiver/**'
+              - 'internal/s3/**'
               - 'internal/kafka/**'
               - 'internal/hmac/**'
               - 'internal/schema/**'
@@ -140,6 +142,13 @@ jobs:
               - 'go.sum'
               - 'Dockerfile'
               - '.dockerignore'
+            img_raw_archiver:
+              - 'cmd/raw-archiver/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
             img_screen_worker:
               - 'cmd/screen-worker/**'
               - 'internal/**'
@@ -172,6 +181,7 @@ jobs:
           IMG_NJAGENT: ${{ steps.filter.outputs.img_njagent }}
           IMG_NORMALIZER: ${{ steps.filter.outputs.img_normalizer }}
           IMG_NOTIFIER: ${{ steps.filter.outputs.img_notifier }}
+          IMG_RAW_ARCHIVER: ${{ steps.filter.outputs.img_raw_archiver }}
           IMG_SCREEN_WORKER: ${{ steps.filter.outputs.img_screen_worker }}
           IMG_SENTINEL_CONNECTOR: ${{ steps.filter.outputs.img_sentinel_connector }}
         run: |
@@ -197,6 +207,7 @@ jobs:
           add njagent "$IMG_NJAGENT"
           add normalizer "$IMG_NORMALIZER"
           add notifier "$IMG_NOTIFIER"
+          add raw-archiver "$IMG_RAW_ARCHIVER"
           add screen-worker "$IMG_SCREEN_WORKER"
           add sentinel-connector "$IMG_SENTINEL_CONNECTOR"
           services="${services%,}"

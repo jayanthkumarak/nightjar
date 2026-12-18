@@ -35,7 +35,7 @@ func TestEnvelopeJSONRoundTripByteIdentical(t *testing.T) {
 		DedupeKey:       "d_19c2:event:evt_01",
 		Record:          json.RawMessage(raw),
 	}
-	data, err := json.Marshal(env)
+	data, err := MarshalEnvelope(env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +54,136 @@ func TestEnvelopeJSONRoundTripByteIdentical(t *testing.T) {
 	for _, k := range []string{`"envelope_version"`, `"ingest_id"`, `"device_id"`, `"user_ref"`, `"received_at"`, `"source"`, `"schema_version"`, `"record_type"`, `"dedupe_key"`, `"record"`} {
 		if !strings.Contains(text, k) {
 			t.Fatalf("envelope JSON missing %s: %s", k, text)
+		}
+	}
+}
+
+func TestEnvelopeMarshalVerbatimRecord(t *testing.T) {
+	received := time.Date(2026, 12, 17, 18, 4, 11, 231000000, time.UTC)
+	cases := []string{
+		`{ "z": 1,  "a": [1, 2, 3] }`,
+		`{ "b": 2,   "a": "héllo wörld → 世界 🚀" }`,
+		"{\"msg\":\"héllo\",\"nested\":{ \"x\":  [ 1,  2 ] }}",
+		`{"schema_version":"0.5.0","record_type":"event","event_id":"evt_01"}`,
+	}
+	for _, raw := range cases {
+		env := Envelope{
+			EnvelopeVersion: 1,
+			IngestID:        "01JF6Z8Q4M2D3K9V7T1R5B8N0C",
+			DeviceID:        "d_19c2",
+			UserRef:         "u_5e01",
+			ReceivedAt:      received,
+			Source:          SourceNumbat,
+			SchemaVersion:   "0.5.0",
+			RecordType:      "event",
+			DedupeKey:       "d_19c2:event:evt_01",
+			Record:          json.RawMessage(raw),
+		}
+		for _, encode := range []struct {
+			name string
+			fn   func(Envelope) ([]byte, error)
+		}{
+			{"MarshalEnvelope", MarshalEnvelope},
+			{"MarshalJSON", func(e Envelope) ([]byte, error) { return e.MarshalJSON() }},
+		} {
+			data, err := encode.fn(env)
+			if err != nil {
+				t.Fatalf("%s: %v", encode.name, err)
+			}
+			if !strings.Contains(string(data), raw) {
+				t.Fatalf("%s: wire does not contain record verbatim:\n wire %s\n want substring %q", encode.name, data, raw)
+			}
+			var decoded Envelope
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatalf("%s: unmarshal: %v", encode.name, err)
+			}
+			if string(decoded.Record) != raw {
+				t.Fatalf("%s: record not byte-identical: got %q want %q", encode.name, decoded.Record, raw)
+			}
+			if decoded.IngestID != env.IngestID || decoded.DeviceID != env.DeviceID || decoded.DedupeKey != env.DedupeKey {
+				t.Fatalf("%s: envelope fields drifted: %+v", encode.name, decoded)
+			}
+			if !decoded.ReceivedAt.Equal(received) {
+				t.Fatalf("%s: received_at = %v, want %v", encode.name, decoded.ReceivedAt, received)
+			}
+			if !strings.Contains(string(data), `"received_at":"2026-12-17T18:04:11.231Z"`) {
+				t.Fatalf("%s: received_at formatting drifted: %s", encode.name, data)
+			}
+		}
+	}
+	// Invalid or empty records keep the marshal-error behaviour of
+	// json.Marshal on a RawMessage instead of silently splicing.
+	if _, err := MarshalEnvelope(Envelope{Record: json.RawMessage("{invalid}")}); err == nil {
+		t.Fatal("want error for invalid record")
+	}
+	if _, err := MarshalEnvelope(Envelope{Record: json.RawMessage{}}); err == nil {
+		t.Fatal("want error for empty non-nil record")
+	}
+	// Nil record marshals as null, matching json.RawMessage(nil).
+	data, err := MarshalEnvelope(Envelope{EnvelopeVersion: 1, Record: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"record":null`) {
+		t.Fatalf("nil record wire = %s, want record:null", data)
+	}
+}
+
+// Regression: a UserRef containing the literal `"record":null` must not
+// divert the verbatim-record splice into the user_ref value. `record`
+// is the trailing field, so the splice is anchored to the suffix
+// `,"record":null}` of the marshaled auxiliary envelope.
+func TestEnvelopeMarshalUserRefContainsRecordNull(t *testing.T) {
+	received := time.Date(2026, 12, 17, 18, 4, 11, 231000000, time.UTC)
+	raw := `{ "b": 2,   "a": "héllo wörld → 世界 🚀" }`
+	env := Envelope{
+		EnvelopeVersion: 1,
+		IngestID:        "01JF6Z8Q4M2D3K9V7T1R5B8N0C",
+		DeviceID:        "d_19c2",
+		UserRef:         `"record":null`,
+		ReceivedAt:      received,
+		Source:          SourceNumbat,
+		SchemaVersion:   "0.5.0",
+		RecordType:      "event",
+		DedupeKey:       "d_19c2:event:evt_01",
+		Record:          json.RawMessage(raw),
+	}
+	for _, encode := range []struct {
+		name string
+		fn   func(Envelope) ([]byte, error)
+	}{
+		{"MarshalEnvelope", MarshalEnvelope},
+		{"MarshalJSON", func(e Envelope) ([]byte, error) { return e.MarshalJSON() }},
+	} {
+		data, err := encode.fn(env)
+		if err != nil {
+			t.Fatalf("%s: %v", encode.name, err)
+		}
+		if !strings.Contains(string(data), raw) {
+			t.Fatalf("%s: wire does not contain record verbatim:\n wire %s\n want substring %q", encode.name, data, raw)
+		}
+		if !strings.HasSuffix(string(data), `,"record":`+raw+`}`) {
+			t.Fatalf("%s: wire does not end with verbatim record: %s", encode.name, data)
+		}
+		var decoded Envelope
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("%s: unmarshal: %v", encode.name, err)
+		}
+		if string(decoded.Record) != raw {
+			t.Fatalf("%s: record not byte-identical: got %q want %q", encode.name, decoded.Record, raw)
+		}
+		if decoded.EnvelopeVersion != env.EnvelopeVersion ||
+			decoded.IngestID != env.IngestID ||
+			decoded.DeviceID != env.DeviceID ||
+			decoded.UserRef != env.UserRef ||
+			decoded.Source != env.Source ||
+			decoded.SchemaVersion != env.SchemaVersion ||
+			decoded.RecordType != env.RecordType ||
+			decoded.DedupeKey != env.DedupeKey {
+			t.Fatalf("%s: envelope fields drifted: got %+v want %+v", encode.name, decoded, env)
+		}
+		if !decoded.ReceivedAt.Equal(received) {
+			t.Fatalf("%s: received_at = %v, want %v", encode.name, decoded.ReceivedAt, received)
 		}
 	}
 }
