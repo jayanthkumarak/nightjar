@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/hmac"
+	"github.com/jayanthkumarak/nightjar/internal/kafka"
 	"github.com/jayanthkumarak/nightjar/internal/pg"
+	"github.com/jayanthkumarak/nightjar/internal/schema"
 	"github.com/jayanthkumarak/nightjar/internal/telemetry"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -43,11 +45,30 @@ func main() {
 	}
 	defer store.Close()
 
+	producer, err := kafka.NewFranzProducer(cfg.KafkaBrokers, cfg.KafkaClientID)
+	if err != nil {
+		logger.Error("ingest-gateway kafka init failed", "err", err)
+		os.Exit(1)
+	}
+	defer producer.Close()
+
+	replay := NewRedisReplayCache(cfg.RedisAddr)
+	defer func() { _ = replay.Close() }()
+
 	metrics := telemetry.NewMetrics(prometheus.DefaultRegisterer)
+
+	handler := newHandler(store, cipher, cfg.IngestBaseURL, metrics, logger,
+		WithIngestProducer(producer),
+		WithIngestReplayCache(replay),
+		WithIngestValidator(schema.NewValidator()),
+		WithIngestRateLimiter(NewRateLimiter(float64(cfg.RatePerSecond), cfg.RateBurst, float64(cfg.DeviceRatePerSecond), cfg.RateBurst)),
+		WithIngestLimits(cfg.MaxCompressedBytes, cfg.MaxDecompressedBytes),
+		WithIngestAuthStore(store),
+	)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           newHandler(store, cipher, cfg.IngestBaseURL, metrics, logger),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

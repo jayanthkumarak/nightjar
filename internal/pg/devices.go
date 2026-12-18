@@ -449,3 +449,48 @@ func (s *Store) ReplaceInventory(ctx context.Context, deviceID string, users []D
 	}
 	return receivedAt, nil
 }
+
+// DeviceAuth is the lite/full-mode authentication state for one device.
+// SecretHash holds either the T1.1 encrypted device secret (full mode) or
+// "sha256:<lowercase-hex>" of the bearer token (lite mode, devices.mode =
+// 'lite'). Callers compare the presented bearer token's SHA-256 digest
+// against SecretHash in constant time and never log either value.
+type DeviceAuth struct {
+	SecretHash string
+	Mode       string
+	Revoked    bool
+	Found      bool
+}
+
+// LookupDeviceAuth reads secret_hash, mode, and revoked_at for the ingest
+// gateway's HMAC and lite-mode bearer branches.
+func (s *Store) LookupDeviceAuth(ctx context.Context, deviceID string) (DeviceAuth, error) {
+	var auth DeviceAuth
+	var revokedAt *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT secret_hash, mode, revoked_at FROM devices WHERE id = $1
+	`, deviceID).Scan(&auth.SecretHash, &auth.Mode, &revokedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DeviceAuth{}, nil
+		}
+		return DeviceAuth{}, fmt.Errorf("lookup device auth %s: %w", deviceID, err)
+	}
+	auth.Revoked = revokedAt != nil
+	auth.Found = true
+	return auth, nil
+}
+
+// TouchDeviceLastSeen updates last_seen_at to now() for ingest traffic.
+func (s *Store) TouchDeviceLastSeen(ctx context.Context, deviceID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE devices SET last_seen_at = now() WHERE id = $1
+	`, deviceID)
+	if err != nil {
+		return fmt.Errorf("touch last_seen_at for device %s: %w", deviceID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

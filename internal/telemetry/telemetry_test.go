@@ -39,6 +39,52 @@ func TestMetricsCounters(t *testing.T) {
 	nilMetrics.IncEnrolment("success")
 	nilMetrics.IncAgentAuthFailure("missing_header")
 	nilMetrics.IncSecretRotation("error")
+	nilMetrics.IncIngestRecord("accepted")
+	nilMetrics.IncIngestBatch("success")
+	nilMetrics.IncIngestSizeRejection("compressed")
+	nilMetrics.IncIngestRedisError("get")
+	nilMetrics.IncIngestKafkaError("raw.numbat")
+	nilMetrics.ObserveIngestRequestDuration("success", 0.01)
+}
+
+func TestIngestMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg)
+
+	m.IncIngestRecord("accepted")
+	m.IncIngestRecord("dlq_malformed")
+	m.IncIngestBatch("success")
+	m.IncIngestBatch("rate_limited")
+	m.IncIngestSizeRejection("compressed")
+	m.IncIngestSizeRejection("decompressed")
+	m.IncIngestRedisError("get")
+	m.IncIngestRedisError("set")
+	m.IncIngestKafkaError("raw.numbat")
+	m.IncIngestKafkaError("dlq.ingest")
+	m.ObserveIngestRequestDuration("success", 0.05)
+	m.ObserveIngestRequestDuration("success", 0.2)
+
+	if got := testutil.ToFloat64(m.IngestRecords.WithLabelValues("accepted")); got != 1 {
+		t.Fatalf("ingest records accepted = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.IngestRecords.WithLabelValues("dlq_malformed")); got != 1 {
+		t.Fatalf("ingest records dlq_malformed = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.IngestBatches.WithLabelValues("success")); got != 1 {
+		t.Fatalf("ingest batches success = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.IngestSizeRejections.WithLabelValues("compressed")); got != 1 {
+		t.Fatalf("size rejections compressed = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.IngestRedisErrors.WithLabelValues("get")); got != 1 {
+		t.Fatalf("redis errors get = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.IngestKafkaErrors.WithLabelValues("raw.numbat")); got != 1 {
+		t.Fatalf("kafka errors raw.numbat = %v, want 1", got)
+	}
+	if got := testutil.CollectAndCount(m.IngestRequestSeconds); got != 1 {
+		t.Fatalf("ingest duration collectors = %v, want 1", got)
+	}
 }
 
 func TestTraceMiddlewareAndLogger(t *testing.T) {
