@@ -39,6 +39,25 @@ artifact each. On `main` only, images are also pushed to GHCR
 See `docs/adr/0004-dockerfile-builder-toolchain.md` and
 `docs/adr/0005-ci-pinning-and-scope.md`.
 
+## Migrations
+
+PostgreSQL migrations are goose SQL files in `migrations/postgres/`
+(numbered, one per table, with Down sections for dev and CI —
+production deploys stay forward-only). ClickHouse migrations are
+goose SQL files in `migrations/clickhouse/` (each starts with
+`-- +goose NO TRANSACTION`). With the local stack running:
+
+```sh
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2  # pinned in versions.yaml
+goose -dir migrations/postgres postgres "postgres://nightjar:nightjar@localhost:5432/nightjar?sslmode=disable" up
+goose -dir migrations/clickhouse clickhouse "tcp://nightjar:nightjar@localhost:9000/nightjar" up
+```
+
+Tenant tables carry `tenant_id` first and RLS policies keyed on
+`current_setting('app.tenant_id', true)`; application connections
+use the `nightjar_app` role (never the table owner). See
+`docs/adr/0007-database-migrations-and-rls.md`.
+
 ## Layout
 
 - `cmd/` — one Go entrypoint per service, from the spec appendix.
