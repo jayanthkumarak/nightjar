@@ -34,7 +34,9 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull
 request and on pushes to `main`: golangci-lint, eslint for the
 console, `make test`, govulncheck, and per-service image builds
 scanned with Trivy (gated on critical fixes) with a Syft SBOM
-artifact each. On `main` only, images are also pushed to GHCR
+artifact each. A `mock-decider-e2e` job builds pinned Gleaner and
+proves the screen-shaped task end to end against the mock Decider
+(`tools/mock-decider/`) over HTTPS. On `main` only, images are also pushed to GHCR
 (`ghcr.io/jayanthkumarak/nightjar-<service>:<commit-sha>`).
 See `docs/adr/0004-dockerfile-builder-toolchain.md` and
 `docs/adr/0005-ci-pinning-and-scope.md`.
