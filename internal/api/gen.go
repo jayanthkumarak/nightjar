@@ -31,45 +31,6 @@ func (e HealthStatus) Valid() bool {
 	}
 }
 
-// Defines values for TenantRegion.
-const (
-	Eu TenantRegion = "eu"
-	Us TenantRegion = "us"
-)
-
-// Valid indicates whether the value is a known member of the TenantRegion enum.
-func (e TenantRegion) Valid() bool {
-	switch e {
-	case Eu:
-		return true
-	case Us:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for TenantStatus.
-const (
-	Active    TenantStatus = "active"
-	Suspended TenantStatus = "suspended"
-	Trial     TenantStatus = "trial"
-)
-
-// Valid indicates whether the value is a known member of the TenantStatus enum.
-func (e TenantStatus) Valid() bool {
-	switch e {
-	case Active:
-		return true
-	case Suspended:
-		return true
-	case Trial:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for UserContextRole.
 const (
 	Admin         UserContextRole = "admin"
@@ -97,6 +58,33 @@ func (e UserContextRole) Valid() bool {
 	}
 }
 
+// DeploymentSettings defines model for DeploymentSettings.
+type DeploymentSettings struct {
+	CreatedAt time.Time `json:"created_at"`
+
+	// Id Singleton row identifier for the deployment settings.
+	//
+	// Example: default
+	Id string `json:"id"`
+
+	// OrgName Example: Acme Corp
+	OrgName string `json:"org_name"`
+
+	// RetentionDays Content retention window in days.
+	RetentionDays int       `json:"retention_days"`
+	UpdatedAt     time.Time `json:"updated_at"`
+
+	// ZeroRetention When true, record content is not stored.
+	ZeroRetention bool `json:"zero_retention"`
+}
+
+// DeploymentSettingsUpdate Partial deployment settings update (owner/admin only).
+type DeploymentSettingsUpdate struct {
+	OrgName       *string `json:"org_name,omitempty"`
+	RetentionDays *int    `json:"retention_days,omitempty"`
+	ZeroRetention *bool   `json:"zero_retention,omitempty"`
+}
+
 // Health defines model for Health.
 type Health struct {
 	Status HealthStatus `json:"status"`
@@ -119,38 +107,6 @@ type Problem struct {
 	Type string `json:"type"`
 }
 
-// Tenant defines model for Tenant.
-type Tenant struct {
-	CreatedAt time.Time `json:"created_at"`
-
-	// Id Example: t_7f3a
-	Id string `json:"id"`
-
-	// Name Example: Acme Corp
-	Name   string       `json:"name"`
-	Region TenantRegion `json:"region"`
-
-	// RetentionDays Content retention window in days.
-	RetentionDays int          `json:"retention_days"`
-	Status        TenantStatus `json:"status"`
-
-	// ZeroRetention When true, record content is not stored.
-	ZeroRetention bool `json:"zero_retention"`
-}
-
-// TenantRegion defines model for Tenant.Region.
-type TenantRegion string
-
-// TenantStatus defines model for Tenant.Status.
-type TenantStatus string
-
-// TenantUpdate Partial tenant settings update (owner/admin only).
-type TenantUpdate struct {
-	Name          *string `json:"name,omitempty"`
-	RetentionDays *int    `json:"retention_days,omitempty"`
-	ZeroRetention *bool   `json:"zero_retention,omitempty"`
-}
-
 // UserContext defines model for UserContext.
 type UserContext struct {
 	DisplayName *string `json:"display_name,omitempty"`
@@ -158,9 +114,6 @@ type UserContext struct {
 	// Email Example: alice@example.com
 	Email openapi_types.Email `json:"email"`
 	Role  UserContextRole     `json:"role"`
-
-	// TenantId Example: t_7f3a
-	TenantId string `json:"tenant_id"`
 
 	// UserId Example: user_7f3a
 	UserId string `json:"user_id"`
@@ -178,26 +131,26 @@ type Forbidden = Problem
 // Unauthorized RFC 7807 problem document.
 type Unauthorized = Problem
 
-// PatchTenantJSONRequestBody defines body for PatchTenant for application/json ContentType.
-type PatchTenantJSONRequestBody = TenantUpdate
+// PatchSettingsJSONRequestBody defines body for PatchSettings for application/json ContentType.
+type PatchSettingsJSONRequestBody = DeploymentSettingsUpdate
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
 	// PostAuthLogout End the console session
 	// (POST /api/v1/auth/logout)
 	PostAuthLogout(w http.ResponseWriter, r *http.Request)
-	// GetAuthMe Current principal and tenant membership
+	// GetAuthMe Current principal
 	// (GET /api/v1/auth/me)
 	GetAuthMe(w http.ResponseWriter, r *http.Request)
 	// GetHealth Liveness probe
 	// (GET /api/v1/health)
 	GetHealth(w http.ResponseWriter, r *http.Request)
-	// GetTenant Current tenant settings (tenant resolved from auth)
-	// (GET /api/v1/tenant)
-	GetTenant(w http.ResponseWriter, r *http.Request)
-	// PatchTenant Update current tenant settings (owner/admin)
-	// (PATCH /api/v1/tenant)
-	PatchTenant(w http.ResponseWriter, r *http.Request)
+	// GetSettings Current deployment settings
+	// (GET /api/v1/settings)
+	GetSettings(w http.ResponseWriter, r *http.Request)
+	// PatchSettings Update deployment settings (owner/admin)
+	// (PATCH /api/v1/settings)
+	PatchSettings(w http.ResponseWriter, r *http.Request)
 }
 
 // ServerInterfaceWrapper converts contexts to parameters.
@@ -251,11 +204,11 @@ func (siw *ServerInterfaceWrapper) GetHealth(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
-// GetTenant operation middleware
-func (siw *ServerInterfaceWrapper) GetTenant(w http.ResponseWriter, r *http.Request) {
+// GetSettings operation middleware
+func (siw *ServerInterfaceWrapper) GetSettings(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetTenant(w, r)
+		siw.Handler.GetSettings(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -265,11 +218,11 @@ func (siw *ServerInterfaceWrapper) GetTenant(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
-// PatchTenant operation middleware
-func (siw *ServerInterfaceWrapper) PatchTenant(w http.ResponseWriter, r *http.Request) {
+// PatchSettings operation middleware
+func (siw *ServerInterfaceWrapper) PatchSettings(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.PatchTenant(w, r)
+		siw.Handler.PatchSettings(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -402,8 +355,8 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/health", wrapper.GetHealth)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/auth/me", wrapper.GetAuthMe)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/auth/logout", wrapper.PostAuthLogout)
-	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/tenant", wrapper.GetTenant)
-	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/api/v1/tenant", wrapper.PatchTenant)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/settings", wrapper.GetSettings)
+	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/api/v1/settings", wrapper.PatchSettings)
 
 	return m
 }
@@ -503,16 +456,16 @@ func (response GetHealth200JSONResponse) VisitGetHealthResponse(w http.ResponseW
 	return err
 }
 
-type GetTenantRequestObject struct {
+type GetSettingsRequestObject struct {
 }
 
-type GetTenantResponseObject interface {
-	VisitGetTenantResponse(w http.ResponseWriter) error
+type GetSettingsResponseObject interface {
+	VisitGetSettingsResponse(w http.ResponseWriter) error
 }
 
-type GetTenant200JSONResponse Tenant
+type GetSettings200JSONResponse DeploymentSettings
 
-func (response GetTenant200JSONResponse) VisitGetTenantResponse(w http.ResponseWriter) error {
+func (response GetSettings200JSONResponse) VisitGetSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
@@ -524,11 +477,11 @@ func (response GetTenant200JSONResponse) VisitGetTenantResponse(w http.ResponseW
 	return err
 }
 
-type GetTenant401ApplicationProblemPlusJSONResponse struct {
+type GetSettings401ApplicationProblemPlusJSONResponse struct {
 	UnauthorizedApplicationProblemPlusJSONResponse
 }
 
-func (response GetTenant401ApplicationProblemPlusJSONResponse) VisitGetTenantResponse(w http.ResponseWriter) error {
+func (response GetSettings401ApplicationProblemPlusJSONResponse) VisitGetSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
@@ -540,17 +493,17 @@ func (response GetTenant401ApplicationProblemPlusJSONResponse) VisitGetTenantRes
 	return err
 }
 
-type PatchTenantRequestObject struct {
-	Body *PatchTenantJSONRequestBody
+type PatchSettingsRequestObject struct {
+	Body *PatchSettingsJSONRequestBody
 }
 
-type PatchTenantResponseObject interface {
-	VisitPatchTenantResponse(w http.ResponseWriter) error
+type PatchSettingsResponseObject interface {
+	VisitPatchSettingsResponse(w http.ResponseWriter) error
 }
 
-type PatchTenant200JSONResponse Tenant
+type PatchSettings200JSONResponse DeploymentSettings
 
-func (response PatchTenant200JSONResponse) VisitPatchTenantResponse(w http.ResponseWriter) error {
+func (response PatchSettings200JSONResponse) VisitPatchSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
@@ -562,11 +515,11 @@ func (response PatchTenant200JSONResponse) VisitPatchTenantResponse(w http.Respo
 	return err
 }
 
-type PatchTenant400ApplicationProblemPlusJSONResponse struct {
+type PatchSettings400ApplicationProblemPlusJSONResponse struct {
 	BadRequestApplicationProblemPlusJSONResponse
 }
 
-func (response PatchTenant400ApplicationProblemPlusJSONResponse) VisitPatchTenantResponse(w http.ResponseWriter) error {
+func (response PatchSettings400ApplicationProblemPlusJSONResponse) VisitPatchSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
@@ -578,11 +531,11 @@ func (response PatchTenant400ApplicationProblemPlusJSONResponse) VisitPatchTenan
 	return err
 }
 
-type PatchTenant401ApplicationProblemPlusJSONResponse struct {
+type PatchSettings401ApplicationProblemPlusJSONResponse struct {
 	UnauthorizedApplicationProblemPlusJSONResponse
 }
 
-func (response PatchTenant401ApplicationProblemPlusJSONResponse) VisitPatchTenantResponse(w http.ResponseWriter) error {
+func (response PatchSettings401ApplicationProblemPlusJSONResponse) VisitPatchSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
@@ -594,11 +547,11 @@ func (response PatchTenant401ApplicationProblemPlusJSONResponse) VisitPatchTenan
 	return err
 }
 
-type PatchTenant403ApplicationProblemPlusJSONResponse struct {
+type PatchSettings403ApplicationProblemPlusJSONResponse struct {
 	ForbiddenApplicationProblemPlusJSONResponse
 }
 
-func (response PatchTenant403ApplicationProblemPlusJSONResponse) VisitPatchTenantResponse(w http.ResponseWriter) error {
+func (response PatchSettings403ApplicationProblemPlusJSONResponse) VisitPatchSettingsResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
@@ -615,18 +568,18 @@ type StrictServerInterface interface {
 	// PostAuthLogout End the console session
 	// (POST /api/v1/auth/logout)
 	PostAuthLogout(ctx context.Context, request PostAuthLogoutRequestObject) (PostAuthLogoutResponseObject, error)
-	// GetAuthMe Current principal and tenant membership
+	// GetAuthMe Current principal
 	// (GET /api/v1/auth/me)
 	GetAuthMe(ctx context.Context, request GetAuthMeRequestObject) (GetAuthMeResponseObject, error)
 	// GetHealth Liveness probe
 	// (GET /api/v1/health)
 	GetHealth(ctx context.Context, request GetHealthRequestObject) (GetHealthResponseObject, error)
-	// GetTenant Current tenant settings (tenant resolved from auth)
-	// (GET /api/v1/tenant)
-	GetTenant(ctx context.Context, request GetTenantRequestObject) (GetTenantResponseObject, error)
-	// PatchTenant Update current tenant settings (owner/admin)
-	// (PATCH /api/v1/tenant)
-	PatchTenant(ctx context.Context, request PatchTenantRequestObject) (PatchTenantResponseObject, error)
+	// GetSettings Current deployment settings
+	// (GET /api/v1/settings)
+	GetSettings(ctx context.Context, request GetSettingsRequestObject) (GetSettingsResponseObject, error)
+	// PatchSettings Update deployment settings (owner/admin)
+	// (PATCH /api/v1/settings)
+	PatchSettings(ctx context.Context, request PatchSettingsRequestObject) (PatchSettingsResponseObject, error)
 }
 
 // StrictHandlerFunc and StrictMiddlewareFunc are type aliases rather than
@@ -743,23 +696,23 @@ func (sh *strictHandler) GetHealth(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// GetTenant operation middleware
-func (sh *strictHandler) GetTenant(w http.ResponseWriter, r *http.Request) {
-	var request GetTenantRequestObject
+// GetSettings operation middleware
+func (sh *strictHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
+	var request GetSettingsRequestObject
 
 	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
-		return sh.ssi.GetTenant(ctx, request.(GetTenantRequestObject))
+		return sh.ssi.GetSettings(ctx, request.(GetSettingsRequestObject))
 	}
 	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "GetTenant")
+		handler = middleware(handler, "GetSettings")
 	}
 
 	response, err := handler(r.Context(), w, r, request)
 
 	if err != nil {
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(GetTenantResponseObject); ok {
-		if err := validResponse.VisitGetTenantResponse(w); err != nil {
+	} else if validResponse, ok := response.(GetSettingsResponseObject); ok {
+		if err := validResponse.VisitGetSettingsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {
@@ -767,11 +720,11 @@ func (sh *strictHandler) GetTenant(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PatchTenant operation middleware
-func (sh *strictHandler) PatchTenant(w http.ResponseWriter, r *http.Request) {
-	var request PatchTenantRequestObject
+// PatchSettings operation middleware
+func (sh *strictHandler) PatchSettings(w http.ResponseWriter, r *http.Request) {
+	var request PatchSettingsRequestObject
 
-	var body PatchTenantJSONRequestBody
+	var body PatchSettingsJSONRequestBody
 	if err := runtime.BindJSONBody(r, &body); err != nil {
 		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
 		return
@@ -779,18 +732,18 @@ func (sh *strictHandler) PatchTenant(w http.ResponseWriter, r *http.Request) {
 	request.Body = &body
 
 	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
-		return sh.ssi.PatchTenant(ctx, request.(PatchTenantRequestObject))
+		return sh.ssi.PatchSettings(ctx, request.(PatchSettingsRequestObject))
 	}
 	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "PatchTenant")
+		handler = middleware(handler, "PatchSettings")
 	}
 
 	response, err := handler(r.Context(), w, r, request)
 
 	if err != nil {
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(PatchTenantResponseObject); ok {
-		if err := validResponse.VisitPatchTenantResponse(w); err != nil {
+	} else if validResponse, ok := response.(PatchSettingsResponseObject); ok {
+		if err := validResponse.VisitPatchSettingsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

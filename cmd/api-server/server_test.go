@@ -125,47 +125,50 @@ func TestAuthMeContract(t *testing.T) {
 	}
 	validateAgainst(t, schemas, "UserContext", body)
 	obj := decodeObject(t, body)
-	if obj["tenant_id"] != "t_7f3a" {
-		t.Errorf("tenant_id = %v, want fixture tenant t_7f3a", obj["tenant_id"])
+	if obj["user_id"] != "user_7f3a" || obj["role"] != "admin" {
+		t.Errorf("user context = user_id %v role %v, want fixture user_7f3a/admin", obj["user_id"], obj["role"])
+	}
+	if _, present := obj["tenant_id"]; present {
+		t.Errorf("tenant_id present in UserContext; tenancy removed (ADR 0013): %v", obj)
 	}
 }
 
-func TestTenantGetAndPatchContract(t *testing.T) {
+func TestSettingsGetAndPatchContract(t *testing.T) {
 	schemas := loadOpenAPIComponents(t)
 	ts := httptest.NewServer(newHandler())
 	defer ts.Close()
 
-	status, _, body := doRequest(t, http.MethodGet, ts.URL+"/api/v1/tenant", "")
+	status, _, body := doRequest(t, http.MethodGet, ts.URL+"/api/v1/settings", "")
 	if status != http.StatusOK {
-		t.Fatalf("GET /tenant status %d, body %s", status, body)
+		t.Fatalf("GET /settings status %d, body %s", status, body)
 	}
-	validateAgainst(t, schemas, "Tenant", body)
+	validateAgainst(t, schemas, "DeploymentSettings", body)
 
-	status, _, body = doRequest(t, http.MethodPatch, ts.URL+"/api/v1/tenant", `{"name":"Acme Renewed","retention_days":90}`)
+	status, _, body = doRequest(t, http.MethodPatch, ts.URL+"/api/v1/settings", `{"org_name":"Acme Renewed","retention_days":90}`)
 	if status != http.StatusOK {
-		t.Fatalf("PATCH /tenant status %d, body %s", status, body)
+		t.Fatalf("PATCH /settings status %d, body %s", status, body)
 	}
-	validateAgainst(t, schemas, "Tenant", body)
+	validateAgainst(t, schemas, "DeploymentSettings", body)
 	obj := decodeObject(t, body)
-	if obj["name"] != "Acme Renewed" || obj["retention_days"] != float64(90) {
-		t.Errorf("patched tenant = %v, want name Acme Renewed retention 90", obj)
+	if obj["org_name"] != "Acme Renewed" || obj["retention_days"] != float64(90) {
+		t.Errorf("patched settings = %v, want org_name Acme Renewed retention 90", obj)
 	}
 
-	status, _, body = doRequest(t, http.MethodGet, ts.URL+"/api/v1/tenant", "")
+	status, _, body = doRequest(t, http.MethodGet, ts.URL+"/api/v1/settings", "")
 	if status != http.StatusOK {
-		t.Fatalf("GET /tenant after patch status %d", status)
+		t.Fatalf("GET /settings after patch status %d", status)
 	}
-	if got := decodeObject(t, body)["name"]; got != "Acme Renewed" {
-		t.Errorf("tenant name after patch = %v, update was not retained", got)
+	if got := decodeObject(t, body)["org_name"]; got != "Acme Renewed" {
+		t.Errorf("org_name after patch = %v, update was not retained", got)
 	}
 }
 
-func TestTenantPatchValidationProblem(t *testing.T) {
+func TestSettingsPatchValidationProblem(t *testing.T) {
 	schemas := loadOpenAPIComponents(t)
 	ts := httptest.NewServer(newHandler())
 	defer ts.Close()
 
-	status, header, body := doRequest(t, http.MethodPatch, ts.URL+"/api/v1/tenant", `{"retention_days":0}`)
+	status, header, body := doRequest(t, http.MethodPatch, ts.URL+"/api/v1/settings", `{"retention_days":0}`)
 	if status != http.StatusBadRequest {
 		t.Fatalf("PATCH retention_days=0 status %d, want 400 (body %s)", status, body)
 	}

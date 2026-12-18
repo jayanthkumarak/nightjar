@@ -1,8 +1,7 @@
 // Skeleton API server implementation (T0.7). Handlers serve
-// fixture identity/tenant data until Phase 3 wires real auth
-// (OIDC session + API keys) and Postgres-backed tenants; the
-// tenant is already resolved from the principal, never from a
-// request parameter, per api/openapi.yaml.
+// fixture identity/settings data until Phase 3 wires real auth
+// (OIDC session + API keys) and Postgres-backed deployment
+// settings, per api/openapi.yaml.
 package main
 
 import (
@@ -16,9 +15,9 @@ import (
 )
 
 type server struct {
-	mu     sync.Mutex
-	tenant api.Tenant
-	user   api.UserContext
+	mu       sync.Mutex
+	settings api.DeploymentSettings
+	user     api.UserContext
 }
 
 var _ api.StrictServerInterface = (*server)(nil)
@@ -26,21 +25,20 @@ var _ api.StrictServerInterface = (*server)(nil)
 func strPtr(s string) *string { return &s }
 
 func newServer() *server {
+	fixtureTime := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
 	return &server{
-		tenant: api.Tenant{
-			Id:            "t_7f3a",
-			Name:          "Acme Corp",
-			Status:        api.Active,
-			Region:        api.Us,
+		settings: api.DeploymentSettings{
+			Id:            "default",
+			OrgName:       "Acme Corp",
 			ZeroRetention: false,
 			RetentionDays: 30,
-			CreatedAt:     time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC),
+			CreatedAt:     fixtureTime,
+			UpdatedAt:     fixtureTime,
 		},
 		user: api.UserContext{
 			UserId:      "user_7f3a",
 			Email:       openapi_types.Email("alice@example.com"),
 			DisplayName: strPtr("Alice Example"),
-			TenantId:    "t_7f3a",
 			Role:        api.Admin,
 		},
 	}
@@ -64,40 +62,40 @@ func (s *server) PostAuthLogout(_ context.Context, _ api.PostAuthLogoutRequestOb
 	return api.PostAuthLogout204Response{}, nil
 }
 
-func (s *server) GetTenant(_ context.Context, _ api.GetTenantRequestObject) (api.GetTenantResponseObject, error) {
+func (s *server) GetSettings(_ context.Context, _ api.GetSettingsRequestObject) (api.GetSettingsResponseObject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return api.GetTenant200JSONResponse(s.tenant), nil
+	return api.GetSettings200JSONResponse(s.settings), nil
 }
 
-func patchTenant400(detail string) api.PatchTenant400ApplicationProblemPlusJSONResponse {
-	return api.PatchTenant400ApplicationProblemPlusJSONResponse{
+func patchSettings400(detail string) api.PatchSettings400ApplicationProblemPlusJSONResponse {
+	return api.PatchSettings400ApplicationProblemPlusJSONResponse{
 		BadRequestApplicationProblemPlusJSONResponse: api.BadRequestApplicationProblemPlusJSONResponse(
-			api.Problem{Type: "about:blank", Title: "Invalid tenant update", Status: http.StatusBadRequest, Detail: &detail}),
+			api.Problem{Type: "about:blank", Title: "Invalid settings update", Status: http.StatusBadRequest, Detail: &detail}),
 	}
 }
 
-func (s *server) PatchTenant(_ context.Context, request api.PatchTenantRequestObject) (api.PatchTenantResponseObject, error) {
+func (s *server) PatchSettings(_ context.Context, request api.PatchSettingsRequestObject) (api.PatchSettingsResponseObject, error) {
 	if request.Body == nil {
-		return patchTenant400("request body is required"), nil
+		return patchSettings400("request body is required"), nil
 	}
 	body := *request.Body
-	if body.Name != nil && *body.Name == "" {
-		return patchTenant400("name must not be empty"), nil
+	if body.OrgName != nil && *body.OrgName == "" {
+		return patchSettings400("org_name must not be empty"), nil
 	}
 	if body.RetentionDays != nil && *body.RetentionDays < 1 {
-		return patchTenant400("retention_days must be at least 1"), nil
+		return patchSettings400("retention_days must be at least 1"), nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if body.Name != nil {
-		s.tenant.Name = *body.Name
+	if body.OrgName != nil {
+		s.settings.OrgName = *body.OrgName
 	}
 	if body.ZeroRetention != nil {
-		s.tenant.ZeroRetention = *body.ZeroRetention
+		s.settings.ZeroRetention = *body.ZeroRetention
 	}
 	if body.RetentionDays != nil {
-		s.tenant.RetentionDays = *body.RetentionDays
+		s.settings.RetentionDays = *body.RetentionDays
 	}
-	return api.PatchTenant200JSONResponse(s.tenant), nil
+	return api.PatchSettings200JSONResponse(s.settings), nil
 }

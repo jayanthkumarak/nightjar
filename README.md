@@ -50,7 +50,7 @@ local stack, database migrations, mock Decider, fixture
 corpus, OpenAPI skeleton). Most product services in `cmd/` are still
 placeholders; the real pieces so far are the compose stack, the
 migrations, `tools/mock-decider` + `tools/fixturegen`, and the API
-skeleton server in `cmd/api-server` (fixture identity/tenant data
+skeleton server in `cmd/api-server` (fixture identity/settings data
 until Phase 3 auth). `make e2e` is still a stub: it needs the
 Phase 1/2 pipeline (see `docs/adr/0002-stubbed-up-down-e2e.md`).
 
@@ -117,7 +117,7 @@ least-privilege grants per table (on `audit_log`, `SELECT` and
   The real app scaffold arrives in Phase 3. Generated API types
   and client live in `console/src/api/` (T0.7).
 - `api/openapi.yaml` — OpenAPI 3.1 contract (health, auth,
-  tenant). `internal/api/gen.go` and
+  settings). `internal/api/gen.go` and
   `console/src/api/schema.d.ts` are generated from it
   (`make generate`); CI fails on drift (T0.7, ADR 0010).
 - `deploy/compose/` — local dev stack (`make up` / `make down`, T0.3).

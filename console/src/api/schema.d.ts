@@ -28,7 +28,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Current principal and tenant membership */
+        /** Current principal */
         get: operations["getAuthMe"];
         put?: never;
         post?: never;
@@ -55,22 +55,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/tenant": {
+    "/api/v1/settings": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Current tenant settings (tenant resolved from auth) */
-        get: operations["getTenant"];
+        /** Current deployment settings */
+        get: operations["getSettings"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** Update current tenant settings (owner/admin) */
-        patch: operations["patchTenant"];
+        /** Update deployment settings (owner/admin) */
+        patch: operations["patchSettings"];
         trace?: never;
     };
 }
@@ -92,30 +92,29 @@ export interface components {
              */
             email: string;
             display_name?: string;
-            /** @example t_7f3a */
-            tenant_id: string;
             /** @enum {string} */
             role: "owner" | "admin" | "analyst" | "fleet_operator" | "read_only";
         };
-        Tenant: {
-            /** @example t_7f3a */
+        DeploymentSettings: {
+            /**
+             * @description Singleton row identifier for the deployment settings.
+             * @example default
+             */
             id: string;
             /** @example Acme Corp */
-            name: string;
-            /** @enum {string} */
-            status: "trial" | "active" | "suspended";
-            /** @enum {string} */
-            region: "us" | "eu";
+            org_name: string;
             /** @description When true, record content is not stored. */
             zero_retention: boolean;
             /** @description Content retention window in days. */
             retention_days: number;
             /** Format: date-time */
             created_at: string;
+            /** Format: date-time */
+            updated_at: string;
         };
-        /** @description Partial tenant settings update (owner/admin only). */
-        TenantUpdate: {
-            name?: string;
+        /** @description Partial deployment settings update (owner/admin only). */
+        DeploymentSettingsUpdate: {
+            org_name?: string;
             zero_retention?: boolean;
             retention_days?: number;
         };
@@ -198,7 +197,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The authenticated user in their current tenant. */
+            /** @description The authenticated user. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -229,7 +228,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
         };
     };
-    getTenant: {
+    getSettings: {
         parameters: {
             query?: never;
             header?: never;
@@ -238,19 +237,19 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The current tenant. */
+            /** @description The deployment settings. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Tenant"];
+                    "application/json": components["schemas"]["DeploymentSettings"];
                 };
             };
             401: components["responses"]["Unauthorized"];
         };
     };
-    patchTenant: {
+    patchSettings: {
         parameters: {
             query?: never;
             header?: never;
@@ -259,17 +258,17 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TenantUpdate"];
+                "application/json": components["schemas"]["DeploymentSettingsUpdate"];
             };
         };
         responses: {
-            /** @description The updated tenant. */
+            /** @description The updated settings. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Tenant"];
+                    "application/json": components["schemas"]["DeploymentSettings"];
                 };
             };
             400: components["responses"]["BadRequest"];
