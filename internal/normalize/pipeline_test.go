@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jayanthkumarak/nightjar/internal/ch"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 )
 
@@ -16,7 +15,8 @@ type fakeDeduper struct {
 	err error
 }
 
-func (f fakeDeduper) Seen(_ context.Context, _ string) (bool, error) { return f.hit, f.err }
+func (f fakeDeduper) Contains(_ context.Context, _ string) (bool, error) { return f.hit, f.err }
+func (f fakeDeduper) Mark(_ context.Context, _ []string) error           { return nil }
 
 type fakePublisher struct{ msgs []normalize.Outgoing }
 
@@ -24,6 +24,21 @@ func (f *fakePublisher) Publish(_ context.Context, msgs []normalize.Outgoing) er
 	f.msgs = append(f.msgs, msgs...)
 	return nil
 }
+
+type failingOnceWriter struct {
+	failed bool
+	inner  *normalize.MemoryWriter
+}
+
+func (w *failingOnceWriter) Write(ctx context.Context, b normalize.Batch) error {
+	if !w.failed {
+		w.failed = true
+		return errors.New("transient disk failure")
+	}
+	return w.inner.Write(ctx, b)
+}
+
+func (w *failingOnceWriter) Flush(ctx context.Context) error { return w.inner.Flush(ctx) }
 
 func envelopeValue(t *testing.T) []byte {
 	t.Helper()
@@ -43,8 +58,7 @@ func envelopeValue(t *testing.T) []byte {
 
 func TestProcessDedupeHitDropsAndMissPasses(t *testing.T) {
 	ctx := context.Background()
-	// Miss: passes through to writer and publisher.
-	writer, pub := ch.NewMemoryWriter(), &fakePublisher{}
+	writer, pub := normalize.NewMemoryWriter(), &fakePublisher{}
 	svc := &normalize.Service{Deduper: fakeDeduper{hit: false}, Writer: writer, Publisher: pub}
 	if err := svc.Process(ctx, [][]byte{envelopeValue(t)}); err != nil {
 		t.Fatal(err)
@@ -56,8 +70,7 @@ func TestProcessDedupeHitDropsAndMissPasses(t *testing.T) {
 		t.Fatalf("published: %+v", pub.msgs[0])
 	}
 
-	// Hit: dropped, still handled (no error).
-	writer2, pub2 := ch.NewMemoryWriter(), &fakePublisher{}
+	writer2, pub2 := normalize.NewMemoryWriter(), &fakePublisher{}
 	svc2 := &normalize.Service{Deduper: fakeDeduper{hit: true}, Writer: writer2, Publisher: pub2}
 	if err := svc2.Process(ctx, [][]byte{envelopeValue(t)}); err != nil {
 		t.Fatal(err)
@@ -66,24 +79,47 @@ func TestProcessDedupeHitDropsAndMissPasses(t *testing.T) {
 		t.Fatalf("hit must drop: events=%d published=%d", writer2.EventCount(), len(pub2.msgs))
 	}
 
-	// Redis error is not a hit: record passes through.
-	writer3 := ch.NewMemoryWriter()
-	svc3 := &normalize.Service{Deduper: fakeDeduper{err: errors.New("redis down")}, Writer: writer3, Publisher: &fakePublisher{}}
+	writer3 := normalize.NewMemoryWriter()
+	svc3 := &normalize.Service{Deduper: fakeDeduper{err: errors.New("deduper down")}, Writer: writer3, Publisher: &fakePublisher{}}
 	if err := svc3.Process(ctx, [][]byte{envelopeValue(t)}); err != nil {
 		t.Fatal(err)
 	}
 	if writer3.EventCount() != 1 {
-		t.Fatalf("redis error must not drop: events=%d", writer3.EventCount())
+		t.Fatalf("deduper error must not drop: events=%d", writer3.EventCount())
 	}
 }
 
-// TestSecondIdenticalWriteIsNoOp stands in for OPTIMIZE ... FINAL:
-// MemoryWriter mirrors ReplacingMergeTree(received_at), so replaying
-// the same batch leaves the event row count unchanged.
+// Regression test for the Phase 1 critical dedupe-before-write bug:
+// a transient write error must NOT mark keys seen, so redelivery succeeds.
+func TestProcessFailedWriteDoesNotDropRedelivery(t *testing.T) {
+	ctx := context.Background()
+	deduper := normalize.NewMemoryDeduper()
+	writer := &failingOnceWriter{inner: normalize.NewMemoryWriter()}
+	svc := &normalize.Service{Deduper: deduper, Writer: writer}
+
+	v := envelopeValue(t)
+	if err := svc.Process(ctx, [][]byte{v}); err == nil {
+		t.Fatal("expected first write to fail")
+	}
+	if err := svc.Process(ctx, [][]byte{v}); err != nil {
+		t.Fatalf("redelivery failed: %v", err)
+	}
+	if writer.inner.EventCount() != 1 {
+		t.Fatalf("events after redelivery = %d, want 1", writer.inner.EventCount())
+	}
+	// Third delivery is now a true duplicate and should be skipped.
+	if err := svc.Process(ctx, [][]byte{v}); err != nil {
+		t.Fatalf("third delivery failed: %v", err)
+	}
+	if writer.inner.EventCount() != 1 {
+		t.Fatalf("events after duplicate = %d, want 1", writer.inner.EventCount())
+	}
+}
+
 func TestSecondIdenticalWriteIsNoOp(t *testing.T) {
 	ctx := context.Background()
-	writer := ch.NewMemoryWriter()
-	svc := &normalize.Service{Deduper: fakeDeduper{}, Writer: writer, Publisher: &fakePublisher{}}
+	writer := normalize.NewMemoryWriter()
+	svc := &normalize.Service{Deduper: normalize.NewMemoryDeduper(), Writer: writer, Publisher: &fakePublisher{}}
 	v := envelopeValue(t)
 	if err := svc.Process(ctx, [][]byte{v}); err != nil {
 		t.Fatal(err)
@@ -98,7 +134,7 @@ func TestSecondIdenticalWriteIsNoOp(t *testing.T) {
 }
 
 func TestProcessMalformedGoesToDLQ(t *testing.T) {
-	writer, pub := ch.NewMemoryWriter(), &fakePublisher{}
+	writer, pub := normalize.NewMemoryWriter(), &fakePublisher{}
 	svc := &normalize.Service{Deduper: fakeDeduper{}, Writer: writer, Publisher: pub}
 	if err := svc.Process(context.Background(), [][]byte{[]byte("{not json")}); err != nil {
 		t.Fatal(err)
@@ -109,17 +145,7 @@ func TestProcessMalformedGoesToDLQ(t *testing.T) {
 	if writer.EventCount() != 0 {
 		t.Fatalf("malformed wrote events")
 	}
-	// DLQ payload must not contain record content.
 	if string(pub.msgs[0].Value) == "" {
 		t.Fatal("empty dlq payload")
-	}
-}
-
-func TestRedisKeyPrefix(t *testing.T) {
-	if got := normalize.RedisKey("d_1:event:evt_1"); got != "nj:dedupe:d_1:event:evt_1" {
-		t.Fatalf("redis key = %q", got)
-	}
-	if normalize.DedupeTTL.Seconds() != 604800 {
-		t.Fatalf("ttl = %v", normalize.DedupeTTL)
 	}
 }

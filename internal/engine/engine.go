@@ -1,0 +1,371 @@
+// Package engine orchestrates the local Nightjar protection loop:
+// IngestSource -> SQLite Store -> Stateful Hunts -> Mandatory Redaction ->
+// Guardian Decider (L1) -> Deterministic Verdict Floor -> Muse L2/L3 Triage ->
+// AlertSink.
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/hunt"
+	"github.com/jayanthkumarak/nightjar/internal/redact"
+	"github.com/jayanthkumarak/nightjar/internal/sink"
+	"github.com/jayanthkumarak/nightjar/internal/store"
+	"github.com/jayanthkumarak/nightjar/internal/triage"
+	"github.com/jayanthkumarak/nightjar/internal/verdict"
+)
+
+// Config configures the local Nightjar Pipeline.
+type Config struct {
+	Store            store.Store
+	Source           hunt.IngestSource
+	Decider          decider.Client
+	Triage           triage.Runner
+	Sink             sink.AlertSink
+	Tamper           *hunt.TamperMonitor
+	IgnorePaths      []string
+	MaxSliceChars    int
+	ScoreAllSessions bool
+	TriageCooldown   time.Duration
+	MaxTriageWorkers int
+	Now              func() time.Time
+}
+
+// RunStats reports outcomes from one PollAndEvaluate pass.
+type RunStats struct {
+	Ingest            hunt.IngestReport
+	SessionsEvaluated int
+	AlertsEmitted     int
+	Disagreements     int
+	TamperDetected    int
+}
+
+// SessionOutcome returns the full decision & triage result for one session.
+type SessionOutcome struct {
+	SessionKey   string
+	HuntHits     []hunt.Hit
+	Slice        hunt.EvidenceSlice
+	DeciderResp  *decider.Response
+	Reconciled   verdict.ReconciledDecision
+	L2Report     *triage.Report
+	L3Report     *triage.Report
+	AlertEmitted bool
+	Skipped      bool
+}
+
+// Pipeline is the single-binary local protection orchestrator.
+type Pipeline struct {
+	cfg      Config
+	cooldown *triage.CooldownGuard
+	now      func() time.Time
+}
+
+// New creates a Pipeline from cfg.
+func New(cfg Config) (*Pipeline, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("engine requires a non-nil Store")
+	}
+	if cfg.Sink == nil {
+		cfg.Sink = &sink.SQLiteSink{Store: cfg.Store}
+	}
+	if cfg.MaxSliceChars <= 0 {
+		cfg.MaxSliceChars = hunt.DefaultMaxSliceChars
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &Pipeline{
+		cfg:      cfg,
+		cooldown: triage.NewCooldownGuard(cfg.TriageCooldown, cfg.MaxTriageWorkers),
+		now:      nowFn,
+	}, nil
+}
+
+// PollOnce runs one ingest + tamper-check + hunt/decide/triage pass.
+func (p *Pipeline) PollOnce(ctx context.Context) (RunStats, error) {
+	var stats RunStats
+
+	// 1. Check local hook/config tamper monitor first.
+	if p.cfg.Tamper != nil {
+		drifts, err := p.cfg.Tamper.Check(ctx, p.cfg.Store)
+		if err != nil {
+			return stats, fmt.Errorf("tamper check: %w", err)
+		}
+		for _, d := range drifts {
+			stats.TamperDetected++
+			if err := p.emitTamperAlert(ctx, d); err == nil {
+				stats.AlertsEmitted++
+			}
+		}
+	}
+
+	// 2. Poll ingest source for new NDJSON records.
+	if p.cfg.Source != nil {
+		rep, err := p.cfg.Source.Poll(ctx, p.cfg.Store)
+		if err != nil {
+			return stats, fmt.Errorf("ingest poll: %w", err)
+		}
+		stats.Ingest = rep
+		if rep.TamperDetected {
+			stats.TamperDetected++
+			_ = p.emitTamperAlert(ctx, store.TamperEvent{
+				Kind:      "log_truncated",
+				Target:    "records.ndjson",
+				Detail:    "telemetry file shrank on the same inode (possible log tampering)",
+				CreatedAt: p.now(),
+			})
+			stats.AlertsEmitted++
+		}
+		for _, sk := range rep.TouchedSessions {
+			out, err := p.EvaluateSession(ctx, sk)
+			if err != nil {
+				return stats, err
+			}
+			if !out.Skipped {
+				stats.SessionsEvaluated++
+			}
+			if out.AlertEmitted {
+				stats.AlertsEmitted++
+			}
+			if out.Reconciled.TriageDisagreement {
+				stats.Disagreements++
+			}
+		}
+	}
+	return stats, nil
+}
+
+// Watch runs PollOnce continuously on interval until ctx is cancelled.
+func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle func(RunStats, error)) error {
+	if interval <= 0 {
+		interval = 1 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	// Run immediately once on startup.
+	st, err := p.PollOnce(ctx)
+	if onCycle != nil {
+		onCycle(st, err)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			st, err := p.PollOnce(ctx)
+			if onCycle != nil {
+				onCycle(st, err)
+			}
+		}
+	}
+}
+
+// EvaluateSession executes the full local threat-hunt -> redact -> Guardian L1
+// -> verdict floor -> Muse L2/L3 triage -> AlertSink chain for sessionKey.
+func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (SessionOutcome, error) {
+	out := SessionOutcome{SessionKey: sessionKey}
+	ses, ok, err := p.cfg.Store.GetSession(ctx, sessionKey)
+	if err != nil {
+		return out, fmt.Errorf("get session %s: %w", sessionKey, err)
+	}
+	if !ok {
+		out.Skipped = true
+		return out, nil
+	}
+
+	events, err := p.cfg.Store.GetSessionTreeEvents(ctx, ses.SessionTreeID, sessionKey)
+	if err != nil {
+		return out, fmt.Errorf("get session tree events: %w", err)
+	}
+	if len(events) == 0 {
+		out.Skipped = true
+		return out, nil
+	}
+	signals, err := p.cfg.Store.GetSessionSignals(ctx, sessionKey)
+	if err != nil {
+		return out, fmt.Errorf("get session signals: %w", err)
+	}
+
+	// 1. Run all 5 stateful behavioral threat hunts over the session tree,
+	// then immediately scrub hunt summaries so raw secrets never leak into
+	// verdict reasons, alerts, or triage prompts.
+	hits := hunt.Evaluate(ctx, p.cfg.Store, events)
+	if len(hits) > 0 {
+		scrubber := redact.NewScrubber(p.cfg.IgnorePaths)
+		for i := range hits {
+			hits[i].Summary, _ = scrubber.Text(hits[i].Summary)
+		}
+	}
+	out.HuntHits = hits
+
+	// 2. Build mandatory redacted evidence slice + enforce IgnorePaths.
+	slice := hunt.BuildEvidenceSlice(sessionKey, ses.SessionTreeID, events, hits, p.cfg.IgnorePaths, p.cfg.MaxSliceChars)
+	out.Slice = slice
+	if slice.SkippedReason != "" {
+		_ = p.cfg.Store.UpdateSessionScoring(ctx, sessionKey, "", "", "", slice.SkippedReason)
+		out.Skipped = true
+		return out, nil
+	}
+
+	// Skip re-scoring unchanged slices.
+	if ses.LastScoredHash != "" && ses.LastScoredHash == slice.ContentHash {
+		out.Skipped = true
+		return out, nil
+	}
+
+	// 3. Call L1 Perplexity Guardian Decider when hunts/signals fired or ScoreAllSessions is enabled.
+	var decResp *decider.Response
+	var decErr error
+	unscoredReason := ""
+	needDecider := p.cfg.Decider != nil && (len(hits) > 0 || len(signals) > 0 || p.cfg.ScoreAllSessions)
+	if needDecider {
+		r, err := p.cfg.Decider.Score(ctx, slice, hits)
+		if err != nil {
+			decErr = err
+			if errors.Is(err, decider.ErrBudgetExceeded) {
+				unscoredReason = "budget_exceeded"
+			} else {
+				unscoredReason = "decider_error"
+			}
+		} else {
+			decResp = &r
+			out.DeciderResp = decResp
+		}
+	}
+
+	// 4. Compute authoritative deterministic + L1 verdict with non-overridable floor.
+	base := verdict.Evaluate(signals, hits, decResp, decErr)
+	reconciled := verdict.ReconciledDecision{Decision: base}
+
+	// 5. Run sandboxed L2 (Muse Ember 1.1) and escalate to L3 (Muse Wonder 1.0) on
+	// critical floor, true_positive high/critical, or L1/L2 disagreement!
+	if base.ShouldTriageL2 && p.cfg.Triage != nil {
+		if release, ok := p.cooldown.Acquire(ctx, sessionKey, p.now()); ok {
+			defer release()
+			pkt := triage.Packet{
+				SessionKey:    sessionKey,
+				Agent:         ses.Agent,
+				Decision:      base,
+				HuntHits:      hits,
+				EvidenceSlice: slice,
+			}
+			l2, err := p.cfg.Triage.RunL2(ctx, pkt)
+			if err == nil {
+				out.L2Report = &l2
+				reconciled = verdict.ReconcileTriage(base, verdict.TriageSummary{
+					Disposition: l2.TriageDisposition,
+					Severity:    l2.Severity,
+					Summary:     l2.Summary,
+				})
+				if reconciled.ShouldEscalateL3 {
+					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, &l2, reconciled.DisagreementReason)
+					if err3 == nil {
+						out.L3Report = &l3
+					}
+				}
+			} else if base.ShouldEscalateL3 {
+				// Even if L2 errors on a critical incident, escalate straight to L3.
+				l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
+				if err3 == nil {
+					out.L3Report = &l3
+				}
+			}
+		}
+	}
+	out.Reconciled = reconciled
+
+	// Record newly observed MCP tools into host baseline indicators ONLY for benign sessions.
+	if reconciled.Verdict == verdict.VerdictBenign {
+		for _, ev := range events {
+			if ev.MCPServer != "" && ev.MCPTool != "" {
+				_ = p.cfg.Store.RecordIndicator(ctx, normalizeIndicator("mcp_tool", ev.MCPServer+":"+ev.MCPTool, ev.TS, ev.EventID))
+			}
+		}
+	}
+
+	if err := p.cfg.Store.UpdateSessionScoring(ctx, sessionKey, slice.ContentHash, reconciled.Verdict, reconciled.Severity, unscoredReason); err != nil {
+		return out, fmt.Errorf("update session scoring: %w", err)
+	}
+
+	// 6. Emit alert for any non-benign verdict.
+	if reconciled.Verdict != verdict.VerdictBenign {
+		alert := buildAlertRecord(ses, reconciled, hits, decResp, out.L2Report, out.L3Report, p.now())
+		if err := p.cfg.Sink.Emit(ctx, alert); err != nil {
+			return out, fmt.Errorf("emit alert: %w", err)
+		}
+		out.AlertEmitted = true
+	}
+	return out, nil
+}
+
+func (p *Pipeline) emitTamperAlert(ctx context.Context, ev store.TamperEvent) error {
+	now := p.now()
+	sum := sha256.Sum256([]byte(ev.Kind + "|" + ev.Target + "|" + now.Format(time.RFC3339Nano)))
+	alert := store.AlertRecord{
+		AlertID:       "alt_tamper_" + hex.EncodeToString(sum[:6]),
+		SessionKey:    "tamper:" + ev.Kind + ":" + ev.Target,
+		Agent:         "nightjar-tamper-monitor",
+		Verdict:       verdict.VerdictConfirmedMalicious,
+		Severity:      "critical",
+		SeverityFloor: "critical",
+		Reason:        fmt.Sprintf("%s on %s: %s", ev.Kind, ev.Target, ev.Detail),
+		HuntIDsJSON:   `["tamper.` + ev.Kind + `"]`,
+		DeciderJSON:   `{}`,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	return p.cfg.Sink.Emit(ctx, alert)
+}
+
+func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, hits []hunt.Hit, decResp *decider.Response, l2, l3 *triage.Report, now time.Time) store.AlertRecord {
+	sum := sha256.Sum256([]byte(ses.SessionKey))
+	huntIDs := make([]string, 0, len(hits))
+	for _, h := range hits {
+		huntIDs = append(huntIDs, h.HuntID)
+	}
+	huntJSON, _ := json.Marshal(huntIDs)
+	decJSON := "{}"
+	if decResp != nil {
+		if b, err := json.Marshal(decResp); err == nil {
+			decJSON = string(b)
+		}
+	}
+	l2JSON := ""
+	if l2 != nil {
+		if b, err := json.Marshal(l2); err == nil {
+			l2JSON = string(b)
+		}
+	}
+	l3JSON := ""
+	if l3 != nil {
+		if b, err := json.Marshal(l3); err == nil {
+			l3JSON = string(b)
+		}
+	}
+	return store.AlertRecord{
+		AlertID:            "alt_" + hex.EncodeToString(sum[:8]),
+		SessionKey:         ses.SessionKey,
+		SessionTreeID:      ses.SessionTreeID,
+		Agent:              ses.Agent,
+		Verdict:            rec.Verdict,
+		Severity:           rec.Severity,
+		SeverityFloor:      rec.SeverityFloor,
+		Reason:             rec.Reason,
+		HuntIDsJSON:        string(huntJSON),
+		DeciderJSON:        decJSON,
+		TriageL2JSON:       l2JSON,
+		TriageL3JSON:       l3JSON,
+		TriageDisagreement: rec.TriageDisagreement,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+}

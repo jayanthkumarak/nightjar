@@ -1,27 +1,29 @@
-.PHONY: build test test-integration lint secret-scan generate generate-go generate-ts up down e2e help
+.PHONY: build test purple lint secret-scan clean help
 
 help:
-	@echo "build            - compile all Go packages"
-	@echo "test             - run all Go unit and contract tests"
-	@echo "test-integration - run Go integration tests (requires Docker)"
-	@echo "lint             - golangci-lint if present, else go vet (CI runs golangci-lint)"
-	@echo "secret-scan      - scan git history for secrets (pinned gitleaks, see versions.yaml)"
-	@echo "generate         - regenerate Go + TypeScript API bindings from OpenAPI specs"
-	@echo "up               - start local dev stack (deploy/compose, T0.3)"
-	@echo "down             - stop local dev stack and remove its volumes"
-	@echo "e2e              - not yet implemented (needs the Phase 1/2 pipeline)"
+	@echo "build       - compile bin/nightjar and all packages"
+	@echo "test        - run all unit, contract, and purple-team tests with -race"
+	@echo "purple      - run the 5-suite local purple-team pentest harness"
+	@echo "lint        - run golangci-lint if installed, else go vet"
+	@echo "secret-scan - scan git history for secrets with pinned gitleaks"
+	@echo "clean       - remove compiled binaries"
 
 build:
+	mkdir -p bin
+	go build -o bin/nightjar ./cmd/nightjar
 	go build ./...
 
 test:
-	go test ./...
+	go test -race -count=1 ./...
 
-test-integration:
-	go test -tags=integration -v ./internal/pg/... ./internal/ch/... ./cmd/ingest-gateway/... ./cmd/raw-archiver/...
+purple: build
+	./bin/nightjar purple --repo .
 
 lint:
-	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else echo "golangci-lint not found; falling back to go vet (CI runs golangci-lint, see docs/adr/0005-ci-pinning-and-scope.md)"; go vet ./...; fi
+	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else go vet ./...; fi
+
+clean:
+	rm -rf bin
 
 secret-scan: ## Scan git history for secrets with the pinned gitleaks release (see versions.yaml)
 	@set -eu; \
@@ -43,23 +45,3 @@ secret-scan: ## Scan git history for secrets with the pinned gitleaks release (s
 	(cd "$$tmp" && grep -F " $$tarball" checksums.txt | $$sum256 -c -); fi; \
 	tar -xzf "$$tmp/$$tarball" -C "$$tmp" gitleaks; \
 	"$$tmp/gitleaks" git --config .gitleaks.toml --redact -v
-
-generate-go: ## Regenerate Go API bindings from api/openapi.yaml and api/agent-openapi.yaml (pinned oapi-codegen, ADR 0010)
-	mkdir -p internal/api internal/agentapi
-	cd api && go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0 -config oapi-codegen.yaml openapi.yaml
-	cd api && go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0 -config oapi-codegen-agent.yaml agent-openapi.yaml
-
-generate-ts: ## Regenerate console TypeScript types from api/openapi.yaml
-	pnpm --filter @nightjar/console exec openapi-typescript ../api/openapi.yaml -o src/api/schema.d.ts
-
-generate: generate-go generate-ts ## Regenerate all API bindings
-
-up:
-	docker compose -f deploy/compose/docker-compose.yml up -d --wait --wait-timeout 90
-
-down:
-	docker compose -f deploy/compose/docker-compose.yml down -v
-
-e2e:
-	@echo "make e2e is not yet implemented: the T0.3 local stack is wired (make up), but e2e still needs the T0.5 mock Decider and the Phase 1/2 pipeline. See docs/adr/0002-stubbed-up-down-e2e.md"
-	@exit 1

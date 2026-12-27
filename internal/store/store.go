@@ -1,0 +1,152 @@
+// Package store defines the persistence seam (Prong 1: embedded SQLite WAL;
+// Prong 2: Postgres/ClickHouse) for Nightjar.
+package store
+
+import (
+	"context"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
+)
+
+// SessionRecord tracks lifecycle and scoring state for one agent session.
+type SessionRecord struct {
+	SessionKey      string    `json:"session_key"`
+	SessionID       string    `json:"session_id"`
+	SessionTreeID   string    `json:"session_tree_id"`
+	ParentSessionID string    `json:"parent_session_id"`
+	DeviceID        string    `json:"device_id"`
+	Agent           string    `json:"agent"`
+	ProjectPath     string    `json:"project_path"`
+	FirstTS         time.Time `json:"first_ts"`
+	LastTS          time.Time `json:"last_ts"`
+	EventCount      int       `json:"event_count"`
+	LastScoredHash  string    `json:"last_scored_hash"`
+	LastVerdict     string    `json:"last_verdict"`
+	LastSeverity    string    `json:"last_severity"`
+	UnscoredReason  string    `json:"unscored_reason"`
+}
+
+// AlertRecord is one durable security alert written by the pipeline.
+type AlertRecord struct {
+	AlertID            string    `json:"alert_id"`
+	SessionKey         string    `json:"session_key"`
+	SessionTreeID      string    `json:"session_tree_id"`
+	Agent              string    `json:"agent"`
+	Verdict            string    `json:"verdict"`
+	Severity           string    `json:"severity"`
+	SeverityFloor      string    `json:"severity_floor"`
+	Reason             string    `json:"reason"`
+	HuntIDsJSON        string    `json:"hunt_ids_json"`
+	DeciderJSON        string    `json:"decider_json"`
+	TriageL2JSON       string    `json:"triage_l2_json"`
+	TriageL3JSON       string    `json:"triage_l3_json"`
+	TriageDisagreement bool      `json:"triage_disagreement"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// DeciderCacheEntry caches one Guardian /v1/decisions response by content hash.
+type DeciderCacheEntry struct {
+	ContentHash   string    `json:"content_hash"`
+	Model         string    `json:"model"`
+	RubricVersion string    `json:"rubric_version"`
+	ResponseJSON  string    `json:"response_json"`
+	InputTokens   int64     `json:"input_tokens"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// UsageRecord logs API calls and estimated cost for budget circuit breakers.
+type UsageRecord struct {
+	Provider     string    `json:"provider"`
+	Model        string    `json:"model"`
+	InputTokens  int64     `json:"input_tokens"`
+	OutputTokens int64     `json:"output_tokens"`
+	CostUSD      float64   `json:"cost_usd"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// UsageSummary aggregates call counts and spend over a time window.
+type UsageSummary struct {
+	Calls        int     `json:"calls"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CostUSD      float64 `json:"cost_usd"`
+}
+
+// Checkpoint persists file tail progress across restarts and rotations.
+type Checkpoint struct {
+	SourcePath string    `json:"source_path"`
+	Inode      uint64    `json:"inode"`
+	ByteOffset int64     `json:"byte_offset"`
+	FileSize   int64     `json:"file_size"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// TamperEvent records hook config drift, log truncation, or capture drops.
+type TamperEvent struct {
+	ID        int64     `json:"id"`
+	Kind      string    `json:"kind"`
+	Target    string    `json:"target"`
+	Detail    string    `json:"detail"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// CoverageStats reports independent capture and scoring denominator health.
+type CoverageStats struct {
+	TotalEvents       int            `json:"total_events"`
+	TotalSessions     int            `json:"total_sessions"`
+	ScoredSessions    int            `json:"scored_sessions"`
+	TotalAlerts       int            `json:"total_alerts"`
+	Disagreements     int            `json:"disagreements"`
+	TamperEvents      int            `json:"tamper_events"`
+	UnscoredByReason  map[string]int `json:"unscored_by_reason"`
+	HourlyDeciderCost UsageSummary   `json:"hourly_decider_cost"`
+	DailyDeciderCost  UsageSummary   `json:"daily_decider_cost"`
+}
+
+// AppendResult reports how many rows were newly inserted vs deduplicated.
+type AppendResult struct {
+	InsertedEvents     int
+	DeduplicatedEvents int
+	InsertedSignals    int
+	TouchedSessions    []string
+}
+
+// Store is the Prong-1 / Prong-2 persistence seam.
+type Store interface {
+	Close() error
+
+	// AppendBatch atomically inserts normalized events, signals, indicators,
+	// and updates session metadata in a single transaction (no dedupe-before-write).
+	AppendBatch(ctx context.Context, batch normalize.Batch) (AppendResult, error)
+
+	GetSession(ctx context.Context, sessionKey string) (SessionRecord, bool, error)
+	ListSessions(ctx context.Context, limit int) ([]SessionRecord, error)
+	UpdateSessionScoring(ctx context.Context, sessionKey, scoredHash, verdict, severity, unscoredReason string) error
+
+	GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error)
+	GetSessionTreeEvents(ctx context.Context, sessionTreeID, fallbackSessionKey string) ([]normalize.AgentEvent, error)
+	GetSessionSignals(ctx context.Context, sessionKey string) ([]normalize.Signal, error)
+
+	HasIndicator(ctx context.Context, kind, value string) (bool, error)
+	RecordIndicator(ctx context.Context, ind normalize.Indicator) error
+
+	GetDeciderCache(ctx context.Context, contentHash string) (DeciderCacheEntry, bool, error)
+	PutDeciderCache(ctx context.Context, entry DeciderCacheEntry) error
+
+	UpsertAlert(ctx context.Context, alert AlertRecord) error
+	ListAlerts(ctx context.Context, limit int) ([]AlertRecord, error)
+	GetAlertBySession(ctx context.Context, sessionKey string) (AlertRecord, bool, error)
+
+	RecordUsage(ctx context.Context, rec UsageRecord) error
+	UsageSince(ctx context.Context, provider string, since time.Time) (UsageSummary, error)
+
+	GetCheckpoint(ctx context.Context, sourcePath string) (Checkpoint, bool, error)
+	SaveCheckpoint(ctx context.Context, cp Checkpoint) error
+
+	RecordTamper(ctx context.Context, ev TamperEvent) error
+	ListTamperEvents(ctx context.Context, limit int) ([]TamperEvent, error)
+
+	Coverage(ctx context.Context, now time.Time) (CoverageStats, error)
+}

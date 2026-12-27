@@ -1,0 +1,774 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
+)
+
+const sqliteSchema = `
+CREATE TABLE IF NOT EXISTS events (
+	dedupe_key        TEXT PRIMARY KEY,
+	device_id         TEXT NOT NULL,
+	user_ref          TEXT NOT NULL DEFAULT '',
+	session_key       TEXT NOT NULL,
+	session_id        TEXT NOT NULL DEFAULT '',
+	session_tree_id   TEXT NOT NULL DEFAULT '',
+	parent_session_id TEXT NOT NULL DEFAULT '',
+	run_id            TEXT NOT NULL DEFAULT '',
+	ts                TEXT NOT NULL,
+	received_at       TEXT NOT NULL,
+	event_id          TEXT NOT NULL,
+	agent             TEXT NOT NULL,
+	capture           TEXT NOT NULL DEFAULT '',
+	kind              TEXT NOT NULL DEFAULT '',
+	actor             TEXT NOT NULL DEFAULT '',
+	target            TEXT NOT NULL DEFAULT '',
+	mcp_server        TEXT NOT NULL DEFAULT '',
+	mcp_tool          TEXT NOT NULL DEFAULT '',
+	decision          TEXT NOT NULL DEFAULT '',
+	approval_status   TEXT NOT NULL DEFAULT '',
+	approval_actor    TEXT NOT NULL DEFAULT '',
+	exit_code         INTEGER NOT NULL DEFAULT 0,
+	model             TEXT NOT NULL DEFAULT '',
+	model_provider    TEXT NOT NULL DEFAULT '',
+	project_path      TEXT NOT NULL DEFAULT '',
+	text              TEXT NOT NULL DEFAULT '',
+	tool_input        TEXT NOT NULL DEFAULT '',
+	tool_result       TEXT NOT NULL DEFAULT '',
+	numbat_rule_id    TEXT NOT NULL DEFAULT '',
+	severity          TEXT NOT NULL DEFAULT '',
+	expire_at         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_key, ts);
+CREATE INDEX IF NOT EXISTS idx_events_tree_ts ON events(session_tree_id, ts);
+
+CREATE TABLE IF NOT EXISTS signals (
+	signal_id   TEXT PRIMARY KEY,
+	session_key TEXT NOT NULL,
+	ts          TEXT NOT NULL,
+	event_id    TEXT NOT NULL,
+	source      TEXT NOT NULL,
+	score       REAL NOT NULL,
+	category    TEXT NOT NULL DEFAULT '',
+	severity    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_signals_session ON signals(session_key);
+
+CREATE TABLE IF NOT EXISTS indicators (
+	type            TEXT NOT NULL,
+	value           TEXT NOT NULL,
+	count           INTEGER NOT NULL DEFAULT 1,
+	first_seen      TEXT NOT NULL,
+	last_seen       TEXT NOT NULL,
+	sample_event_id TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (type, value)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	session_key       TEXT PRIMARY KEY,
+	session_id        TEXT NOT NULL DEFAULT '',
+	session_tree_id   TEXT NOT NULL DEFAULT '',
+	parent_session_id TEXT NOT NULL DEFAULT '',
+	device_id         TEXT NOT NULL DEFAULT '',
+	agent             TEXT NOT NULL DEFAULT '',
+	project_path      TEXT NOT NULL DEFAULT '',
+	first_ts          TEXT NOT NULL,
+	last_ts           TEXT NOT NULL,
+	event_count       INTEGER NOT NULL DEFAULT 0,
+	last_scored_hash  TEXT NOT NULL DEFAULT '',
+	last_verdict      TEXT NOT NULL DEFAULT '',
+	last_severity     TEXT NOT NULL DEFAULT '',
+	unscored_reason   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_ts ON sessions(last_ts DESC);
+
+CREATE TABLE IF NOT EXISTS decider_cache (
+	content_hash   TEXT PRIMARY KEY,
+	model          TEXT NOT NULL,
+	rubric_version TEXT NOT NULL,
+	response_json  TEXT NOT NULL,
+	input_tokens   INTEGER NOT NULL DEFAULT 0,
+	created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+	alert_id            TEXT PRIMARY KEY,
+	session_key         TEXT NOT NULL UNIQUE,
+	session_tree_id     TEXT NOT NULL DEFAULT '',
+	agent               TEXT NOT NULL DEFAULT '',
+	verdict             TEXT NOT NULL,
+	severity            TEXT NOT NULL,
+	severity_floor      TEXT NOT NULL,
+	reason              TEXT NOT NULL DEFAULT '',
+	hunt_ids_json       TEXT NOT NULL DEFAULT '[]',
+	decider_json        TEXT NOT NULL DEFAULT '{}',
+	triage_l2_json      TEXT NOT NULL DEFAULT '',
+	triage_l3_json      TEXT NOT NULL DEFAULT '',
+	triage_disagreement INTEGER NOT NULL DEFAULT 0,
+	created_at          TEXT NOT NULL,
+	updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS usage_log (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	provider      TEXT NOT NULL,
+	model         TEXT NOT NULL,
+	input_tokens  INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd      REAL NOT NULL DEFAULT 0,
+	created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_provider_ts ON usage_log(provider, created_at);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+	source_path TEXT PRIMARY KEY,
+	inode       INTEGER NOT NULL,
+	byte_offset INTEGER NOT NULL,
+	file_size   INTEGER NOT NULL,
+	updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tamper_events (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	kind       TEXT NOT NULL,
+	target     TEXT NOT NULL,
+	detail     TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tamper_created ON tamper_events(created_at DESC);
+`
+
+// SQLiteStore is the local embedded WAL SQLite implementation of Store.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// OpenSQLite opens (or creates) a WAL-mode SQLite database at path.
+// Pass ":memory:" for ephemeral tests.
+func OpenSQLite(path string) (*SQLiteStore, error) {
+	if path != ":memory:" {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
+			}
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Serialize writes cleanly to eliminate SQLITE_BUSY under parallel tests/watchers.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL;",
+		"PRAGMA synchronous = FULL;",
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA foreign_keys = ON;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite pragma %q: %w", p, err)
+		}
+	}
+	if _, err := db.Exec(sqliteSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite migrate: %w", err)
+	}
+	return &SQLiteStore{db: db}, nil
+}
+
+func (s *SQLiteStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func fmtTS(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTS(v string) time.Time {
+	if v == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+func (s *SQLiteStore) AppendBatch(ctx context.Context, batch normalize.Batch) (AppendResult, error) {
+	var res AppendResult
+	if batch.Rows() == 0 {
+		return res, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	touched := make(map[string]struct{})
+
+	if len(batch.Events) > 0 {
+		evStmt, err := tx.PrepareContext(ctx, `
+			INSERT OR IGNORE INTO events (
+				dedupe_key, device_id, user_ref, session_key, session_id, session_tree_id,
+				parent_session_id, run_id, ts, received_at, event_id, agent, capture,
+				kind, actor, target, mcp_server, mcp_tool, decision, approval_status,
+				approval_actor, exit_code, model, model_provider, project_path, text,
+				tool_input, tool_result, numbat_rule_id, severity, expire_at
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return res, fmt.Errorf("prepare event insert: %w", err)
+		}
+		defer evStmt.Close()
+
+		sesStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO sessions (
+				session_key, session_id, session_tree_id, parent_session_id,
+				device_id, agent, project_path, first_ts, last_ts, event_count
+			) VALUES (?,?,?,?,?,?,?,?,?,1)
+			ON CONFLICT(session_key) DO UPDATE SET
+				session_tree_id   = CASE WHEN excluded.session_tree_id != '' THEN excluded.session_tree_id ELSE sessions.session_tree_id END,
+				parent_session_id = CASE WHEN excluded.parent_session_id != '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
+				project_path      = CASE WHEN excluded.project_path != '' THEN excluded.project_path ELSE sessions.project_path END,
+				first_ts          = CASE WHEN excluded.first_ts < sessions.first_ts THEN excluded.first_ts ELSE sessions.first_ts END,
+				last_ts           = CASE WHEN excluded.last_ts > sessions.last_ts THEN excluded.last_ts ELSE sessions.last_ts END,
+				event_count       = sessions.event_count + 1`)
+		if err != nil {
+			return res, fmt.Errorf("prepare session upsert: %w", err)
+		}
+		defer sesStmt.Close()
+
+		for _, ev := range batch.Events {
+			ts := fmtTS(ev.TS)
+			r, err := evStmt.ExecContext(ctx,
+				ev.DedupeKey, ev.DeviceID, ev.UserRef, ev.SessionKey, ev.SessionID, ev.SessionTreeID,
+				ev.ParentSessionID, ev.RunID, ts, fmtTS(ev.ReceivedAt), ev.EventID, ev.Agent, ev.Capture,
+				ev.Kind, ev.Actor, ev.Target, ev.MCPServer, ev.MCPTool, ev.Decision, ev.ApprovalStatus,
+				ev.ApprovalActor, ev.ExitCode, ev.Model, ev.ModelProvider, ev.ProjectPath, ev.Text,
+				ev.ToolInput, ev.ToolResult, ev.NumbatRuleID, ev.Severity, fmtTS(ev.ExpireAt),
+			)
+			if err != nil {
+				return res, fmt.Errorf("insert event %s: %w", ev.EventID, err)
+			}
+			n, _ := r.RowsAffected()
+			if n == 0 {
+				res.DeduplicatedEvents++
+				continue
+			}
+			res.InsertedEvents++
+			touched[ev.SessionKey] = struct{}{}
+			if _, err := sesStmt.ExecContext(ctx,
+				ev.SessionKey, ev.SessionID, ev.SessionTreeID, ev.ParentSessionID,
+				ev.DeviceID, ev.Agent, ev.ProjectPath, ts, ts,
+			); err != nil {
+				return res, fmt.Errorf("upsert session %s: %w", ev.SessionKey, err)
+			}
+		}
+	}
+
+	if len(batch.Signals) > 0 {
+		sigStmt, err := tx.PrepareContext(ctx, `
+			INSERT OR IGNORE INTO signals (signal_id, session_key, ts, event_id, source, score, category, severity)
+			VALUES (?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return res, fmt.Errorf("prepare signal insert: %w", err)
+		}
+		defer sigStmt.Close()
+		for _, sig := range batch.Signals {
+			r, err := sigStmt.ExecContext(ctx,
+				sig.SignalID, sig.SessionKey, fmtTS(sig.TS), sig.EventID,
+				sig.Source, sig.Score, sig.Category, sig.Severity,
+			)
+			if err != nil {
+				return res, fmt.Errorf("insert signal %s: %w", sig.SignalID, err)
+			}
+			if n, _ := r.RowsAffected(); n > 0 {
+				res.InsertedSignals++
+				touched[sig.SessionKey] = struct{}{}
+			}
+		}
+	}
+
+	if len(batch.Indicators) > 0 {
+		indStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO indicators (type, value, count, first_seen, last_seen, sample_event_id)
+			VALUES (?,?,?,?,?,?)
+			ON CONFLICT(type, value) DO UPDATE SET
+				count     = indicators.count + excluded.count,
+				last_seen = CASE WHEN excluded.last_seen > indicators.last_seen THEN excluded.last_seen ELSE indicators.last_seen END`)
+		if err != nil {
+			return res, fmt.Errorf("prepare indicator upsert: %w", err)
+		}
+		defer indStmt.Close()
+		for _, ind := range batch.Indicators {
+			if _, err := indStmt.ExecContext(ctx,
+				ind.Type, ind.Value, int64(ind.Count), fmtTS(ind.FirstSeen), fmtTS(ind.LastSeen), ind.SampleEventID,
+			); err != nil {
+				return res, fmt.Errorf("upsert indicator: %w", err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return res, fmt.Errorf("commit batch: %w", err)
+	}
+	res.TouchedSessions = make([]string, 0, len(touched))
+	for k := range touched {
+		res.TouchedSessions = append(res.TouchedSessions, k)
+	}
+	return res, nil
+}
+
+func (s *SQLiteStore) GetSession(ctx context.Context, sessionKey string) (SessionRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT session_key, session_id, session_tree_id, parent_session_id, device_id,
+		       agent, project_path, first_ts, last_ts, event_count, last_scored_hash,
+		       last_verdict, last_severity, unscored_reason
+		FROM sessions WHERE session_key = ?`, sessionKey)
+	rec, err := scanSession(row)
+	if err == sql.ErrNoRows {
+		return SessionRecord{}, false, nil
+	}
+	if err != nil {
+		return SessionRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]SessionRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT session_key, session_id, session_tree_id, parent_session_id, device_id,
+		       agent, project_path, first_ts, last_ts, event_count, last_scored_hash,
+		       last_verdict, last_severity, unscored_reason
+		FROM sessions ORDER BY last_ts DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionRecord
+	for rows.Next() {
+		rec, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(sc scanner) (SessionRecord, error) {
+	var rec SessionRecord
+	var firstTS, lastTS string
+	if err := sc.Scan(
+		&rec.SessionKey, &rec.SessionID, &rec.SessionTreeID, &rec.ParentSessionID,
+		&rec.DeviceID, &rec.Agent, &rec.ProjectPath, &firstTS, &lastTS, &rec.EventCount,
+		&rec.LastScoredHash, &rec.LastVerdict, &rec.LastSeverity, &rec.UnscoredReason,
+	); err != nil {
+		return SessionRecord{}, err
+	}
+	rec.FirstTS = parseTS(firstTS)
+	rec.LastTS = parseTS(lastTS)
+	return rec, nil
+}
+
+func (s *SQLiteStore) UpdateSessionScoring(ctx context.Context, sessionKey, scoredHash, verdict, severity, unscoredReason string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET last_scored_hash = ?, last_verdict = ?, last_severity = ?, unscored_reason = ?
+		WHERE session_key = ?`,
+		scoredHash, verdict, severity, unscoredReason, sessionKey)
+	return err
+}
+
+const eventSelectCols = `
+	dedupe_key, device_id, user_ref, session_key, session_id, session_tree_id,
+	parent_session_id, run_id, ts, received_at, event_id, agent, capture,
+	kind, actor, target, mcp_server, mcp_tool, decision, approval_status,
+	approval_actor, exit_code, model, model_provider, project_path, text,
+	tool_input, tool_result, numbat_rule_id, severity, expire_at`
+
+func scanEvent(sc scanner) (normalize.AgentEvent, error) {
+	var ev normalize.AgentEvent
+	var ts, receivedAt, expireAt string
+	if err := sc.Scan(
+		&ev.DedupeKey, &ev.DeviceID, &ev.UserRef, &ev.SessionKey, &ev.SessionID, &ev.SessionTreeID,
+		&ev.ParentSessionID, &ev.RunID, &ts, &receivedAt, &ev.EventID, &ev.Agent, &ev.Capture,
+		&ev.Kind, &ev.Actor, &ev.Target, &ev.MCPServer, &ev.MCPTool, &ev.Decision, &ev.ApprovalStatus,
+		&ev.ApprovalActor, &ev.ExitCode, &ev.Model, &ev.ModelProvider, &ev.ProjectPath, &ev.Text,
+		&ev.ToolInput, &ev.ToolResult, &ev.NumbatRuleID, &ev.Severity, &expireAt,
+	); err != nil {
+		return normalize.AgentEvent{}, err
+	}
+	ev.TS = parseTS(ts)
+	ev.ReceivedAt = parseTS(receivedAt)
+	ev.ExpireAt = parseTS(expireAt)
+	return ev, nil
+}
+
+func (s *SQLiteStore) GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+eventSelectCols+` FROM events WHERE session_key = ? ORDER BY ts ASC, rowid ASC`, sessionKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []normalize.AgentEvent
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetSessionTreeEvents(ctx context.Context, sessionTreeID, fallbackSessionKey string) ([]normalize.AgentEvent, error) {
+	if sessionTreeID == "" {
+		return s.GetSessionEvents(ctx, fallbackSessionKey)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+eventSelectCols+` FROM events
+		WHERE session_tree_id = ? OR session_key = ?
+		ORDER BY ts ASC, rowid ASC`, sessionTreeID, fallbackSessionKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []normalize.AgentEvent
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetSessionSignals(ctx context.Context, sessionKey string) ([]normalize.Signal, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT signal_id, session_key, ts, event_id, source, score, category, severity
+		FROM signals WHERE session_key = ? ORDER BY ts ASC`, sessionKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []normalize.Signal
+	for rows.Next() {
+		var sig normalize.Signal
+		var ts string
+		if err := rows.Scan(&sig.SignalID, &sig.SessionKey, &ts, &sig.EventID, &sig.Source, &sig.Score, &sig.Category, &sig.Severity); err != nil {
+			return nil, err
+		}
+		sig.TS = parseTS(ts)
+		out = append(out, sig)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) HasIndicator(ctx context.Context, kind, value string) (bool, error) {
+	var c int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM indicators WHERE type = ? AND value = ?`, kind, value).Scan(&c)
+	return c > 0, err
+}
+
+func (s *SQLiteStore) RecordIndicator(ctx context.Context, ind normalize.Indicator) error {
+	now := fmtTS(ind.LastSeen)
+	if now == "" {
+		now = fmtTS(time.Now().UTC())
+	}
+	first := fmtTS(ind.FirstSeen)
+	if first == "" {
+		first = now
+	}
+	cnt := ind.Count
+	if cnt == 0 {
+		cnt = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO indicators (type, value, count, first_seen, last_seen, sample_event_id)
+		VALUES (?,?,?,?,?,?)
+		ON CONFLICT(type, value) DO UPDATE SET
+			count = indicators.count + excluded.count,
+			last_seen = excluded.last_seen`,
+		ind.Type, ind.Value, int64(cnt), first, now, ind.SampleEventID)
+	return err
+}
+
+func (s *SQLiteStore) GetDeciderCache(ctx context.Context, contentHash string) (DeciderCacheEntry, bool, error) {
+	var e DeciderCacheEntry
+	var created string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT content_hash, model, rubric_version, response_json, input_tokens, created_at
+		FROM decider_cache WHERE content_hash = ?`, contentHash).
+		Scan(&e.ContentHash, &e.Model, &e.RubricVersion, &e.ResponseJSON, &e.InputTokens, &created)
+	if err == sql.ErrNoRows {
+		return DeciderCacheEntry{}, false, nil
+	}
+	if err != nil {
+		return DeciderCacheEntry{}, false, err
+	}
+	e.CreatedAt = parseTS(created)
+	return e, true, nil
+}
+
+func (s *SQLiteStore) PutDeciderCache(ctx context.Context, e DeciderCacheEntry) error {
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO decider_cache (content_hash, model, rubric_version, response_json, input_tokens, created_at)
+		VALUES (?,?,?,?,?,?)`,
+		e.ContentHash, e.Model, e.RubricVersion, e.ResponseJSON, e.InputTokens, fmtTS(e.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = now
+	}
+	disagree := 0
+	if a.TriageDisagreement {
+		disagree = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO alerts (
+			alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
+			reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
+			triage_disagreement, created_at, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_key) DO UPDATE SET
+			verdict             = excluded.verdict,
+			severity            = excluded.severity,
+			severity_floor      = excluded.severity_floor,
+			reason              = excluded.reason,
+			hunt_ids_json       = excluded.hunt_ids_json,
+			decider_json        = excluded.decider_json,
+			triage_l2_json      = CASE WHEN excluded.triage_l2_json != '' THEN excluded.triage_l2_json ELSE alerts.triage_l2_json END,
+			triage_l3_json      = CASE WHEN excluded.triage_l3_json != '' THEN excluded.triage_l3_json ELSE alerts.triage_l3_json END,
+			triage_disagreement = excluded.triage_disagreement,
+			updated_at          = excluded.updated_at`,
+		a.AlertID, a.SessionKey, a.SessionTreeID, a.Agent, a.Verdict, a.Severity, a.SeverityFloor,
+		a.Reason, a.HuntIDsJSON, a.DeciderJSON, a.TriageL2JSON, a.TriageL3JSON,
+		disagree, fmtTS(a.CreatedAt), fmtTS(a.UpdatedAt))
+	return err
+}
+
+func scanAlert(sc scanner) (AlertRecord, error) {
+	var a AlertRecord
+	var disagree int
+	var created, updated string
+	if err := sc.Scan(
+		&a.AlertID, &a.SessionKey, &a.SessionTreeID, &a.Agent, &a.Verdict, &a.Severity, &a.SeverityFloor,
+		&a.Reason, &a.HuntIDsJSON, &a.DeciderJSON, &a.TriageL2JSON, &a.TriageL3JSON,
+		&disagree, &created, &updated,
+	); err != nil {
+		return AlertRecord{}, err
+	}
+	a.TriageDisagreement = disagree != 0
+	a.CreatedAt = parseTS(created)
+	a.UpdatedAt = parseTS(updated)
+	return a, nil
+}
+
+func (s *SQLiteStore) ListAlerts(ctx context.Context, limit int) ([]AlertRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
+		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
+		       triage_disagreement, created_at, updated_at
+		FROM alerts ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AlertRecord
+	for rows.Next() {
+		a, err := scanAlert(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) (AlertRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
+		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
+		       triage_disagreement, created_at, updated_at
+		FROM alerts WHERE session_key = ?`, sessionKey)
+	a, err := scanAlert(row)
+	if err == sql.ErrNoRows {
+		return AlertRecord{}, false, nil
+	}
+	if err != nil {
+		return AlertRecord{}, false, err
+	}
+	return a, true, nil
+}
+
+func (s *SQLiteStore) RecordUsage(ctx context.Context, rec UsageRecord) error {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO usage_log (provider, model, input_tokens, output_tokens, cost_usd, created_at)
+		VALUES (?,?,?,?,?,?)`,
+		rec.Provider, rec.Model, rec.InputTokens, rec.OutputTokens, rec.CostUSD, fmtTS(rec.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) UsageSince(ctx context.Context, provider string, since time.Time) (UsageSummary, error) {
+	var sum UsageSummary
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0)
+		FROM usage_log WHERE provider = ? AND created_at >= ?`,
+		provider, fmtTS(since)).
+		Scan(&sum.Calls, &sum.InputTokens, &sum.OutputTokens, &sum.CostUSD)
+	return sum, err
+}
+
+func (s *SQLiteStore) GetCheckpoint(ctx context.Context, sourcePath string) (Checkpoint, bool, error) {
+	var cp Checkpoint
+	var inode int64
+	var updated string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT source_path, inode, byte_offset, file_size, updated_at
+		FROM checkpoints WHERE source_path = ?`, sourcePath).
+		Scan(&cp.SourcePath, &inode, &cp.ByteOffset, &cp.FileSize, &updated)
+	if err == sql.ErrNoRows {
+		return Checkpoint{}, false, nil
+	}
+	if err != nil {
+		return Checkpoint{}, false, err
+	}
+	cp.Inode = uint64(inode)
+	cp.UpdatedAt = parseTS(updated)
+	return cp, true, nil
+}
+
+func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp Checkpoint) error {
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO checkpoints (source_path, inode, byte_offset, file_size, updated_at)
+		VALUES (?,?,?,?,?)`,
+		cp.SourcePath, int64(cp.Inode), cp.ByteOffset, cp.FileSize, fmtTS(cp.UpdatedAt))
+	return err
+}
+
+func (s *SQLiteStore) RecordTamper(ctx context.Context, ev TamperEvent) error {
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO tamper_events (kind, target, detail, created_at)
+		VALUES (?,?,?,?)`,
+		ev.Kind, ev.Target, ev.Detail, fmtTS(ev.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) ([]TamperEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, kind, target, detail, created_at
+		FROM tamper_events ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TamperEvent
+	for rows.Next() {
+		var ev TamperEvent
+		var created string
+		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Target, &ev.Detail, &created); err != nil {
+			return nil, err
+		}
+		ev.CreatedAt = parseTS(created)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) Coverage(ctx context.Context, now time.Time) (CoverageStats, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stats := CoverageStats{UnscoredByReason: make(map[string]int)}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM events`).Scan(&stats.TotalEvents); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions`).Scan(&stats.TotalSessions); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE last_verdict != ''`).Scan(&stats.ScoredSessions); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts`).Scan(&stats.TotalAlerts); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts WHERE triage_disagreement != 0`).Scan(&stats.Disagreements); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tamper_events`).Scan(&stats.TamperEvents); err != nil {
+		return stats, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT unscored_reason, COUNT(1) FROM sessions WHERE unscored_reason != '' GROUP BY unscored_reason`)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var reason string
+		var cnt int
+		if err := rows.Scan(&reason, &cnt); err != nil {
+			return stats, err
+		}
+		stats.UnscoredByReason[reason] = cnt
+	}
+	if stats.HourlyDeciderCost, err = s.UsageSince(ctx, "decider", now.Add(-time.Hour)); err != nil {
+		return stats, err
+	}
+	if stats.DailyDeciderCost, err = s.UsageSince(ctx, "decider", now.Add(-24*time.Hour)); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}

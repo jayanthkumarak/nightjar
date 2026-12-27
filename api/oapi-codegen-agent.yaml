@@ -1,9 +1,0 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/oapi-codegen/oapi-codegen/v2.9.0/configuration-schema.json
-# oapi-codegen v2.9.0 configuration for the agent control API (T1.1).
-# Regenerate with: make generate-go
-package: agentapi
-generate:
-  std-http-server: true
-  strict-server: true
-  models: true
-output: ../internal/agentapi/gen.go

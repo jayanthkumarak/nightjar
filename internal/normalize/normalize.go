@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"time"
 	"unicode/utf8"
-
-	"github.com/jayanthkumarak/nightjar/internal/kafka"
 )
 
 const (
@@ -19,17 +17,9 @@ const (
 	TopicSignals          = "signals"
 	TopicDLQNormalize     = "dlq.normalize"
 
-	DedupeKeyPrefix = "nj:dedupe:"
-	DedupeTTL       = 604800 * time.Second // 7 days, in seconds for SET EX
-
 	DefaultRetentionDays = 90
 	MaxToolFieldBytes    = 8192
 )
-
-// Envelope is the T1.2 ingest envelope consumed from raw.numbat and
-// raw.sentinel. It is defined once in internal/kafka (T1.2); the
-// normalizer consumes that definition and does not redefine it.
-type Envelope = kafka.Envelope
 
 // record is the parsed view of a Numbat record. Unknown fields stay in Raw.
 type record struct {
