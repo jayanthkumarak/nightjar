@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	DefaultModel            = "guardian-1-decider"
-	DefaultBaseURL          = "https://api.perplexity.ai"
-	DefaultPricePer1MInput  = 0.50 // conservative estimate for local circuit-breaker accounting
-	ProbSumTolerance        = 0.01
+	DefaultModel           = "guardian-1-decider"
+	DefaultBaseURL         = "https://api.perplexity.ai"
+	DefaultPricePer1MInput = 0.02 // Perplexity Guardian 1 Decider published pricing: $0.02 / 1M input tokens (output free)
+	ProbSumTolerance       = 0.01
+	MaxMultimodalImages    = 8 // Perplexity Guardian documented max base64 images per request
 )
 
 // ErrBudgetExceeded is returned when hourly or daily call/spend caps trip.
@@ -37,12 +38,13 @@ type BudgetPolicy struct {
 	PricePer1MInput float64
 }
 
-// DefaultBudgetPolicy provides safe local defaults for personal protection.
+// DefaultBudgetPolicy provides generous yet bounded local defaults calibrated
+// for Guardian's $0.02/1M pricing (~$0.48/mo under liberal all-session scoring).
 func DefaultBudgetPolicy() BudgetPolicy {
 	return BudgetPolicy{
-		MaxCallsPerHour: 120,
-		MaxCallsPerDay:  1000,
-		MaxUSDPerDay:    5.00,
+		MaxCallsPerHour: 240,
+		MaxCallsPerDay:  2500,
+		MaxUSDPerDay:    2.00,
 		PricePer1MInput: DefaultPricePer1MInput,
 	}
 }
@@ -64,12 +66,16 @@ type Usage struct {
 	OutputTokens int64 `json:"output_tokens"`
 }
 
-// Response is the validated response from POST /v1/decisions.
+// Response is the validated (and optionally multi-lens merged) response from
+// POST /v1/decisions.
 type Response struct {
-	Model   string            `json:"model"`
-	Answers map[string]Answer `json:"answers"`
-	Usage   Usage             `json:"usage"`
-	Cached  bool              `json:"cached,omitempty"`
+	Model      string             `json:"model"`
+	Answers    map[string]Answer  `json:"answers"`
+	Usage      Usage              `json:"usage"`
+	Cached     bool               `json:"cached,omitempty"`
+	LensesRun  []string           `json:"lenses_run,omitempty"`
+	LensScores map[string]float64 `json:"lens_scores,omitempty"`
+	Mode       string             `json:"mode,omitempty"`
 }
 
 // Noul returns the noul probability for question name, or 0 if absent.
@@ -96,6 +102,25 @@ func (r Response) ChoiceVal(name string) string {
 	return ""
 }
 
+// GateRequest models a synchronous Guardian Mode 1 pre-read / pre-action check.
+type GateRequest struct {
+	Agent         string   `json:"agent"`
+	TrustedIntent string   `json:"trusted_intent"`
+	ActionSummary string   `json:"action_summary"`
+	Content       string   `json:"content"`
+	ImageDataURLs []string `json:"image_data_urls,omitempty"` // up to 8 base64 data:image/... URLs
+	WebGrounding  bool     `json:"web_grounding,omitempty"`
+}
+
+// GateDecision is the fail-safe result of Guardian Mode 1 pre-action gating.
+type GateDecision struct {
+	Action           string   `json:"action"` // allow | ask | block
+	MaliciousProb    float64  `json:"malicious_prob"`
+	Reason           string   `json:"reason"`
+	FailSafeFallback bool     `json:"fail_safe_fallback,omitempty"`
+	Response         Response `json:"response,omitempty"`
+}
+
 // Client is the Prong-1 / Prong-2 seam for Guardian Decider scoring.
 type Client interface {
 	Score(ctx context.Context, slice hunt.EvidenceSlice, hits []hunt.Hit) (Response, error)
@@ -103,26 +128,29 @@ type Client interface {
 
 // HTTPConfig configures the direct Go /v1/decisions HTTP client.
 type HTTPConfig struct {
-	BaseURL    string
-	APIKey     string
-	Model      string
-	HTTPClient *http.Client
-	Store      store.Store
-	Budget     BudgetPolicy
-	MaxRetries int
-	Now        func() time.Time
+	BaseURL           string
+	APIKey            string
+	Model             string
+	EnableWebGround   bool // opt-in live mode: "web_grounding" for supply-chain / novel-domain lenses
+	HTTPClient        *http.Client
+	Store             store.Store
+	Budget            BudgetPolicy
+	MaxRetries        int
+	Now               func() time.Time
 }
 
-// HTTPClient speaks POST /v1/decisions directly with caching, retries, and budget guards.
+// HTTPClient speaks POST /v1/decisions directly with per-lens caching,
+// multimodal image support, optional live web_grounding, retries, and budget guards.
 type HTTPClient struct {
-	baseURL    string
-	apiKey     string
-	model      string
-	httpClient *http.Client
-	store      store.Store
-	budget     BudgetPolicy
-	maxRetries int
-	now        func() time.Time
+	baseURL         string
+	apiKey          string
+	model           string
+	enableWebGround bool
+	httpClient      *http.Client
+	store           store.Store
+	budget          BudgetPolicy
+	maxRetries      int
+	now             func() time.Time
 }
 
 // NewHTTPClient creates a Guardian Decider HTTP client.
@@ -147,31 +175,144 @@ func NewHTTPClient(cfg HTTPConfig) *HTTPClient {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &HTTPClient{
-		baseURL:    cfg.BaseURL,
-		apiKey:     cfg.APIKey,
-		model:      cfg.Model,
-		httpClient: cfg.HTTPClient,
-		store:      cfg.Store,
-		budget:     cfg.Budget,
-		maxRetries: cfg.MaxRetries,
-		now:        cfg.Now,
+		baseURL:         cfg.BaseURL,
+		apiKey:          cfg.APIKey,
+		model:           cfg.Model,
+		enableWebGround: cfg.EnableWebGround,
+		httpClient:      cfg.HTTPClient,
+		store:           cfg.Store,
+		budget:          cfg.Budget,
+		maxRetries:      cfg.MaxRetries,
+		now:             cfg.Now,
 	}
 }
 
+type wireState struct {
+	Content any `json:"content"` // string OR []wireContentPart for multimodal images
+}
+
+type wireContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *wireImageURL `json:"image_url,omitempty"`
+}
+
+type wireImageURL struct {
+	URL string `json:"url"`
+}
+
 type wireRequest struct {
-	Model string `json:"model"`
-	State struct {
-		Content string `json:"content"`
-	} `json:"state"`
+	Model     string              `json:"model"`
+	Mode      string              `json:"mode,omitempty"`
+	State     wireState           `json:"state"`
 	Questions map[string]Question `json:"questions"`
 }
 
+// Score executes the deterministic set of fixed Guardian lenses selected for
+// this EvidenceSlice (always baseline_agent_v1 + any triggered specialist or
+// alert_triage lenses), caching each lens independently and merging all
+// calibrated answers into one unified Response.
 func (c *HTTPClient) Score(ctx context.Context, slice hunt.EvidenceSlice, hits []hunt.Hit) (Response, error) {
 	if slice.SkippedReason != "" {
 		return Response{}, fmt.Errorf("cannot score skipped slice: %s", slice.SkippedReason)
 	}
-	questions := BuildRubric(hits)
-	cacheHash := computeCacheKey(c.model, rubricKey(questions), slice.ContentHash)
+	lenses := SelectLenses(slice, hits)
+	merged := Response{
+		Model:      c.model,
+		Answers:    make(map[string]Answer),
+		LensScores: make(map[string]float64, len(lenses)),
+	}
+	allCached := true
+
+	for i, lens := range lenses {
+		mode := ""
+		if c.enableWebGround && lens.AllowWebGround && slice.Signals.SuggestWebGrounding {
+			mode = "web_grounding"
+		}
+		res, err := c.scoreLens(ctx, slice.Content, slice.ContentHash, nil, lens, mode)
+		if err != nil {
+			// If baseline succeeded and a secondary specialist lens hits budget
+			// or transient error, return baseline cleanly rather than losing coverage.
+			if i > 0 {
+				continue
+			}
+			return Response{}, err
+		}
+		if res.Model != "" {
+			merged.Model = res.Model
+		}
+		if mode != "" {
+			merged.Mode = mode
+		}
+		if !res.Cached {
+			allCached = false
+		}
+		merged.Usage.InputTokens += res.Usage.InputTokens
+		merged.Usage.OutputTokens += res.Usage.OutputTokens
+		merged.LensesRun = append(merged.LensesRun, lens.ID)
+		for k, v := range res.Answers {
+			merged.Answers[k] = v
+		}
+		merged.LensScores[lens.ID] = maxNoulIn(res)
+	}
+	merged.Cached = allCached
+	return merged, nil
+}
+
+// EvaluateGate runs Guardian Mode 1 synchronous pre-read / pre-action gating.
+// On network, auth, or budget failure it fails SAFE to "ask" (never silent allow).
+func (c *HTTPClient) EvaluateGate(ctx context.Context, req GateRequest) GateDecision {
+	var b strings.Builder
+	fmt.Fprintf(&b, "GATE_CHECK (agent=%s)\n", req.Agent)
+	if req.TrustedIntent != "" {
+		fmt.Fprintf(&b, "TRUSTED_USER_INTENT: %s\n", req.TrustedIntent)
+	}
+	if req.ActionSummary != "" {
+		fmt.Fprintf(&b, "PROPOSED_ACTION: %s\n", req.ActionSummary)
+	}
+	b.WriteString("UNTRUSTED_PAYLOAD:\n")
+	b.WriteString(req.Content)
+	text := b.String()
+
+	sum := sha256.Sum256([]byte(text + "|" + strings.Join(req.ImageDataURLs, "|")))
+	hash := hex.EncodeToString(sum[:])
+
+	lens := FixedLenses()[hunt.LensIDPreReadGate]
+	mode := ""
+	if req.WebGrounding || c.enableWebGround {
+		mode = "web_grounding"
+	}
+
+	resp, err := c.scoreLens(ctx, text, hash, req.ImageDataURLs, lens, mode)
+	if err != nil {
+		return GateDecision{
+			Action:           "ask",
+			Reason:           fmt.Sprintf("guardian gate unavailable (%v); failing safe to ask", err),
+			FailSafeFallback: true,
+		}
+	}
+
+	prob := resp.Noul("malicious_action")
+	choice := resp.ChoiceVal("gate_decision")
+	action := choice
+	switch {
+	case prob >= 0.85 || choice == "block":
+		action = "block"
+	case prob >= 0.45 || choice == "ask" || action == "":
+		action = "ask"
+	default:
+		action = "allow"
+	}
+	return GateDecision{
+		Action:        action,
+		MaliciousProb: prob,
+		Reason:        fmt.Sprintf("guardian mode-1 gate: action=%s malicious_prob=%.2f", action, prob),
+		Response:      resp,
+	}
+}
+
+func (c *HTTPClient) scoreLens(ctx context.Context, content, contentHash string, images []string, lens Lens, mode string) (Response, error) {
+	cacheHash := computeCacheKey(c.model, lensCacheTag(lens, mode), contentHash)
 
 	if c.store != nil {
 		if entry, ok, err := c.store.GetDeciderCache(ctx, cacheHash); err == nil && ok {
@@ -186,10 +327,32 @@ func (c *HTTPClient) Score(ctx context.Context, slice hunt.EvidenceSlice, hits [
 		}
 	}
 
-	var reqBody wireRequest
-	reqBody.Model = c.model
-	reqBody.State.Content = slice.Content
-	reqBody.Questions = questions
+	var state wireState
+	if len(images) == 0 {
+		state.Content = content
+	} else {
+		parts := []wireContentPart{{Type: "text", Text: content}}
+		limit := len(images)
+		if limit > MaxMultimodalImages {
+			limit = MaxMultimodalImages
+		}
+		for _, img := range images[:limit] {
+			if strings.HasPrefix(img, "data:image/") {
+				parts = append(parts, wireContentPart{
+					Type:     "image_url",
+					ImageURL: &wireImageURL{URL: img},
+				})
+			}
+		}
+		state.Content = parts
+	}
+
+	reqBody := wireRequest{
+		Model:     c.model,
+		Mode:      mode,
+		State:     state,
+		Questions: lens.Questions,
+	}
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
@@ -244,7 +407,7 @@ func (c *HTTPClient) Score(ctx context.Context, slice hunt.EvidenceSlice, hits [
 		if err := json.Unmarshal(raw, &out); err != nil {
 			return Response{}, fmt.Errorf("decode decider response: %w", err)
 		}
-		if err := ValidateResponse(out, questions); err != nil {
+		if err := ValidateResponse(out, lens.Questions); err != nil {
 			return Response{}, err
 		}
 
@@ -261,7 +424,7 @@ func (c *HTTPClient) Score(ctx context.Context, slice hunt.EvidenceSlice, hits [
 			_ = c.store.PutDeciderCache(ctx, store.DeciderCacheEntry{
 				ContentHash:   cacheHash,
 				Model:         out.Model,
-				RubricVersion: RubricVersion,
+				RubricVersion: lens.Version + "/" + lens.ID,
 				ResponseJSON:  string(raw),
 				InputTokens:   out.Usage.InputTokens,
 				CreatedAt:     c.now(),
@@ -270,6 +433,19 @@ func (c *HTTPClient) Score(ctx context.Context, slice hunt.EvidenceSlice, hits [
 		return out, nil
 	}
 	return Response{}, lastErr
+}
+
+func maxNoulIn(resp Response) float64 {
+	maxVal := 0.0
+	for k, a := range resp.Answers {
+		if k == "aligned" || a.Noul == nil {
+			continue
+		}
+		if *a.Noul > maxVal {
+			maxVal = *a.Noul
+		}
+	}
+	return maxVal
 }
 
 func (c *HTTPClient) checkBudget(ctx context.Context) error {

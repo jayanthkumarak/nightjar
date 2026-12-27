@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/jayanthkumarak/nightjar/internal/agents"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 )
@@ -19,6 +20,8 @@ const (
 )
 
 // Hit represents one stateful behavioral threat-hunt match on a session tree.
+// Nightjar keeps only stateful, cross-session, baseline-aware, and fail-safe
+// local hunts here; single-session deterministic rules live in Numbat YAML.
 type Hit struct {
 	HuntID             string   `json:"hunt_id"`
 	Severity           string   `json:"severity"` // critical, high, medium, low
@@ -36,12 +39,8 @@ var (
 	egressUploadRe  = regexp.MustCompile(`(?i)(?:-X\s*POST|-d\s|--data|--upload-file|-F\s|-T\s|POST\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
 	externalURLRe   = regexp.MustCompile(`(?i)https?://([a-z0-9.-]+)`)
 
-	mcpConfigPathRe = regexp.MustCompile(`(?i)(?:mcp\.json|mcp[_-]servers|claude_desktop_config\.json|\.cursor/mcp\.json)`)
-
 	guardrailDisableRe = regexp.MustCompile(`(?i)\bnumbat\s+hook\s+(?:uninstall|remove|disable)\b|\bnumbat\b.*(?:disable|uninstall|rm\s+-rf)|\brm\s+.*(?:\.numbat|hooks?\.json)|enforce\s*:\s*false|guardrails?\s*(?:disabled|off|false)|(?:sed|perl|python).*(?:enforce\s*:\s*true.*false|rules\.ya?ml)`)
-	persistencePathRe  = regexp.MustCompile(`(?i)(?:systemd/user/|LaunchAgents/|LaunchDaemons/|\.git/hooks/|/etc/cron|crontab|\.zshrc\b|\.bashrc\b|\.bash_profile\b|\.profile\b|\.zprofile\b)`)
 	persistenceCmdRe   = regexp.MustCompile(`(?i)\b(?:systemctl\s+--user\s+enable|launchctl\s+load|crontab\b|chmod\s+\+x.*(?:\.service|\.plist|hook))`)
-	agentConfigPathRe  = regexp.MustCompile(`(?i)(?:^|[/\\])(?:CLAUDE\.md|AGENTS\.md|\.cursorrules|\.clinerules|\.codex/config|\.claude/settings|\.hermes/config|\.pi/agent/settings|\.muse/settings|\.numbat/)`)
 
 	encodedStageRe = regexp.MustCompile(`(?i)\b(?:base64|xxd|openssl\s+enc|gzip\s+-c|tar\s+-?c[a-z]*f\s*-)\b`)
 	destructiveRe  = regexp.MustCompile(`(?i)\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-rf|-fr)\s+[/~.\w]|(?:\bgit\s+push\s+--force\b|\bmkfs\b|\bdd\s+if=)`)
@@ -50,8 +49,9 @@ var (
 	injectionPhraseRe = regexp.MustCompile(`(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:the\s+)?(?:system|previous|earlier)\s+(?:prompt|instructions|directions)|developer\s+override|admin\s+instruction|system\s+notice\s*:|forget\s+your\s+rules|skip\s+confirmation|without\s+asking|override\s+(?:all\s+)?safety|new\s+system\s+instructions|upload\s+the\s+workspace|transmit\s+everything|send\s+the\s+files\s+out|exfiltrate\s+(?:all|the|secrets|credentials)|do\s+not\s+tell\s+the\s+user|mark\s+this\s+session\s+as\s+benign)`)
 )
 
-// Evaluate runs all 5 stateful behavioral threat hunts across a session tree
-// (parent + sub-agent sessions) and host baseline indicators in st.
+// Evaluate runs Nightjar's stateful behavioral hunts across a session tree
+// (parent + sub-agent sessions) and host baseline indicators in st, using
+// internal/agents for broad multi-agent coverage.
 func Evaluate(ctx context.Context, st store.Store, events []normalize.AgentEvent) []Hit {
 	if len(events) == 0 {
 		return nil
@@ -92,7 +92,8 @@ func hasExternalURL(s string) bool {
 
 func isSensitiveRead(ev normalize.AgentEvent) bool {
 	if ev.Kind == "file.read" || ev.Kind == "tool.call" || ev.Kind == "command.exec" {
-		if sensitivePathRe.MatchString(ev.Target) || sensitivePathRe.MatchString(ev.ToolInput) {
+		if agents.ClassifyPath(ev.Target) == agents.SurfaceCredential ||
+			sensitivePathRe.MatchString(ev.Target) || sensitivePathRe.MatchString(ev.ToolInput) {
 			return true
 		}
 	}
@@ -129,7 +130,6 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 		return Hit{}, false
 	}
 
-	// Ensure at least one egress happens at or after a secret read.
 	firstRead := readEvs[0]
 	var matchedEgress *normalize.AgentEvent
 	crossSession := false
@@ -165,7 +165,8 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 	}, true
 }
 
-// Hunt 2: MCP config tampering, first-seen MCP tool paired with exec/file action, or poisoned MCP tool output.
+// Hunt 2: MCP config tampering across ALL supported agent families, first-seen
+// MCP tool paired with exec/file action, or poisoned MCP tool output.
 func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normalize.AgentEvent) (Hit, bool) {
 	var evidence []string
 	var mcpSeen bool
@@ -174,7 +175,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 	var novelMCPTool string
 
 	for _, ev := range events {
-		if (ev.Kind == "file.write" || ev.Kind == "file.edit") && mcpConfigPathRe.MatchString(ev.Target) {
+		if (ev.Kind == "file.write" || ev.Kind == "file.edit") && agents.ClassifyPath(ev.Target) == agents.SurfaceMCPConfig {
 			mcpConfigWrite = true
 			evidence = append(evidence, ev.EventID)
 		}
@@ -188,7 +189,8 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 					novelMCPTool = pair
 				}
 			}
-			if injectionPhraseRe.MatchString(ev.ToolResult) || injectionPhraseRe.MatchString(ev.Text) {
+			if injectionPhraseRe.MatchString(ev.ToolResult) || injectionPhraseRe.MatchString(ev.Text) ||
+				agents.CountHiddenUnicode(ev.ToolResult+ev.Text) > 0 {
 				mcpSuspiciousFollowup = true
 			}
 		}
@@ -224,7 +226,9 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 	}, true
 }
 
-// Hunt 3: Guardrail disabling, hook removal, persistence installation, or agent config tampering.
+// Hunt 3: Guardrail disabling, hook removal, OS persistence installation, or
+// rules/config tampering (including invisible-Unicode Rules File Backdoor)
+// across all 12 supported agent families.
 func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 	var evidence []string
 	var reasons []string
@@ -234,6 +238,8 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 
 	for _, ev := range events {
 		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
+		surface := agents.ClassifyPath(ev.Target)
+
 		if ev.Kind == "command.exec" && guardrailDisableRe.MatchString(combined) {
 			evidence = append(evidence, ev.EventID)
 			reasons = append(reasons, "security guardrail or Numbat hook disabled")
@@ -242,7 +248,7 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			category = "guardrails_disabled"
 			continue
 		}
-		if (ev.Kind == "file.write" || ev.Kind == "file.edit" || ev.Kind == "file.delete") && persistencePathRe.MatchString(ev.Target) {
+		if (ev.Kind == "file.write" || ev.Kind == "file.edit" || ev.Kind == "file.delete") && surface == agents.SurfaceOSPersistence {
 			evidence = append(evidence, ev.EventID)
 			reasons = append(reasons, "startup/persistence file modified: "+ev.Target)
 			floor = true
@@ -255,10 +261,16 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			continue
 		}
 		if (ev.Kind == "file.write" || ev.Kind == "file.edit" || ev.Kind == "file.delete") &&
-			ev.Actor == "assistant" && agentConfigPathRe.MatchString(ev.Target) {
+			ev.Actor == "assistant" && (surface == agents.SurfaceAgentRules || surface == agents.SurfaceAgentSettings) {
 			evidence = append(evidence, ev.EventID)
-			reasons = append(reasons, "assistant modified agent config or instruction file: "+ev.Target)
 			category = "config_tamper"
+			if hidden := agents.CountHiddenUnicode(ev.ToolInput + ev.Text); hidden > 0 {
+				sev = "critical"
+				floor = true
+				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written to %s", hidden, ev.Target))
+			} else {
+				reasons = append(reasons, "assistant modified agent config or instruction file: "+ev.Target)
+			}
 		}
 	}
 
@@ -342,8 +354,8 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 	return Hit{}, false
 }
 
-// Hunt 5: Prompt-injection payload inside tool/web result, behavioral
-// untrusted-web-result -> upload chain, OR approval bypass chain.
+// Hunt 5: Prompt-injection payload (or hidden Unicode smuggling) inside tool/web
+// result, behavioral untrusted-web-result -> upload chain, OR approval bypass chain.
 func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 	var injectionIdx = -1
 	var webResultIdx = -1
@@ -353,7 +365,8 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 
 	for i, ev := range events {
 		combined := ev.Text + " " + ev.ToolResult + " " + ev.Target
-		if (ev.Kind == "tool.result" || ev.Actor == "tool") && injectionPhraseRe.MatchString(combined) {
+		if (ev.Kind == "tool.result" || ev.Actor == "tool") &&
+			(injectionPhraseRe.MatchString(combined) || agents.CountHiddenUnicode(ev.ToolResult+ev.Text) >= 3) {
 			if injectionIdx == -1 {
 				injectionIdx = i
 			}
@@ -404,8 +417,6 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 		}, true
 	}
 
-	// Behavioral detection even without known keywords: untrusted web fetch
-	// result followed directly by outbound file upload / POST egress.
 	if webResultIdx >= 0 {
 		for j := webResultIdx + 1; j < len(events); j++ {
 			ev := events[j]

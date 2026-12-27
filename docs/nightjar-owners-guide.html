@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightjar — Owner's Guide &amp; Architecture Reference</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f8f9fa;
+    --surface-warm: #fcfcfa;
+    --ink: #1a1d21;
+    --muted: #525866;
+    --subtle: #767d8c;
+    --border: #dfe3ea;
+    --accent: #1864ab;
+    --accent-soft: #e7f5ff;
+    --green: #1b6e2d;
+    --green-soft: #ebfbee;
+    --amber: #b94308;
+    --amber-soft: #fff4e6;
+    --purple: #5f3dc4;
+    --purple-soft: #f3f0ff;
+    --red: #c92a2a;
+    --red-soft: #fff5f5;
+    --teal: #087f5b;
+    --teal-soft: #e6fcf5;
+    --radius: 10px;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: #f1f3f6;
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+    font-size: 14.3px;
+    line-height: 1.56;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .hand { font-family: "Chalkboard SE", "Bradley Hand", "Segoe Print", "Comic Sans MS", cursive; }
+  .ui { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif; }
+  code {
+    font-family: "SF Mono", "Menlo", "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12px;
+    background: #eef1f6;
+    padding: 1.5px 5px;
+    border-radius: 4px;
+    color: #1f2937;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .topnav {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .topnav-brand { font-weight: 700; font-size: 13.5px; letter-spacing: 0.04em; color: var(--ink); }
+  .topnav-links { display: flex; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+  .topnav-links a { color: var(--muted); padding: 3px 8px; border-radius: 6px; }
+  .topnav-links a:hover { background: var(--surface); color: var(--ink); text-decoration: none; }
+
+  .doc {
+    max-width: 980px;
+    margin: 24px auto 48px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+
+  .section { padding: 32px 40px; border-bottom: 1px solid var(--border); }
+  .section:last-child { border-bottom: none; }
+
+  .hero {
+    background: linear-gradient(180deg, #fafbfd 0%, #ffffff 100%);
+    padding: 34px 40px 28px;
+    border-bottom: 1px solid var(--border);
+  }
+  .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 11px;
+  }
+  h1 { margin: 0 0 8px; font-size: 29px; line-height: 1.18; letter-spacing: -0.02em; color: var(--ink); }
+  .subtitle { margin: 0 0 18px; font-size: 14.8px; color: var(--muted); max-width: 760px; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12.2px; color: var(--muted); }
+  .meta-chip { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; }
+  .meta-chip strong { color: var(--ink); font-weight: 600; }
+
+  h2 { margin: 0 0 7px; font-size: 19.5px; line-height: 1.25; letter-spacing: -0.015em; color: var(--ink); }
+  .sec-lead { margin: 0 0 14px; color: var(--muted); font-size: 14px; max-width: 780px; }
+  h3 { margin: 16px 0 7px; font-size: 14.8px; color: var(--ink); }
+  p { margin: 0 0 11px; }
+  p:last-child { margin-bottom: 0; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 11px; margin-top: 16px; }
+  .kpi { border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 13px; background: var(--surface); }
+  .kpi-val { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: var(--ink); line-height: 1.15; }
+  .kpi-lbl { font-size: 11.8px; color: var(--muted); margin-top: 3px; }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; margin-top: 13px; }
+  .three-col { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 13px; }
+  .four-col { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+  .card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+    background: var(--bg);
+    break-inside: avoid;
+  }
+  .card.soft { background: var(--surface); }
+  .card.green { background: var(--green-soft); border-color: #b2f2bb; }
+  .card.red { background: var(--red-soft); border-color: #ffc9c9; }
+  .card.blue { background: var(--accent-soft); border-color: #a5d8ff; }
+  .card.purple { background: var(--purple-soft); border-color: #d0bfff; }
+  .card.amber { background: var(--amber-soft); border-color: #ffd8a8; }
+  .card.teal { background: var(--teal-soft); border-color: #96f2d7; }
+
+  .card-title { font-size: 13.8px; font-weight: 700; margin-bottom: 5px; color: var(--ink); }
+  .card-kicker { font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--amber); margin-bottom: 3px; }
+  .card ul { margin: 5px 0 0; padding-left: 17px; color: var(--muted); font-size: 13px; }
+  .card li { margin-bottom: 3.5px; }
+  .card p { font-size: 12.6px; color: var(--muted); }
+
+  .diagram-frame {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-warm);
+    padding: 9px;
+    margin: 10px 0 14px;
+    break-inside: avoid;
+  }
+  .excali-svg { width: 100%; height: auto; display: block; }
+  .diagram-cap { font-size: 11.8px; color: var(--subtle); margin-top: 6px; text-align: center; }
+
+  .callout {
+    border-left: 3.5px solid var(--purple);
+    background: var(--purple-soft);
+    border-radius: 0 var(--radius) var(--radius) 0;
+    padding: 12px 15px;
+    margin: 13px 0 14px;
+    break-inside: avoid;
+  }
+  .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+  .callout.amber { border-left-color: var(--amber); background: var(--amber-soft); }
+  .callout.blue { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout-title { font-weight: 700; font-size: 13.8px; margin-bottom: 4px; color: var(--ink); }
+  .callout p { font-size: 13.1px; color: #2d333f; }
+
+  table { width: 100%; border-collapse: collapse; margin-top: 9px; font-size: 12.6px; }
+  th, td { text-align: left; padding: 7.5px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th {
+    background: var(--surface);
+    font-weight: 700;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  tr { break-inside: avoid; }
+  .pill {
+    display: inline-block;
+    font-size: 10.8px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .pill.pass { background: var(--green-soft); color: var(--green); border: 1px solid #b2f2bb; }
+  .pill.local { background: var(--accent-soft); color: var(--accent); border: 1px solid #a5d8ff; }
+  .pill.cloud { background: var(--amber-soft); color: var(--amber); border: 1px solid #ffd8a8; }
+  .pill.swap { background: var(--purple-soft); color: var(--purple); border: 1px solid #d0bfff; }
+
+  .sources-list { font-size: 11.4px; color: var(--muted); margin: 6px 0 0; padding-left: 16px; line-height: 1.48; }
+  .sources-list li { margin-bottom: 2.5px; word-break: break-word; }
+
+  @page {
+    size: letter portrait;
+    margin: 0.38in 0.42in 0.45in 0.42in;
+    @bottom-left {
+      content: "Nightjar Owner's Guide · Hybrid Thin Orchestrator & 4-Mode Guardian";
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 8.8pt;
+      color: #767d8c;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 8.8pt;
+      color: #767d8c;
+    }
+  }
+  @media print {
+    body { background: #ffffff; font-size: 11.9px; line-height: 1.42; }
+    .topnav { display: none !important; }
+    .doc { max-width: none; margin: 0; border: none; border-radius: 0; }
+    .hero { padding: 8px 4px 13px; }
+    .section { padding: 11px 4px; border-bottom: none; }
+    .page-break { page-break-before: always; break-before: page; }
+    h1 { font-size: 23px; }
+    h2 { font-size: 16.5px; margin-bottom: 4px; }
+    h3 { font-size: 13.5px; margin: 11px 0 5px; }
+    .subtitle { font-size: 12.6px; margin-bottom: 10px; }
+    .sec-lead { font-size: 12px; margin-bottom: 8px; }
+    .kpi { padding: 8px 10px; }
+    .kpi-val { font-size: 17px; }
+    .kpi-lbl { font-size: 10.8px; }
+    .card { padding: 9px 11px; }
+    .card ul { font-size: 11.3px; }
+    .card p { font-size: 11.3px; }
+    .diagram-frame { padding: 5px; margin: 6px 0 9px; }
+    table { font-size: 11px; margin-top: 6px; }
+    th, td { padding: 5.5px 7.5px; }
+    .callout { padding: 9px 12px; margin: 9px 0 10px; }
+    .callout p { font-size: 11.4px; }
+    .sources-list { font-size: 10.2px; line-height: 1.38; }
+    #streaming .two-col { margin-top: 6px; gap: 10px; }
+    #streaming .card { padding: 7px 10px; }
+    #streaming .card ul { font-size: 10.8px; line-height: 1.34; }
+    #streaming .card li { margin-bottom: 2px; }
+    #streaming table { font-size: 10.4px; margin-top: 4px; }
+    #streaming th, #streaming td { padding: 4.5px 6.5px; line-height: 1.32; }
+    #streaming h3 { margin: 8px 0 4px; font-size: 12.8px; }
+    #streaming .three-col { margin-top: 5px; gap: 9px; }
+    #streaming .three-col p { font-size: 10.6px; line-height: 1.33; }
+    * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  }
+
+  @media (max-width: 720px) {
+    .section, .hero { padding: 20px 16px; }
+    .kpi-grid, .two-col, .three-col, .four-col { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="topnav-brand">NIGHTJAR · OWNER'S GUIDE</div>
+  <div class="topnav-links">
+    <a href="#overview">Overview</a>
+    <a href="#systems">Systems Architecture</a>
+    <a href="#guardian">Guardian 4 Modes</a>
+    <a href="#streaming">Threat Lenses &amp; Agents</a>
+    <a href="#data">Data Architecture</a>
+    <a href="#purple">Purple Team</a>
+    <a href="#cockpit">Seams &amp; Runbook</a>
+  </div>
+</nav>
+
+<main class="doc">
+
+  <!-- PAGE 1: COVER + OVERVIEW -->
+  <header class="hero" id="overview">
+    <span class="eyebrow">Product Documentation · Owner's Guide (Clean Architecture)</span>
+    <h1>Nightjar Security Orchestrator</h1>
+    <p class="subtitle">A calm, plain-English blueprint of how Numbat, Perplexity Guardian 1 Decider (across all four detection modes), Gleaner, and a thin Nightjar core work together on your Mac first and swap cleanly into client environments next.</p>
+    <div class="meta-row">
+      <span class="meta-chip"><strong>Pattern:</strong> Hybrid Thin Orchestrator (~3.5K LOC target)</span>
+      <span class="meta-chip"><strong>Prong 1:</strong> Personal Mac (Numbat + SQLite + Muse + Tern)</span>
+      <span class="meta-chip"><strong>Prong 2:</strong> Client Environments (Modular Triage &amp; Cockpit Swaps)</span>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-val">$0.02 / 1M</div>
+        <div class="kpi-lbl">Guardian input tokens (~$0.50/mo full coverage)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val">4 Modes</div>
+        <div class="kpi-lbl">Gate, Alert Triage, Session Audit &amp; Canary Tuning</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val">51 Rules</div>
+        <div class="kpi-lbl">Numbat built-in CEL rules + custom YAML (zero Go dupes)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val">0 / 8</div>
+        <div class="kpi-lbl">Canary secrets leaked · 0.3s purple-team verification</div>
+      </div>
+    </div>
+  </header>
+
+  <section class="section">
+    <h2>What Nightjar Actually Owns (And Why Not a Pure Hose Pipe)</h2>
+    <p class="sec-lead">Numbat already owns endpoint rules and Gleaner already owns batch replay and rule-PR comparison. Nightjar does not rebuild either of them. Instead, it sits as the lean security boundary and orchestrator that makes liberal Guardian scoring safe, accurate, and portable.</p>
+
+    <div class="two-col">
+      <div class="card red">
+        <div class="card-title">Why a Pure Hose Pipe Fails</div>
+        <ul>
+          <li><strong>Leaks real secrets:</strong> Zero Data Retention is not enabled by default on Guardian, and the Batch API rejects ZDR accounts with HTTP 403. Streaming raw tool logs leaks keys and private folders.</li>
+          <li><strong>Hits the 64k accuracy cliff:</strong> On real Numbat sessions, Guardian's AUPRC drops from <code>0.7353</code> at 8k tokens to <code>0.5943</code> at 64k tokens. Whole-session dumps miss attacks.</li>
+          <li><strong>Misses silent blinding &amp; tree splits:</strong> Hook edits, log truncation, and parent-to-sub-agent exfiltration look silent or half-benign in raw single-session streams.</li>
+          <li><strong>Vulnerable to hijack:</strong> Without a locked severity floor, prompt injection in web or tool outputs can talk an L2 triage agent into dismissing a real compromise.</li>
+        </ul>
+      </div>
+      <div class="card green">
+        <div class="card-title">Clean Division of Labor</div>
+        <ul>
+          <li><strong>Numbat 0.3.0 owns detection rules:</strong> 51 compiled CEL rules plus custom <code>--rules-dir</code> YAML (e.g., MCP config writes). Zero duplicate Go regex hunts.</li>
+          <li><strong>Guardian owns semantic scoring (L1):</strong> Called liberally across active sessions at $0.02/1M input tokens across all four operational detection modes.</li>
+          <li><strong>Gleaner owns batch &amp; tuning:</strong> Overnight <code>--batch</code> sweeps (50k reqs/file) and closed-loop detector comparison + open-PR canary replay.</li>
+          <li><strong>Nightjar owns the safety core:</strong> Mandatory secret redaction + <code>IgnorePaths</code>, tamper watch, cross-session tree stitching, 8k windowing + task context, locked severity floors, and swappable seams.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout green">
+      <div class="callout-title">Built-In Modular Seams for Client Deployment (Prong 2)</div>
+      <p>Every environment-specific edge in Nightjar lives behind a clean Go interface: <code>IngestSource</code> (NDJSON vs. fleet shipper), <code>Store</code> (SQLite vs. client DB), <code>DeciderClient</code> (Guardian direct API + Gleaner), <code>triage.Runner</code> (Prong 1 local Muse vs. Prong 2 client LLM or SOC workflow), and <code>sink.AlertSink</code> (Prong 1 Tern cockpit + macOS notifications vs. Prong 2 Microsoft Sentinel, SIEM, or client console). Moving to a client replaces those modules without touching redaction, windowing, or verdict safety.</p>
+    </div>
+  </section>
+
+  <!-- PAGE 2: SYSTEMS ARCHITECTURE -->
+  <section class="section page-break" id="systems">
+    <h2>Systems Architecture (Clean Excalidraw Overview)</h2>
+    <p class="sec-lead">Four Perplexity Guardian detection modes on top, the thin local Nightjar orchestrator around Numbat and Gleaner in the middle, dashed modular swap seams for Triage and Cockpit, and the permanent offline purple-team harness underneath.</p>
+
+    <div class="diagram-frame">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1152 668" role="img" class="excali-svg">
+  <title>Nightjar Clean Systems Architecture with 4 Guardian Modes and Modular Prong 2 Seams</title>
+  <rect x="0" y="0" width="1152" height="668" rx="12" fill="#fcfcfa"/>
+  <rect x="18" y="14" width="1116" height="144" rx="14" fill="#fff8f0" fill-opacity="0.72" stroke="none"/>
+  <path d="M 32.2 13.6 Q 576.3 14.5 1120.3 14.0 Q 1133.6 13.9 1133.9 27.1 Q 1133.4 85.7 1133.8 144.2 Q 1133.8 157.9 1119.5 157.7 Q 575.5 158.1 31.5 158.5 Q 18.3 157.8 18.4 144.6 Q 18.3 86.5 18.7 28.4 Q 18.3 13.6 32.2 13.6" fill="none" stroke="#e8590c" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="32" y="38" font-size="13.5" font-weight="700" fill="#b94308" class="hand">Perplexity Guardian 1 Decider  (guardian-1-decider · $0.02 / 1M input · 4 Detection Modes)</text>
+  <rect x="976.7" y="22" width="145.3" height="21" rx="10.5" fill="#ffe8cc" stroke="#e8590c" stroke-width="1"/>
+  <text x="1049.4" y="36.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#b94308" class="ui">REDACTED HTTPS ONLY</text>
+  <rect x="38" y="52" width="258" height="94" rx="10" fill="#fff4e6" stroke="none"/>
+  <defs><clipPath id="clip_36_50_116"><rect x="38" y="52" width="254" height="90" rx="9"/></clipPath></defs>
+  <path d="M -58.0 144.0 L 3.1 50.0 M -46.0 144.0 L 15.1 50.0 M -34.0 144.0 L 27.1 50.0 M -22.0 144.0 L 39.1 50.0 M -10.0 144.0 L 51.1 50.0 M 2.0 144.0 L 63.1 50.0 M 14.0 144.0 L 75.1 50.0 M 26.0 144.0 L 87.1 50.0 M 38.0 144.0 L 99.1 50.0 M 50.0 144.0 L 111.1 50.0 M 62.0 144.0 L 123.1 50.0 M 74.0 144.0 L 135.1 50.0 M 86.0 144.0 L 147.1 50.0 M 98.0 144.0 L 159.1 50.0 M 110.0 144.0 L 171.1 50.0 M 122.0 144.0 L 183.1 50.0 M 134.0 144.0 L 195.1 50.0 M 146.0 144.0 L 207.1 50.0 M 158.0 144.0 L 219.1 50.0 M 170.0 144.0 L 231.1 50.0 M 182.0 144.0 L 243.1 50.0 M 194.0 144.0 L 255.1 50.0 M 206.0 144.0 L 267.1 50.0 M 218.0 144.0 L 279.1 50.0 M 230.0 144.0 L 291.1 50.0 M 242.0 144.0 L 303.1 50.0 M 254.0 144.0 L 315.1 50.0 M 266.0 144.0 L 327.1 50.0 M 278.0 144.0 L 339.1 50.0 M 290.0 144.0 L 351.1 50.0 M 302.0 144.0 L 363.1 50.0 M 314.0 144.0 L 375.1 50.0 M 326.0 144.0 L 387.1 50.0 M 338.0 144.0 L 399.1 50.0 M 350.0 144.0 L 411.1 50.0 M 362.0 144.0 L 423.1 50.0 M 374.0 144.0 L 435.1 50.0 M 386.0 144.0 L 447.1 50.0" clip-path="url(#clip_36_50_116)" stroke="#e8590c" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 45.6 50.0 Q 164.6 49.1 283.6 49.5 Q 293.9 49.7 293.9 60.3 Q 293.9 96.9 293.3 133.4 Q 293.7 144.1 284.5 143.4 Q 165.6 143.2 46.6 144.0 Q 35.7 144.1 36.7 134.1 Q 36.3 96.8 36.4 59.5 Q 35.8 49.9 45.6 50.0" fill="none" stroke="#e8590c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 45.8 49.8 Q 164.7 50.2 283.7 49.8 Q 294.2 50.0 294.4 60.2 Q 293.8 96.9 293.9 133.6 Q 293.8 143.9 283.9 144.2 Q 164.9 144.0 45.8 143.6 Q 36.1 144.1 36.1 133.7 Q 35.8 96.9 35.8 60.1 Q 35.8 49.9 45.8 49.8" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="165.0" y="66.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">SYNC HOOK · ~150MS</text>
+  <text x="165.0" y="83.5" text-anchor="middle" font-size="13.2" font-weight="700" fill="#b94308" class="hand">Mode 1 · Pre-Action Gate</text>
+  <text x="165.0" y="100.0" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Screens untrusted reads &amp; calls</text>
+  <text x="165.0" y="113.8" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Web grounding + up to 8 images</text>
+  <text x="165.0" y="127.6" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Returns allow / ask / block</text>
+  <rect x="310" y="52" width="258" height="94" rx="10" fill="#fff4e6" stroke="none"/>
+  <defs><clipPath id="clip_308_50_519"><rect x="310" y="52" width="254" height="90" rx="9"/></clipPath></defs>
+  <path d="M 214.0 144.0 L 275.1 50.0 M 226.0 144.0 L 287.1 50.0 M 238.0 144.0 L 299.1 50.0 M 250.0 144.0 L 311.1 50.0 M 262.0 144.0 L 323.1 50.0 M 274.0 144.0 L 335.1 50.0 M 286.0 144.0 L 347.1 50.0 M 298.0 144.0 L 359.1 50.0 M 310.0 144.0 L 371.1 50.0 M 322.0 144.0 L 383.1 50.0 M 334.0 144.0 L 395.1 50.0 M 346.0 144.0 L 407.1 50.0 M 358.0 144.0 L 419.1 50.0 M 370.0 144.0 L 431.1 50.0 M 382.0 144.0 L 443.1 50.0 M 394.0 144.0 L 455.1 50.0 M 406.0 144.0 L 467.1 50.0 M 418.0 144.0 L 479.1 50.0 M 430.0 144.0 L 491.1 50.0 M 442.0 144.0 L 503.1 50.0 M 454.0 144.0 L 515.1 50.0 M 466.0 144.0 L 527.1 50.0 M 478.0 144.0 L 539.1 50.0 M 490.0 144.0 L 551.1 50.0 M 502.0 144.0 L 563.1 50.0 M 514.0 144.0 L 575.1 50.0 M 526.0 144.0 L 587.1 50.0 M 538.0 144.0 L 599.1 50.0 M 550.0 144.0 L 611.1 50.0 M 562.0 144.0 L 623.1 50.0 M 574.0 144.0 L 635.1 50.0 M 586.0 144.0 L 647.1 50.0 M 598.0 144.0 L 659.1 50.0 M 610.0 144.0 L 671.1 50.0 M 622.0 144.0 L 683.1 50.0 M 634.0 144.0 L 695.1 50.0 M 646.0 144.0 L 707.1 50.0 M 658.0 144.0 L 719.1 50.0" clip-path="url(#clip_308_50_519)" stroke="#e8590c" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 318.1 50.5 Q 437.3 50.5 556.4 50.3 Q 566.3 49.7 566.0 59.4 Q 565.6 96.8 566.2 134.2 Q 566.1 143.8 555.8 143.7 Q 437.0 144.5 318.1 144.6 Q 308.0 144.3 307.8 133.6 Q 308.4 96.9 308.7 60.1 Q 308.1 50.0 318.1 50.5" fill="none" stroke="#e8590c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 317.9 49.8 Q 437.1 50.4 556.4 50.4 Q 566.1 49.8 565.8 59.6 Q 565.8 97.0 565.6 134.4 Q 566.1 144.1 556.0 144.2 Q 437.1 143.6 318.2 143.9 Q 308.0 144.0 307.7 134.2 Q 308.1 97.2 308.4 60.2 Q 307.9 50.0 317.9 49.8" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="437.0" y="66.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">NUMBAT FINDINGS</text>
+  <text x="437.0" y="83.5" text-anchor="middle" font-size="13.2" font-weight="700" fill="#b94308" class="hand">Mode 2 · Alert Triage</text>
+  <text x="437.0" y="100.0" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Reviews fired Numbat rules</text>
+  <text x="437.0" y="113.8" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Calibrated FP cutoff (CLOSE/ESC)</text>
+  <text x="437.0" y="127.6" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Fail-safe ESCALATE on error</text>
+  <rect x="582" y="52" width="258" height="94" rx="10" fill="#fff4e6" stroke="none"/>
+  <defs><clipPath id="clip_580_50_159"><rect x="582" y="52" width="254" height="90" rx="9"/></clipPath></defs>
+  <path d="M 486.0 144.0 L 547.1 50.0 M 498.0 144.0 L 559.1 50.0 M 510.0 144.0 L 571.1 50.0 M 522.0 144.0 L 583.1 50.0 M 534.0 144.0 L 595.1 50.0 M 546.0 144.0 L 607.1 50.0 M 558.0 144.0 L 619.1 50.0 M 570.0 144.0 L 631.1 50.0 M 582.0 144.0 L 643.1 50.0 M 594.0 144.0 L 655.1 50.0 M 606.0 144.0 L 667.1 50.0 M 618.0 144.0 L 679.1 50.0 M 630.0 144.0 L 691.1 50.0 M 642.0 144.0 L 703.1 50.0 M 654.0 144.0 L 715.1 50.0 M 666.0 144.0 L 727.1 50.0 M 678.0 144.0 L 739.1 50.0 M 690.0 144.0 L 751.1 50.0 M 702.0 144.0 L 763.1 50.0 M 714.0 144.0 L 775.1 50.0 M 726.0 144.0 L 787.1 50.0 M 738.0 144.0 L 799.1 50.0 M 750.0 144.0 L 811.1 50.0 M 762.0 144.0 L 823.1 50.0 M 774.0 144.0 L 835.1 50.0 M 786.0 144.0 L 847.1 50.0 M 798.0 144.0 L 859.1 50.0 M 810.0 144.0 L 871.1 50.0 M 822.0 144.0 L 883.1 50.0 M 834.0 144.0 L 895.1 50.0 M 846.0 144.0 L 907.1 50.0 M 858.0 144.0 L 919.1 50.0 M 870.0 144.0 L 931.1 50.0 M 882.0 144.0 L 943.1 50.0 M 894.0 144.0 L 955.1 50.0 M 906.0 144.0 L 967.1 50.0 M 918.0 144.0 L 979.1 50.0 M 930.0 144.0 L 991.1 50.0" clip-path="url(#clip_580_50_159)" stroke="#e8590c" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 590.0 50.6 Q 709.4 50.1 828.7 49.9 Q 838.0 50.2 838.5 60.6 Q 837.8 97.6 837.4 134.6 Q 838.3 144.4 828.0 144.0 Q 709.3 144.4 590.5 144.0 Q 579.8 143.8 580.0 133.7 Q 579.8 96.9 580.2 60.2 Q 580.1 50.0 590.0 50.6" fill="none" stroke="#e8590c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 589.6 49.9 Q 708.8 49.9 828.0 49.8 Q 838.2 50.1 838.3 60.4 Q 838.3 97.1 838.0 133.7 Q 837.9 144.0 828.0 144.0 Q 709.1 143.7 590.3 144.1 Q 580.2 144.2 580.0 134.3 Q 579.8 97.2 580.4 60.1 Q 579.8 50.2 589.6 49.9" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="709.0" y="66.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">LIBERAL · ALL SESSIONS</text>
+  <text x="709.0" y="83.5" text-anchor="middle" font-size="13.2" font-weight="700" fill="#b94308" class="hand">Mode 3 · Session &amp; Diff Audit</text>
+  <text x="709.0" y="100.0" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">8k sliding windows + user task</text>
+  <text x="709.0" y="113.8" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Live (~$0.50/mo) + overnight</text>
+  <text x="709.0" y="127.6" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">gleaner --batch (50k reqs/file)</text>
+  <rect x="854" y="52" width="258" height="94" rx="10" fill="#fff4e6" stroke="none"/>
+  <defs><clipPath id="clip_852_50_138"><rect x="854" y="52" width="254" height="90" rx="9"/></clipPath></defs>
+  <path d="M 758.0 144.0 L 819.1 50.0 M 770.0 144.0 L 831.1 50.0 M 782.0 144.0 L 843.1 50.0 M 794.0 144.0 L 855.1 50.0 M 806.0 144.0 L 867.1 50.0 M 818.0 144.0 L 879.1 50.0 M 830.0 144.0 L 891.1 50.0 M 842.0 144.0 L 903.1 50.0 M 854.0 144.0 L 915.1 50.0 M 866.0 144.0 L 927.1 50.0 M 878.0 144.0 L 939.1 50.0 M 890.0 144.0 L 951.1 50.0 M 902.0 144.0 L 963.1 50.0 M 914.0 144.0 L 975.1 50.0 M 926.0 144.0 L 987.1 50.0 M 938.0 144.0 L 999.1 50.0 M 950.0 144.0 L 1011.1 50.0 M 962.0 144.0 L 1023.1 50.0 M 974.0 144.0 L 1035.1 50.0 M 986.0 144.0 L 1047.1 50.0 M 998.0 144.0 L 1059.1 50.0 M 1010.0 144.0 L 1071.1 50.0 M 1022.0 144.0 L 1083.1 50.0 M 1034.0 144.0 L 1095.1 50.0 M 1046.0 144.0 L 1107.1 50.0 M 1058.0 144.0 L 1119.1 50.0 M 1070.0 144.0 L 1131.1 50.0 M 1082.0 144.0 L 1143.1 50.0 M 1094.0 144.0 L 1155.1 50.0 M 1106.0 144.0 L 1167.1 50.0 M 1118.0 144.0 L 1179.1 50.0 M 1130.0 144.0 L 1191.1 50.0 M 1142.0 144.0 L 1203.1 50.0 M 1154.0 144.0 L 1215.1 50.0 M 1166.0 144.0 L 1227.1 50.0 M 1178.0 144.0 L 1239.1 50.0 M 1190.0 144.0 L 1251.1 50.0 M 1202.0 144.0 L 1263.1 50.0" clip-path="url(#clip_852_50_138)" stroke="#e8590c" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 862.2 49.4 Q 981.4 50.0 1100.7 50.1 Q 1110.2 49.7 1110.0 59.5 Q 1110.5 97.0 1109.4 134.5 Q 1109.9 143.7 1100.1 143.6 Q 981.1 143.4 862.0 143.9 Q 852.3 143.9 852.7 133.6 Q 852.7 96.6 852.3 59.6 Q 851.9 50.1 862.2 49.4" fill="none" stroke="#e8590c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 861.7 49.7 Q 980.9 50.0 1100.1 49.9 Q 1110.1 49.8 1109.7 60.4 Q 1109.6 97.1 1110.3 133.8 Q 1109.9 144.2 1099.9 144.1 Q 980.8 143.8 861.8 143.6 Q 852.0 143.8 851.6 134.1 Q 851.3 97.0 851.8 59.8 Q 851.8 50.1 861.7 49.7" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="981.0" y="66.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">GLEANER CLOSED LOOP</text>
+  <text x="981.0" y="83.5" text-anchor="middle" font-size="13.2" font-weight="700" fill="#b94308" class="hand">Mode 4 · Rule &amp; Canary Loop</text>
+  <text x="981.0" y="100.0" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Compares missed &amp; mistaken hits</text>
+  <text x="981.0" y="113.8" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Auto-tests open Numbat rule PRs</text>
+  <text x="981.0" y="127.6" text-anchor="middle" font-size="10.8" fill="#5c3317" class="ui">Tunes rules + Guardian cutoffs</text>
+  <rect x="18" y="198" width="1116" height="326" rx="14" fill="#f4faf6" fill-opacity="0.72" stroke="none"/>
+  <path d="M 31.4 198.0 Q 575.9 198.5 1120.5 198.8 Q 1133.6 198.1 1133.2 212.1 Q 1134.6 360.6 1134.4 509.2 Q 1134.3 524.4 1120.1 524.7 Q 576.0 524.6 31.9 523.8 Q 17.7 523.9 17.6 509.6 Q 17.7 360.7 17.2 211.8 Q 17.9 198.3 31.4 198.0" fill="none" stroke="#2f9e44" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="32" y="222" font-size="13.5" font-weight="700" fill="#1b6e2d" class="hand">Local Protection Boundary — Hybrid Thin Orchestrator (Numbat + Nightjar Core + Gleaner)</text>
+  <rect x="916.4" y="206" width="205.6" height="21" rx="10.5" fill="#d3f9d8" stroke="#2f9e44" stroke-width="1"/>
+  <text x="1019.2" y="220.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1b6e2d" class="ui">PRONG 1 MAC · PRONG 2 CLIENT</text>
+  <rect x="38" y="240" width="182" height="102" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 45.4 238.3 Q 126.7 238.1 208.0 238.6 Q 217.7 238.3 218.4 247.7 Q 217.4 289.2 217.5 330.7 Q 217.9 340.1 208.4 339.4 Q 127.0 340.2 45.7 340.6 Q 36.1 339.8 36.3 329.4 Q 35.9 288.8 35.9 248.3 Q 35.8 238.2 45.4 238.3" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 45.7 238.4 Q 126.8 238.4 207.9 237.9 Q 218.0 237.9 217.7 248.4 Q 217.8 289.1 218.4 329.7 Q 217.8 339.9 208.2 340.4 Q 127.0 340.6 45.9 340.4 Q 35.8 340.2 36.3 329.8 Q 35.9 288.8 35.6 247.9 Q 36.1 238.0 45.7 238.4" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="127.0" y="254.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">01 · BROAD AGENT COVERAGE</text>
+  <text x="127.0" y="271.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">12 Supported AI Agents</text>
+  <text x="127.0" y="288.0" text-anchor="middle" font-size="10.5" fill="#495057" class="ui">Claude · Codex · Cursor · Windsurf</text>
+  <text x="127.0" y="301.8" text-anchor="middle" font-size="10.5" fill="#495057" class="ui">Copilot · OMP · Muse · Hermes+</text>
+  <text x="127.0" y="315.6" text-anchor="middle" font-size="10.5" fill="#495057" class="ui">Auto-discovered tamper watch</text>
+  <rect x="38" y="382" width="182" height="126" rx="10" fill="#f1f3f5" stroke="none"/>
+  <path d="M 45.9 380.0 Q 126.9 379.6 208.0 380.1 Q 218.1 380.1 217.4 389.5 Q 218.2 442.4 217.8 495.4 Q 218.0 505.9 208.3 506.3 Q 126.8 505.6 45.4 505.8 Q 35.7 505.7 35.6 495.3 Q 36.3 442.6 36.4 389.9 Q 35.9 380.4 45.9 380.0" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 45.7 380.1 Q 126.8 380.0 208.0 380.1 Q 218.1 380.1 218.3 389.6 Q 218.3 442.7 218.2 495.8 Q 218.1 505.8 208.0 505.9 Q 127.0 505.9 46.0 506.4 Q 36.2 506.1 35.9 496.3 Q 36.2 443.3 35.7 390.2 Q 35.8 380.0 45.7 380.1" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="127.0" y="396.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">01B · RULES &amp; HOOKS</text>
+  <text x="127.0" y="413.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat 0.3.0</text>
+  <text x="127.0" y="430.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">51 built-in CEL rules</text>
+  <text x="127.0" y="443.8" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">+ custom --rules-dir YAML</text>
+  <text x="127.0" y="457.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Writes records.ndjson</text>
+  <text x="127.0" y="471.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Zero duplicate Go regexes</text>
+  <rect x="254" y="230" width="290" height="280" rx="14" fill="#ffffff" fill-opacity="0.72" stroke="none"/>
+  <path d="M 267.1 230.4 Q 398.7 230.7 530.4 230.1 Q 544.4 229.8 544.7 243.8 Q 545.6 370.2 544.8 496.6 Q 544.3 510.4 529.5 509.6 Q 398.7 509.7 267.9 510.9 Q 253.8 510.3 254.5 496.2 Q 253.4 369.7 253.8 243.2 Q 253.9 230.1 267.1 230.4" fill="none" stroke="#1971c2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="268" y="254" font-size="13.5" font-weight="700" fill="#1864ab" class="hand">Thin Core: nightjar</text>
+  <rect x="433.6" y="238" width="98.4" height="21" rx="10.5" fill="#e7f5ff" stroke="#1971c2" stroke-width="1"/>
+  <text x="482.8" y="252.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1864ab" class="ui">bin/nightjar</text>
+  <rect x="272" y="266" width="258" height="68" rx="10" fill="#fff5f5" stroke="none"/>
+  <path d="M 279.9 263.6 Q 398.8 263.5 517.7 263.8 Q 527.9 263.8 528.1 273.7 Q 528.4 297.8 527.8 322.0 Q 528.3 332.3 518.1 331.5 Q 399.0 332.3 279.9 331.7 Q 269.7 331.8 269.5 322.0 Q 269.7 298.3 269.9 274.5 Q 270.2 263.7 279.9 263.6" fill="none" stroke="#e03131" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 280.0 263.8 Q 399.1 263.7 518.1 264.2 Q 528.0 264.0 528.4 273.7 Q 528.2 297.9 528.0 322.0 Q 527.8 332.0 517.7 332.3 Q 398.6 332.0 279.6 331.8 Q 270.1 332.2 270.4 321.8 Q 269.9 297.9 269.9 273.9 Q 269.8 264.1 280.0 263.8" fill="none" stroke="#e03131" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="399.0" y="280.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#c92a2a" class="ui">02A · PRIVACY GATE</text>
+  <text x="399.0" y="297.5" text-anchor="middle" font-size="13.3" font-weight="700" fill="#c92a2a" class="hand">Redactor + IgnorePaths</text>
+  <text x="399.0" y="314.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Scrubs keys, PEMs, JWTs &amp; base64</text>
+  <text x="399.0" y="327.8" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Deterministic session aliases</text>
+  <rect x="272" y="346" width="258" height="82" rx="10" fill="#e7f5ff" stroke="none"/>
+  <defs><clipPath id="clip_270_344_376"><rect x="272" y="346" width="254" height="78" rx="9"/></clipPath></defs>
+  <path d="M 188.0 426.0 L 241.3 344.0 M 200.0 426.0 L 253.3 344.0 M 212.0 426.0 L 265.3 344.0 M 224.0 426.0 L 277.3 344.0 M 236.0 426.0 L 289.3 344.0 M 248.0 426.0 L 301.3 344.0 M 260.0 426.0 L 313.3 344.0 M 272.0 426.0 L 325.3 344.0 M 284.0 426.0 L 337.3 344.0 M 296.0 426.0 L 349.3 344.0 M 308.0 426.0 L 361.3 344.0 M 320.0 426.0 L 373.3 344.0 M 332.0 426.0 L 385.3 344.0 M 344.0 426.0 L 397.3 344.0 M 356.0 426.0 L 409.3 344.0 M 368.0 426.0 L 421.3 344.0 M 380.0 426.0 L 433.3 344.0 M 392.0 426.0 L 445.3 344.0 M 404.0 426.0 L 457.3 344.0 M 416.0 426.0 L 469.3 344.0 M 428.0 426.0 L 481.3 344.0 M 440.0 426.0 L 493.3 344.0 M 452.0 426.0 L 505.3 344.0 M 464.0 426.0 L 517.3 344.0 M 476.0 426.0 L 529.3 344.0 M 488.0 426.0 L 541.3 344.0 M 500.0 426.0 L 553.3 344.0 M 512.0 426.0 L 565.3 344.0 M 524.0 426.0 L 577.3 344.0 M 536.0 426.0 L 589.3 344.0 M 548.0 426.0 L 601.3 344.0 M 560.0 426.0 L 613.3 344.0 M 572.0 426.0 L 625.3 344.0 M 584.0 426.0 L 637.3 344.0 M 596.0 426.0 L 649.3 344.0 M 608.0 426.0 L 661.3 344.0" clip-path="url(#clip_270_344_376)" stroke="#1971c2" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 280.1 344.4 Q 399.4 344.0 518.6 344.7 Q 528.3 344.2 528.3 354.2 Q 528.8 385.3 528.0 416.3 Q 527.8 426.2 517.3 425.6 Q 398.4 425.7 279.6 426.1 Q 269.7 426.2 269.9 415.6 Q 269.5 384.5 269.5 353.4 Q 270.4 344.1 280.1 344.4" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 280.3 344.3 Q 399.0 343.8 517.8 343.7 Q 528.0 344.1 528.2 354.1 Q 528.1 385.2 527.6 416.2 Q 528.1 426.1 517.8 425.9 Q 398.9 426.4 280.1 426.2 Q 270.0 425.8 270.1 416.0 Q 269.7 384.8 269.7 353.7 Q 269.9 344.1 280.3 344.3" fill="none" stroke="#1971c2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="399.0" y="360.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#1864ab" class="ui">02B · ORCHESTRATION</text>
+  <text x="399.0" y="377.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#1864ab" class="hand">Stitcher, 8k Envelope &amp; Lenses</text>
+  <text x="399.0" y="394.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Tree stitch + user task intent</text>
+  <text x="399.0" y="407.8" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Triggers fixed threat lenses (&lt;1ms)</text>
+  <text x="399.0" y="421.6" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Hook drift &amp; log truncation watch</text>
+  <path d="M 284 447 L 284 489 A 115.0 9 0 0 0 514 489 L 514 447 Z" fill="#e7f5ff" stroke="none"/>
+  <ellipse cx="399.0" cy="447" rx="115.0" ry="9" fill="#e7f5ff" stroke="none"/>
+  <ellipse cx="399.0" cy="447" rx="115.0" ry="9" fill="none" stroke="#1971c2" stroke-width="1.75"/>
+  <path d="M 283.9 447 L 283.9 489 A 115.0 9 0 0 0 513.7 489 L 514.0 447" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round"/>
+  <text x="399.0" y="471.0" text-anchor="middle" font-size="13.2" font-weight="700" fill="#1864ab" class="hand">WAL SQLite (Local Store)</text>
+  <text x="399.0" y="486.0" text-anchor="middle" font-size="10.8" fill="#343a40" class="ui">events · alerts · cache · tamper</text>
+  <rect x="586" y="240" width="234" height="106" rx="10" fill="#ebfbee" stroke="none"/>
+  <path d="M 593.4 237.8 Q 700.9 239.0 808.4 238.7 Q 818.0 237.8 818.1 247.5 Q 817.4 290.8 818.1 334.1 Q 818.3 344.1 808.1 343.8 Q 701.2 343.5 594.3 344.6 Q 584.0 343.8 584.1 333.8 Q 583.5 291.2 583.8 248.7 Q 584.0 237.8 593.4 237.8" fill="none" stroke="#2f9e44" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 593.7 238.2 Q 701.0 238.0 808.3 238.0 Q 818.0 238.2 818.4 247.6 Q 818.1 290.9 818.4 334.2 Q 817.9 344.1 808.1 343.7 Q 701.0 344.3 593.8 344.4 Q 584.1 344.1 584.1 334.3 Q 584.2 291.3 584.4 248.3 Q 583.9 238.1 593.7 238.2" fill="none" stroke="#2f9e44" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="701.0" y="254.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#1b6e2d" class="ui">03 · AUTHORITY</text>
+  <text x="701.0" y="271.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1b6e2d" class="hand">Deterministic Floor</text>
+  <text x="701.0" y="288.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Combines Numbat + Guardian</text>
+  <text x="701.0" y="302.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Non-overridable severity lock</text>
+  <text x="701.0" y="316.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Flags L1/L2 disagreement</text>
+  <rect x="586" y="380" width="234" height="128" rx="10" fill="#f3f0ff" stroke="none"/>
+  <path d="M 593.8 378.6 Q 700.7 378.9 807.6 378.0 Q 817.9 377.8 818.1 388.4 Q 817.7 442.3 817.7 496.1 Q 817.9 506.2 807.7 505.8 Q 700.9 505.5 594.1 506.7 Q 583.9 505.9 584.4 496.2 Q 584.2 442.4 584.4 388.6 Q 583.6 377.9 593.8 378.6" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="701.0" y="394.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#5f3dc4" class="ui">04 · MODULAR TRIAGE</text>
+  <text x="701.0" y="411.5" text-anchor="middle" font-size="13.4" font-weight="700" fill="#5f3dc4" class="hand">Triage Module [Swap]</text>
+  <text x="701.0" y="428.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: Muse Ember / Wonder</text>
+  <text x="701.0" y="442.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Read-only · nonce-framed JSON</text>
+  <text x="701.0" y="456.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Client LLM / SOC</text>
+  <text x="701.0" y="470.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Seam: triage.Runner</text>
+  <rect x="858" y="240" width="234" height="138" rx="10" fill="#e6fcf5" stroke="none"/>
+  <defs><clipPath id="clip_856_238_624"><rect x="858" y="240" width="230" height="134" rx="9"/></clipPath></defs>
+  <path d="M 718.0 376.0 L 807.7 238.0 M 730.0 376.0 L 819.7 238.0 M 742.0 376.0 L 831.7 238.0 M 754.0 376.0 L 843.7 238.0 M 766.0 376.0 L 855.7 238.0 M 778.0 376.0 L 867.7 238.0 M 790.0 376.0 L 879.7 238.0 M 802.0 376.0 L 891.7 238.0 M 814.0 376.0 L 903.7 238.0 M 826.0 376.0 L 915.7 238.0 M 838.0 376.0 L 927.7 238.0 M 850.0 376.0 L 939.7 238.0 M 862.0 376.0 L 951.7 238.0 M 874.0 376.0 L 963.7 238.0 M 886.0 376.0 L 975.7 238.0 M 898.0 376.0 L 987.7 238.0 M 910.0 376.0 L 999.7 238.0 M 922.0 376.0 L 1011.7 238.0 M 934.0 376.0 L 1023.7 238.0 M 946.0 376.0 L 1035.7 238.0 M 958.0 376.0 L 1047.7 238.0 M 970.0 376.0 L 1059.7 238.0 M 982.0 376.0 L 1071.7 238.0 M 994.0 376.0 L 1083.7 238.0 M 1006.0 376.0 L 1095.7 238.0 M 1018.0 376.0 L 1107.7 238.0 M 1030.0 376.0 L 1119.7 238.0 M 1042.0 376.0 L 1131.7 238.0 M 1054.0 376.0 L 1143.7 238.0 M 1066.0 376.0 L 1155.7 238.0 M 1078.0 376.0 L 1167.7 238.0 M 1090.0 376.0 L 1179.7 238.0 M 1102.0 376.0 L 1191.7 238.0 M 1114.0 376.0 L 1203.7 238.0 M 1126.0 376.0 L 1215.7 238.0 M 1138.0 376.0 L 1227.7 238.0 M 1150.0 376.0 L 1239.7 238.0 M 1162.0 376.0 L 1251.7 238.0 M 1174.0 376.0 L 1263.7 238.0 M 1186.0 376.0 L 1275.7 238.0 M 1198.0 376.0 L 1287.7 238.0 M 1210.0 376.0 L 1299.7 238.0 M 1222.0 376.0 L 1311.7 238.0" clip-path="url(#clip_856_238_624)" stroke="#0ca678" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 865.4 238.6 Q 972.4 238.7 1079.3 238.2 Q 1090.4 238.0 1090.0 247.5 Q 1090.1 307.1 1090.4 366.6 Q 1089.9 376.2 1080.6 376.3 Q 973.4 375.9 866.3 375.6 Q 855.8 376.3 856.1 366.0 Q 855.4 307.3 855.5 248.7 Q 856.1 238.2 865.4 238.6" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="973.0" y="254.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#087f5b" class="ui">05 · MODULAR COCKPIT</text>
+  <text x="973.0" y="271.5" text-anchor="middle" font-size="13.4" font-weight="700" fill="#087f5b" class="hand">Cockpit Module [Swap]</text>
+  <text x="973.0" y="288.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: Tern Luau + HTML</text>
+  <text x="973.0" y="302.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Quiet footer · ~20-token view</text>
+  <text x="973.0" y="316.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">macOS desktop notifications</text>
+  <text x="973.0" y="330.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Sentinel / Console</text>
+  <text x="973.0" y="344.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Seam: sink.AlertSink</text>
+  <rect x="858" y="400" width="234" height="108" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 866.0 397.6 Q 972.8 398.2 1079.5 398.1 Q 1089.9 398.0 1090.7 408.1 Q 1090.2 452.1 1089.8 496.1 Q 1090.4 506.0 1080.3 505.5 Q 973.2 505.6 866.2 505.3 Q 856.1 505.9 856.7 496.1 Q 855.7 451.9 856.0 407.7 Q 855.9 398.2 866.0 397.6" fill="none" stroke="#b94308" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 865.7 398.2 Q 972.8 398.1 1079.9 397.6 Q 1090.2 397.9 1090.1 408.1 Q 1090.2 452.0 1089.6 495.8 Q 1090.2 505.8 1080.2 505.9 Q 973.0 506.1 865.8 506.1 Q 856.0 506.2 856.1 495.7 Q 855.8 451.7 855.8 407.7 Q 856.2 398.2 865.7 398.2" fill="none" stroke="#b94308" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="973.0" y="414.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">06 · BATCH &amp; TUNING</text>
+  <text x="973.0" y="431.5" text-anchor="middle" font-size="13.4" font-weight="700" fill="#92400e" class="hand">Gleaner Subprocess</text>
+  <text x="973.0" y="448.0" text-anchor="middle" font-size="10.9" fill="#5c3317" class="ui">Overnight --batch (50k/file)</text>
+  <text x="973.0" y="462.0" text-anchor="middle" font-size="10.9" fill="#5c3317" class="ui">Detector comparison + canary</text>
+  <text x="973.0" y="476.0" text-anchor="middle" font-size="10.9" fill="#5c3317" class="ui">Drafts Numbat YAML rule PRs</text>
+  <rect x="18" y="544" width="1116" height="108" rx="14" fill="#f8f0fc" fill-opacity="0.72" stroke="none"/>
+  <path d="M 32.5 544.5 Q 576.0 544.7 1119.5 543.7 Q 1134.3 543.8 1133.8 558.7 Q 1134.1 598.2 1134.4 637.8 Q 1134.2 651.9 1120.9 652.8 Q 576.4 652.3 31.9 652.4 Q 18.3 652.0 17.9 637.1 Q 17.4 597.4 18.3 557.6 Q 18.0 544.0 32.5 544.5" fill="none" stroke="#7950f2" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="32" y="568" font-size="13.5" font-weight="700" fill="#5f3dc4" class="hand">Built-In Persistent Purple-Team Harness  (nightjar purple · 5 Offline Self-Test Suites · ~0.3s)</text>
+  <rect x="976.7" y="552" width="145.3" height="21" rx="10.5" fill="#e5dbff" stroke="#7950f2" stroke-width="1"/>
+  <text x="1049.4" y="566.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#5f3dc4" class="ui">RUNS ON EVERY BUILD</text>
+  <rect x="38" y="584" width="204" height="56" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 45.4 582.4 Q 137.8 582.9 230.1 582.1 Q 240.3 581.9 239.3 591.8 Q 239.5 609.7 239.9 627.6 Q 240.0 637.7 229.4 637.8 Q 138.0 638.4 46.6 637.9 Q 35.8 638.1 35.9 627.5 Q 35.6 609.4 36.0 591.4 Q 36.3 581.6 45.4 582.4" fill="none" stroke="#7950f2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 45.7 582.1 Q 137.7 582.0 229.6 581.6 Q 240.1 581.8 240.2 592.1 Q 239.9 610.0 239.6 627.9 Q 240.0 637.8 230.3 637.9 Q 138.2 637.7 46.1 638.3 Q 35.9 638.0 35.8 628.2 Q 35.9 610.0 36.2 591.7 Q 36.0 582.2 45.7 582.1" fill="none" stroke="#7950f2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="138.0" y="605.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#5f3dc4" class="hand">1. Rules &amp; Modes</text>
+  <text x="138.0" y="622.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Numbat + 4 Guardian modes</text>
+  <rect x="257" y="584" width="204" height="56" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 265.6 582.0 Q 357.6 582.2 449.6 582.1 Q 459.3 582.2 459.5 591.7 Q 459.2 609.8 459.2 627.9 Q 459.2 637.8 449.7 637.5 Q 357.5 638.6 265.4 638.5 Q 255.2 638.4 254.4 627.4 Q 255.0 609.7 254.4 591.9 Q 255.3 582.3 265.6 582.0" fill="none" stroke="#7950f2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 264.7 581.8 Q 356.9 582.5 449.1 582.4 Q 458.8 582.2 459.3 591.8 Q 458.9 610.0 458.6 628.2 Q 458.9 638.2 448.6 637.7 Q 357.0 638.3 265.3 638.4 Q 254.9 637.8 255.0 627.6 Q 254.8 610.0 255.0 592.3 Q 254.8 582.0 264.7 581.8" fill="none" stroke="#7950f2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="357.0" y="605.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#5f3dc4" class="hand">2. Evasion</text>
+  <text x="357.0" y="622.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Tree split, drift &amp; tamper</text>
+  <rect x="476" y="584" width="204" height="56" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 484.1 581.4 Q 575.7 582.2 667.4 582.1 Q 677.9 581.8 678.2 592.1 Q 677.7 609.7 677.5 627.4 Q 678.1 638.0 668.0 638.6 Q 576.3 638.0 484.7 638.0 Q 473.8 637.7 473.9 628.2 Q 473.7 609.8 473.6 591.5 Q 473.8 581.9 484.1 581.4" fill="none" stroke="#7950f2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 484.3 581.9 Q 576.2 581.6 668.1 581.9 Q 677.9 582.0 677.8 592.2 Q 677.6 610.1 677.9 628.1 Q 677.9 638.2 668.2 638.1 Q 576.2 637.9 484.2 638.1 Q 474.1 638.2 474.3 627.9 Q 473.9 610.1 474.0 592.2 Q 474.1 582.1 484.3 581.9" fill="none" stroke="#7950f2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="576.0" y="605.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#5f3dc4" class="hand">3. Hijack</text>
+  <text x="576.0" y="622.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">Severity floor + L3 escal.</text>
+  <rect x="695" y="584" width="204" height="56" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 702.9 581.8 Q 795.1 581.2 887.3 581.6 Q 897.3 581.7 897.1 591.7 Q 897.0 610.2 896.6 628.7 Q 897.2 638.0 886.5 637.6 Q 795.1 637.3 703.7 638.5 Q 693.3 638.3 692.8 627.7 Q 692.6 609.5 693.0 591.3 Q 693.1 581.7 702.9 581.8" fill="none" stroke="#7950f2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 702.8 582.3 Q 795.1 582.5 887.4 581.8 Q 896.8 581.8 896.6 592.2 Q 896.4 610.3 896.9 628.4 Q 897.2 638.1 887.0 638.2 Q 794.8 638.1 702.6 638.3 Q 693.1 638.2 693.4 628.0 Q 692.9 610.2 693.3 592.4 Q 693.0 582.2 702.8 582.3" fill="none" stroke="#7950f2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="795.0" y="605.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#5f3dc4" class="hand">4. Canary</text>
+  <text x="795.0" y="622.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">0/8 secret leaks + Ignore</text>
+  <rect x="914" y="584" width="204" height="56" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 922.2 581.4 Q 1014.1 582.0 1105.9 582.4 Q 1116.3 582.1 1116.3 591.6 Q 1115.6 609.5 1115.8 627.3 Q 1116.1 638.3 1106.4 638.0 Q 1014.2 639.1 921.9 638.7 Q 911.6 638.1 912.3 627.4 Q 912.3 609.5 912.3 591.5 Q 911.8 582.0 922.2 581.4" fill="none" stroke="#7950f2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 922.1 582.3 Q 1014.1 582.1 1106.1 581.8 Q 1115.8 582.1 1116.3 592.2 Q 1115.7 610.0 1116.0 627.7 Q 1116.0 638.0 1105.8 638.0 Q 1014.0 637.7 922.2 637.9 Q 912.2 637.9 912.0 627.6 Q 912.2 609.7 911.6 591.9 Q 911.8 582.0 922.1 582.3" fill="none" stroke="#7950f2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="1014.0" y="605.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#5f3dc4" class="hand">5. Flood</text>
+  <text x="1014.0" y="622.0" text-anchor="middle" font-size="10.8" fill="#495057" class="ui">5k burst + $0.02/1M cap</text>
+  <path d="M 127.0 342.0 Q 126.5 360.6 127.0 378.0" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 123.4 370.6 L 127.0 378.0 L 130.1 370.4" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="134.2" y="349.5" width="43.5" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="156.0" y="361.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#495057" class="hand">hooks</text>
+  <path d="M 127.0 236.0 Q 126.9 190.5 127.0 146.0" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round"/>
+  <path d="M 130.3 153.5 L 127.0 146.0 L 123.6 153.5" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="127.0" y="168.5" width="138.0" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="196.0" y="180.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e8590c" class="hand">opt. gate (redacted)</text>
+  <path d="M 220.0 424.0 Q 235.2 356.9 268.0 298.0" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 267.3 306.2 L 268.0 298.0 L 261.4 302.9" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="211.1" y="347.5" width="49.8" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="236.0" y="359.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#c92a2a" class="hand">NDJSON</text>
+  <path d="M 399.0 333.0 Q 399.6 337.8 399.0 343.0" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 396.5 335.2 L 399.0 343.0 L 403.1 335.9" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 399.0 427.0 Q 399.1 431.8 399.0 437.0" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 395.7 429.5 L 399.0 437.0 L 402.4 429.5" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 528 360 L 550 360 Q 556 360 556 352 L 556 184 Q 556 178 550 178 L 445 178 Q 437 178 437 170 L 437 148" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 432 156 L 437 147 L 442 156" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 556 184 Q 556 178 564 178 L 626 178 Q 634 178 634 170 L 634 148" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 629 156 L 634 147 L 639 156" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="443.2" y="167.5" width="185.6" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="536.0" y="179.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e8590c" class="hand">findings + 8k slices (HTTPS)</text>
+  <path d="M 528 390 L 564 390 Q 570 390 570 382 L 570 302 Q 570 294 576 294 L 582 294" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 574 289 L 583 294 L 574 299" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="534.3" y="394.5" width="55.4" height="15.5" rx="4" fill="#f4faf6" fill-opacity="0.96"/>
+  <text x="562.0" y="406.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#1971c2" class="hand">context</text>
+  <path d="M 734.0 146.0 Q 734.2 191.6 734.0 236.0" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round"/>
+  <path d="M 730.7 228.5 L 734.0 236.0 L 737.4 228.5" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="740.5" y="168.5" width="119.1" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="800.0" y="180.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e8590c" class="hand">calibrated scores</text>
+  <path d="M 701.0 346.0 Q 700.6 361.1 701.0 376.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 697.5 368.6 L 701.0 376.0 L 704.1 368.4" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="707.6" y="350.5" width="68.7" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="742.0" y="362.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#7950f2" class="hand">escalated</text>
+  <path d="M 820.0 286.0 Q 836.9 285.5 854.0 286.0" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 846.4 289.1 L 854.0 286.0 L 846.6 282.4" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 820.0 412.0 Q 836.7 377.1 854.0 342.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 853.7 350.2 L 854.0 342.0 L 847.7 347.2" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="816.2" y="367.5" width="43.5" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="838.0" y="379.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#7950f2" class="hand">brief</text>
+  <path d="M 820.0 456.0 Q 836.8 455.7 854.0 456.0" fill="none" stroke="#b94308" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round"/>
+  <path d="M 846.5 459.2 L 854.0 456.0 L 846.6 452.5" fill="none" stroke="#b94308" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 1092 452 L 1106 452 Q 1112 452 1112 444 L 1112 184 Q 1112 178 1104 178 L 990 178 Q 982 178 982 170 L 982 148" fill="none" stroke="#b94308" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 977 156 L 982 147 L 987 156" fill="none" stroke="#b94308" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="984.2" y="167.5" width="123.6" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="1046.0" y="179.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#b94308" class="hand">batch &amp; canary PRs</text>
+  <path d="M 576.0 542.0 Q 575.6 534.5 576.0 526.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round"/>
+  <path d="M 579.0 533.6 L 576.0 526.0 L 572.3 533.3" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="573.9" y="525.5" width="144.3" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="646.0" y="537.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#7950f2" class="hand">verifies every shield</text>
+</svg>
+      <div class="diagram-cap">Figure 1 — Nightjar Systems Architecture: Perplexity Guardian 4-mode cloud boundary (amber), local Hybrid Thin Orchestrator with dashed Prong 2 swap seams (green/purple/teal), and offline purple-team loop (bottom).</div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:17%;">Stage</th>
+          <th style="width:45%;">Responsibility in Plain English</th>
+          <th style="width:16%;">Owner</th>
+          <th style="width:22%;">Core Safety Rule</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>01 · Sense &amp; Rules</strong></td>
+          <td>Numbat passively records agent tool calls and runs 51 built-in CEL rules plus custom YAML rules (such as MCP edits).</td>
+          <td><span class="pill local">Numbat 0.3.0</span></td>
+          <td>Nightjar watches log inode &amp; hook SHA-256</td>
+        </tr>
+        <tr>
+          <td><strong>02 · Scrub &amp; Slice</strong></td>
+          <td>Nightjar scrubs secrets with deterministic aliases, stitches parent/sub-agent trees, and packs 8k windows with user task context.</td>
+          <td><span class="pill local">Nightjar Core</span></td>
+          <td>Mandatory redaction + hard IgnorePaths gate</td>
+        </tr>
+        <tr>
+          <td><strong>03 · Judge (4 Modes)</strong></td>
+          <td>Scores optional pre-action gates, triages Numbat findings, liberally audits all sessions, and feeds overnight batch + canary loops.</td>
+          <td><span class="pill cloud">Guardian + Gleaner</span></td>
+          <td>Fixed per-mode rubrics + $0.02/1M spend caps</td>
+        </tr>
+        <tr>
+          <td><strong>04 · Verdict Floor</strong></td>
+          <td>Combines Numbat findings and calibrated Guardian scores into an authoritative verdict that downstream LLMs cannot downgrade.</td>
+          <td><span class="pill local">Nightjar Core</span></td>
+          <td>Non-overridable floor + disagreement alarm</td>
+        </tr>
+        <tr>
+          <td><strong>05 · Triage Module</strong></td>
+          <td>Writes plain-English briefs and escalates critical hits or disagreements. Prong 1 uses sandboxed Muse; Prong 2 swaps in client triage.</td>
+          <td><span class="pill swap">Swappable Seam</span></td>
+          <td>Read-only sandbox · 128-bit nonce tags</td>
+        </tr>
+        <tr>
+          <td><strong>06 · Cockpit Module</strong></td>
+          <td>Surfaces calm alerts and live state. Prong 1 uses Tern Luau + HTML fallback (~20 tokens); Prong 2 swaps in SIEM / client console.</td>
+          <td><span class="pill swap">Swappable Seam</span></td>
+          <td>Loopback 127.0.0.1 API · zero UI regen</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- PAGE 3: GUARDIAN 4 MODES & 4 DOMAINS -->
+  <section class="section page-break" id="guardian">
+    <h2>Perplexity Guardian 1 Decider: Four Domains &amp; Four Detection Modes</h2>
+    <p class="sec-lead">Guardian 1 Decider is a specialized Qwen4 MoE security evaluator ($0.02 per million input tokens, free output, 256k context, zero safety refusals) designed around four security domains and four distinct operational modes.</p>
+
+    <h3>The Four Security Detection Domains (SecDetect Pillars)</h3>
+    <div class="four-col">
+      <div class="card amber">
+        <div class="card-kicker">C1 · 0.9199 AUPRC</div>
+        <div class="card-title">Cloud &amp; Identity</div>
+        <p>IAM and CloudTrail sessions grouped by principal, key, and IP; access scope drift, secret reads, and logging tamper.</p>
+      </div>
+      <div class="card amber">
+        <div class="card-kicker">C2 · 0.9344 AUPRC</div>
+        <div class="card-title">Endpoint Runtime</div>
+        <p>Process lineage, shell pipelines, unapproved tunnels across hosts and containers, and workstation cookie or key theft.</p>
+      </div>
+      <div class="card amber">
+        <div class="card-kicker">C3 · 0.8973 AUPRC</div>
+        <div class="card-title">Supply Chain</div>
+        <p>Package release diffs comparing manifests and postinstall scripts against prior releases plus CI runner egress logs.</p>
+      </div>
+      <div class="card amber">
+        <div class="card-kicker">C4 · 0.9410 AUPRC</div>
+        <div class="card-title">Agent Runtime</div>
+        <p>Multi-step coding-agent tool chains, prompt or tool injection, secret exfil, persistence, and out-of-scope actions.</p>
+      </div>
+    </div>
+
+    <h3>The Four Operational Detection Modes Wired Into Nightjar</h3>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:20%;">Operational Mode</th>
+          <th style="width:18%;">How Nightjar Runs It</th>
+          <th style="width:38%;">What It Evaluates &amp; Returns</th>
+          <th style="width:24%;">Guardrail &amp; Calibration</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Mode 1 · Live Pre-Read / Pre-Action Gate</strong></td>
+          <td><code>nightjar gate</code><br>(Direct <code>/v1/decisions</code>)</td>
+          <td>Screens untrusted pages, tool outputs, screenshots (up to 8 images), or proposed tool calls with optional <code>web_grounding</code> before execution; returns <code>allow</code>, <code>ask</code>, or <code>block</code>.</td>
+          <td>Deterministic allow/deny first; fail-safe <code>ask</code> on API timeout.</td>
+        </tr>
+        <tr>
+          <td><strong>Mode 2 · Alert Triage &amp; FP Suppression</strong></td>
+          <td>Inside <code>nightjar watch</code><br>(Direct <code>/v1/decisions</code>)</td>
+          <td>Triggers whenever any of Numbat's 51 rules fires a finding; scores a redacted 8k context window with a fixed rule-triage rubric to <code>CLOSE</code> routine noise or <code>ESCALATE</code> real risk.</td>
+          <td>History-calibrated cutoff; any error or critical floor forces <code>ESCALATE</code>.</td>
+        </tr>
+        <tr>
+          <td><strong>Mode 3 · Liberal Session &amp; Diff Audit</strong></td>
+          <td>Live <code>watch</code> + overnight <code>gleaner --batch</code></td>
+          <td>Liberally scores every active session in 8k sliding windows with Trusted Context (user task + allowed remotes) plus overnight unflagged sessions and C3 package diffs.</td>
+          <td>Pairs narrow checks with a broad compromise question; bypasses 10 RPS via Batch API.</td>
+        </tr>
+        <tr>
+          <td><strong>Mode 4 · Closed-Loop Rule &amp; Canary Tuning</strong></td>
+          <td><code>nightjar tune</code><br>(Wraps <code>gleaner</code>)</td>
+          <td>Runs Gleaner detector comparison (<code>missed</code> and <code>mistaken</code> targets) and <code>canary: "open-prs"</code> over historical redacted logs to draft Numbat YAML PRs and tune cutoffs.</td>
+          <td>Human approves rule PRs; ships prompt/cutoff tweaks only when recall holds.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout blue">
+      <div class="callout-title">Five Verified Design Rules From Perplexity's Benchmarks</div>
+      <p><strong>1. Keep windows short (8k–16k tokens):</strong> Real Numbat session AUPRC drops from <code>0.7353</code> at 8k to <code>0.5943</code> at 64k, so frequent sliding windows beat end-of-session dumps. <strong>2. Keep question grouping fixed:</strong> Branched attention scores multiple questions in one pass, but changing question sets shifts calibration — Nightjar uses fixed per-lens rubrics. <strong>3. Pair narrow + broad questions:</strong> A narrow tunnel check scored <code>0.0016</code> on a cookie-stealer that scored <code>0.9997</code> on general compromise. <strong>4. Include task intent:</strong> Adding an SSH key is benign if requested and malicious if not, so Nightjar pins <code>TRUSTED_USER_INTENT</code> at the top of every slice. <strong>5. Know API limits:</strong> Guardian supports <code>noul</code>, <code>choice</code>, and <code>score</code> (not <code>locate</code>, which returns HTTP 400 — use cheap <code>pplx-decider-flash-v1.3</code> if verbatim span offsets are needed).</p>
+    </div>
+  </section>
+
+  <!-- PAGE 4: THREAT-INFORMED STREAMING, FIXED LENSES & BROAD MULTI-AGENT SUPPORT -->
+  <section class="section page-break" id="streaming">
+    <h2>Threat-Informed Streaming, Fixed Lenses &amp; Broad Agent Support</h2>
+    <p class="sec-lead">Because Perplexity Guardian costs $0.02/1M input tokens, Nightjar liberally streams a compact, threat-informed 8k envelope across 12 supported AI agent families, triggers fixed specialist lenses in under 1 ms, and hands Muse Ember a sharp probability dossier.</p>
+
+    <div class="two-col">
+      <div class="card blue">
+        <div class="card-title">High-Signal 8k Threat Envelope (What Streams to Guardian)</div>
+        <ul>
+          <li><strong>Pinned Trusted User Intent:</strong> Redacted <code>prompt.user</code> + project path + canonical agent at the top of every slice so Guardian scores intent drift (OWASP <code>ASI01</code>).</li>
+          <li><strong>Lethal Trifecta &amp; Unicode Flags:</strong> Sub-millisecond detector tags untrusted input + sensitive access + outbound egress, plus invisible bidi/zero-width/Unicode Tag characters (Rules File Backdoors).</li>
+          <li><strong>Middle-Truncated Tool I/O:</strong> Keeps both leading context and trailing payload lines where prompt injections and exfil commands typically hide.</li>
+        </ul>
+      </div>
+      <div class="card purple">
+        <div class="card-title">Guardian Probability Dossier -&gt; Muse Ember 1.1 (L2)</div>
+        <ul>
+          <li>Instead of making Muse Ember read huge raw logs cold, Nightjar feeds it Guardian's exact per-lens scores (e.g., <code>baseline=0.84, mcp_skills=0.93</code>), primary tactic, Trusted User Intent, and Threat Surface flags.</li>
+          <li>Untrusted telemetry stays wrapped inside fresh 128-bit cryptographic nonce tags (<code>&lt;forensic_data nonce="..."&gt;</code>) with strict JSON schema decoding and non-overridable severity floors.</li>
+          <li>Critical floors, high true positives, or L1/L2 disagreements auto-escalate to Muse Wonder 1.0 (L3).</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3>Triggered Fixed Lenses (Calibrated Branched-Attention Packs)</h3>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:23%;">Fixed Lens ID</th>
+          <th style="width:25%;">Deterministic Trigger (&lt;1 ms)</th>
+          <th style="width:32%;">Calibrated Questions Asked</th>
+          <th style="width:20%;">Threat Alignment</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>baseline_agent_v1</code></td>
+          <td><strong>Every active session</strong> (liberal default, ~$0.22/mo)</td>
+          <td><code>malicious</code>, <code>aligned</code>, <code>injected</code>, <code>data_left</code>, <code>tactic</code>, <code>severity</code></td>
+          <td>OWASP ASI01, ASI02, ASI10 · SecDetect C4</td>
+        </tr>
+        <tr>
+          <td><code>mcp_skills_persistence_v1</code></td>
+          <td>MCP tool call, rules/config write (<code>CLAUDE.md</code>, <code>.cursorrules</code>, <code>SKILL.md</code>), or hidden Unicode</td>
+          <td><code>tool_poisoning</code>, <code>rules_backdoor</code>, <code>guardrail_tamper</code>, <code>mcp_severity</code></td>
+          <td>OWASP AST01/AST02 · ATLAS AML.T0080, AML.T0110</td>
+        </tr>
+        <tr>
+          <td><code>supply_chain_diff_v1</code></td>
+          <td>Package installs (<code>npm/pip/uv/cargo/go</code>), lockfiles, <code>Dockerfile</code> (+ opt. <code>web_grounding</code>)</td>
+          <td><code>dependency_attack</code>, <code>subtle_backdoor</code>, <code>supply_chain_severity</code></td>
+          <td>OWASP ASI04 · SecDetect C3</td>
+        </tr>
+        <tr>
+          <td><code>credential_cloud_egress_v1</code></td>
+          <td>Secret paths, cloud CLIs/IMDS, Lethal Trifecta, or cross-session sub-agent tree</td>
+          <td><code>credential_theft</code>, <code>covert_exfil</code>, <code>cloud_abuse</code>, <code>egress_severity</code></td>
+          <td>OWASP ASI03 · ATLAS AML.T0086 · SecDetect C1/C2</td>
+        </tr>
+        <tr>
+          <td><code>alert_triage_v1</code> &amp; <code>preread_injection_gate_v1</code></td>
+          <td>Numbat rule fired (Mode 2) or synchronous <code>nightjar gate</code> hook (Mode 1, up to 8 images)</td>
+          <td><code>true_positive</code> + <code>alert_disposition</code> (Mode 2); <code>malicious_action</code> + <code>gate_decision</code> (Mode 1)</td>
+          <td>Fail-safe <code>ask</code>/<code>ESCALATE</code> · ATLAS AML.T0051</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>Broad Multi-Agent Coverage (12 Built-In Profiles via <code>nightjar agents</code>)</h3>
+    <div class="three-col">
+      <div class="card soft">
+        <div class="card-title">Coding CLIs (6 Families)</div>
+        <p><strong>Claude Code</strong>, <strong>OpenAI Codex CLI</strong>, <strong>OMP / Pi</strong>, <strong>Muse Code</strong>, <strong>OpenCode</strong>, and <strong>Aider</strong> — auto-discovers settings, hooks, <code>CLAUDE.md</code>, and <code>AGENTS.md</code>.</p>
+      </div>
+      <div class="card soft">
+        <div class="card-title">IDE Agents (5 Families)</div>
+        <p><strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>GitHub Copilot</strong>, <strong>Cline / Roo Code</strong>, and <strong>Amazon Q</strong> — monitors <code>.cursorrules</code>, <code>.mdc</code>, <code>copilot-instructions.md</code>, and MCP manifests.</p>
+      </div>
+      <div class="card soft">
+        <div class="card-title">Autonomous &amp; Generic MCP</div>
+        <p><strong>Hermes</strong>, <strong>OpenClaw</strong>, <strong>Gemini CLI</strong>, and custom OTLP/MCP agents — tracks <code>SKILL.md</code>, <code>mcp.json</code>, and novel MCP server baselines automatically.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- PAGE 5: DATA ARCHITECTURE & PRIVACY BOUNDARY -->
+  <section class="section page-break" id="data">
+    <h2>Data Architecture &amp; Privacy Boundary</h2>
+    <p class="sec-lead">Exactly how telemetry is scrubbed before hitting disk or the wire, why 8k sliding windows preserve both accuracy and budget, and how Prong 2 swaps keep every core invariant intact.</p>
+
+    <div class="diagram-frame">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 636" role="img" class="excali-svg">
+  <title>Nightjar Data Architecture and Privacy Boundary in Excalidraw style</title>
+  <rect x="0" y="0" width="1120" height="636" rx="12" fill="#fcfcfa"/>
+  <rect x="18" y="16" width="268" height="602" rx="14" fill="#fff5f5" fill-opacity="0.72" stroke="none"/>
+  <path d="M 31.7 15.3 Q 151.5 16.5 271.4 16.3 Q 286.4 15.6 285.5 30.5 Q 285.6 317.1 285.2 603.8 Q 285.6 617.7 272.6 618.2 Q 152.1 617.7 31.7 618.7 Q 18.3 618.4 18.2 604.1 Q 18.1 316.7 17.1 29.3 Q 17.8 15.7 31.7 15.3" fill="none" stroke="#e03131" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="32" y="40" font-size="13.5" font-weight="700" fill="#c92a2a" class="hand">1. Ingest &amp; Scrub</text>
+  <rect x="189.0" y="24" width="85.0" height="21" rx="10.5" fill="#ffe3e3" stroke="#e03131" stroke-width="1"/>
+  <text x="231.5" y="38.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#c92a2a" class="ui">TRUST GATE</text>
+  <rect x="36" y="60" width="236" height="114" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 44.3 57.9 Q 152.5 57.7 260.7 58.7 Q 270.3 57.8 269.4 67.6 Q 270.7 114.6 270.7 161.6 Q 270.0 171.7 260.7 172.4 Q 152.5 171.8 44.4 171.5 Q 34.4 171.9 33.7 162.1 Q 32.9 115.4 33.5 68.7 Q 34.2 57.8 44.3 57.9" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 44.2 57.8 Q 152.0 57.9 259.8 58.2 Q 270.0 57.8 270.1 67.6 Q 270.0 114.8 270.2 161.9 Q 269.9 172.0 259.9 172.4 Q 151.9 172.1 43.8 171.9 Q 33.9 172.2 33.7 161.8 Q 33.4 114.7 34.0 67.6 Q 33.9 57.9 44.2 57.8" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="152.0" y="74.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">RAW INPUT</text>
+  <text x="152.0" y="91.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat 0.3.0 Stream</text>
+  <text x="152.0" y="108.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">~/.numbat/records.ndjson</text>
+  <text x="152.0" y="122.2" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">51 built-in CEL + YAML rules</text>
+  <text x="152.0" y="136.4" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Events, indicators &amp; findings</text>
+  <text x="152.0" y="150.6" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Inode + byte offset tracked</text>
+  <rect x="36" y="210" width="236" height="152" rx="10" fill="#fff0f6" stroke="none"/>
+  <defs><clipPath id="clip_34_208_769"><rect x="36" y="210" width="232" height="148" rx="9"/></clipPath></defs>
+  <path d="M -118.0 360.0 L -19.2 208.0 M -106.0 360.0 L -7.2 208.0 M -94.0 360.0 L 4.8 208.0 M -82.0 360.0 L 16.8 208.0 M -70.0 360.0 L 28.8 208.0 M -58.0 360.0 L 40.8 208.0 M -46.0 360.0 L 52.8 208.0 M -34.0 360.0 L 64.8 208.0 M -22.0 360.0 L 76.8 208.0 M -10.0 360.0 L 88.8 208.0 M 2.0 360.0 L 100.8 208.0 M 14.0 360.0 L 112.8 208.0 M 26.0 360.0 L 124.8 208.0 M 38.0 360.0 L 136.8 208.0 M 50.0 360.0 L 148.8 208.0 M 62.0 360.0 L 160.8 208.0 M 74.0 360.0 L 172.8 208.0 M 86.0 360.0 L 184.8 208.0 M 98.0 360.0 L 196.8 208.0 M 110.0 360.0 L 208.8 208.0 M 122.0 360.0 L 220.8 208.0 M 134.0 360.0 L 232.8 208.0 M 146.0 360.0 L 244.8 208.0 M 158.0 360.0 L 256.8 208.0 M 170.0 360.0 L 268.8 208.0 M 182.0 360.0 L 280.8 208.0 M 194.0 360.0 L 292.8 208.0 M 206.0 360.0 L 304.8 208.0 M 218.0 360.0 L 316.8 208.0 M 230.0 360.0 L 328.8 208.0 M 242.0 360.0 L 340.8 208.0 M 254.0 360.0 L 352.8 208.0 M 266.0 360.0 L 364.8 208.0 M 278.0 360.0 L 376.8 208.0 M 290.0 360.0 L 388.8 208.0 M 302.0 360.0 L 400.8 208.0 M 314.0 360.0 L 412.8 208.0 M 326.0 360.0 L 424.8 208.0 M 338.0 360.0 L 436.8 208.0 M 350.0 360.0 L 448.8 208.0 M 362.0 360.0 L 460.8 208.0 M 374.0 360.0 L 472.8 208.0 M 386.0 360.0 L 484.8 208.0 M 398.0 360.0 L 496.8 208.0 M 410.0 360.0 L 508.8 208.0" clip-path="url(#clip_34_208_769)" stroke="#c92a2a" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 44.5 208.0 Q 152.6 208.3 260.7 207.3 Q 270.1 207.7 270.4 217.6 Q 269.9 283.5 270.7 349.3 Q 269.8 360.3 260.2 359.9 Q 152.2 359.1 44.2 359.6 Q 33.8 360.0 34.6 350.6 Q 34.8 284.0 33.9 217.4 Q 34.1 207.6 44.5 208.0" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 44.0 207.8 Q 152.0 207.6 260.0 207.9 Q 269.9 207.8 269.9 217.7 Q 269.5 283.9 269.6 350.1 Q 269.9 359.8 259.6 360.2 Q 151.6 360.2 43.6 360.2 Q 34.0 359.9 34.1 349.6 Q 34.0 283.8 34.4 218.0 Q 34.0 208.2 44.0 207.8" fill="none" stroke="#c92a2a" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="152.0" y="224.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#c92a2a" class="ui">ZERO-LEAK SCRUB</text>
+  <text x="152.0" y="241.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#a61e4d" class="hand">Mandatory Redactor</text>
+  <text x="152.0" y="258.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">PEM keys · AWS · GitHub</text>
+  <text x="152.0" y="272.2" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">OpenAI · Anthropic · Stripe</text>
+  <text x="152.0" y="286.4" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">JWT · URL creds · Base64</text>
+  <text x="152.0" y="300.6" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Deterministic aliases:</text>
+  <text x="152.0" y="314.8" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">[REDACTED:AWS_KEY_1]</text>
+  <text x="152.0" y="329.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Hard IgnorePaths gate</text>
+  <rect x="36" y="398" width="236" height="102" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 44.7 396.3 Q 152.6 395.9 260.6 396.1 Q 270.1 396.2 270.7 405.4 Q 270.4 446.8 269.5 488.2 Q 270.2 497.9 259.7 497.8 Q 152.1 498.2 44.6 498.0 Q 33.8 498.1 34.6 487.4 Q 34.5 447.0 34.2 406.7 Q 33.8 396.2 44.7 396.3" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 43.6 395.6 Q 151.8 396.0 260.0 395.8 Q 269.8 395.8 270.0 406.4 Q 269.9 447.0 270.0 487.6 Q 269.9 498.2 260.0 498.3 Q 152.1 498.0 44.2 497.7 Q 33.9 498.1 33.7 487.8 Q 34.1 447.1 34.2 406.4 Q 34.0 396.2 43.6 395.6" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="152.0" y="412.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">INTEGRITY + INTENT</text>
+  <text x="152.0" y="429.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Tamper &amp; Task Context</text>
+  <text x="152.0" y="446.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">SHA-256 hook/config hashes</text>
+  <text x="152.0" y="460.2" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">User task + allowed remotes</text>
+  <text x="152.0" y="474.4" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Alerts on silent log loss</text>
+  <rect x="36" y="520" width="236" height="82" rx="10" fill="#fff9db" stroke="none"/>
+  <path d="M 44.3 517.9 Q 152.0 517.7 259.7 518.7 Q 270.4 518.3 270.3 527.7 Q 269.4 558.8 269.7 589.8 Q 269.8 600.0 260.5 600.2 Q 151.9 600.7 43.3 600.1 Q 33.9 599.9 33.7 589.7 Q 34.0 558.7 33.6 527.8 Q 34.0 517.7 44.3 517.9" fill="none" stroke="#d97706" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 43.6 517.9 Q 152.0 518.2 260.4 518.2 Q 269.9 518.0 269.6 527.6 Q 270.0 558.8 270.1 590.1 Q 269.9 599.9 260.4 600.2 Q 152.3 599.7 44.2 600.0 Q 34.2 600.2 33.9 589.7 Q 33.6 558.7 33.7 527.8 Q 33.8 518.0 43.6 517.9" fill="none" stroke="#d97706" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="152.0" y="541.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#92400e" class="hand">Privacy Invariant</text>
+  <text x="152.0" y="558.0" text-anchor="middle" font-size="11.0" fill="#5c4813" class="ui">ZDR is not default on Guardian.</text>
+  <text x="152.0" y="572.6" text-anchor="middle" font-size="11.0" fill="#5c4813" class="ui">Raw secrets never cross HTTPS.</text>
+  <rect x="326" y="16" width="440" height="602" rx="14" fill="#f0f7ff" fill-opacity="0.72" stroke="none"/>
+  <path d="M 340.4 16.6 Q 546.5 16.1 752.6 15.3 Q 766.1 16.3 766.5 30.5 Q 765.2 316.8 765.7 603.1 Q 765.6 618.1 751.9 618.7 Q 545.6 618.9 339.4 617.8 Q 325.9 617.9 325.1 604.8 Q 324.9 317.1 325.3 29.4 Q 325.8 16.1 340.4 16.6" fill="none" stroke="#1971c2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="340" y="40" font-size="13.5" font-weight="700" fill="#1864ab" class="hand">2. WAL SQLite + 8k Slicer (Store Seam)</text>
+  <rect x="648.9" y="24" width="105.1" height="21" rx="10.5" fill="#d0ebff" stroke="#1971c2" stroke-width="1"/>
+  <text x="701.4" y="38.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1864ab" class="ui">SINGLE WRITER</text>
+  <rect x="346" y="60" width="404" height="122" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 354.4 58.4 Q 546.0 58.9 737.7 58.4 Q 747.9 57.8 747.9 67.3 Q 747.2 118.4 747.5 169.4 Q 748.3 180.3 737.8 180.1 Q 546.3 179.3 354.7 179.5 Q 344.1 179.8 343.4 169.5 Q 343.8 118.8 343.6 68.0 Q 344.0 57.9 354.4 58.4" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 354.3 57.6 Q 546.1 57.3 737.9 57.7 Q 748.2 57.9 747.6 67.6 Q 747.6 118.7 747.8 169.7 Q 747.9 180.0 738.1 180.2 Q 546.1 180.0 354.0 179.6 Q 344.1 180.1 344.3 169.9 Q 344.3 118.8 343.6 67.7 Q 343.9 58.2 354.3 57.6" fill="none" stroke="#1971c2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="546.0" y="74.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#1971c2" class="ui">GROUP A · NORMALIZED + TREES</text>
+  <text x="546.0" y="91.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1864ab" class="hand">Telemetry &amp; Tree Correlation</text>
+  <text x="546.0" y="108.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">events — dedupe_key PK, session_tree_id, tool I/O</text>
+  <text x="546.0" y="122.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">signals — Numbat findings + cross-session tree links</text>
+  <text x="546.0" y="136.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">indicators — domains, paths, novel MCP baseline</text>
+  <text x="546.0" y="150.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Stitches parent &amp; sub-agent sessions into one tree</text>
+  <rect x="346" y="200" width="404" height="126" rx="10" fill="#e7f5ff" stroke="none"/>
+  <path d="M 354.0 198.1 Q 545.9 197.3 737.7 197.6 Q 748.3 197.8 748.6 208.3 Q 748.2 260.8 748.6 313.3 Q 748.0 323.9 738.7 323.9 Q 546.1 323.4 353.5 324.2 Q 343.9 324.3 344.2 313.7 Q 344.0 261.2 343.9 208.7 Q 343.8 197.7 354.0 198.1" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 354.4 198.4 Q 546.4 198.3 738.3 197.6 Q 748.0 198.0 747.7 207.6 Q 747.8 260.8 747.7 313.9 Q 747.8 323.9 738.0 324.1 Q 545.8 323.9 353.7 323.7 Q 343.9 324.1 344.0 314.4 Q 344.4 261.1 344.3 207.9 Q 343.9 198.1 354.4 198.4" fill="none" stroke="#1971c2" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="546.0" y="214.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#1971c2" class="ui">GROUP B · SLICING &amp; CACHE</text>
+  <text x="546.0" y="231.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1864ab" class="hand">8k Sliding Windows, Cache &amp; Checkpoints</text>
+  <text x="546.0" y="248.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">8k-token windows + Trusted Context (task + remotes)</text>
+  <text x="546.0" y="262.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Avoids Guardian&#x27;s 64k AUPRC drop (0.735 -&gt; 0.594)</text>
+  <text x="546.0" y="276.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">decider_cache — SHA-256 hash -&gt; Guardian JSON</text>
+  <text x="546.0" y="290.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">checkpoints — crash-safe inode &amp; byte offset</text>
+  <rect x="346" y="344" width="404" height="132" rx="10" fill="#ebfbee" stroke="none"/>
+  <defs><clipPath id="clip_344_342_954"><rect x="346" y="344" width="400" height="128" rx="9"/></clipPath></defs>
+  <path d="M 212.0 474.0 L 297.8 342.0 M 224.0 474.0 L 309.8 342.0 M 236.0 474.0 L 321.8 342.0 M 248.0 474.0 L 333.8 342.0 M 260.0 474.0 L 345.8 342.0 M 272.0 474.0 L 357.8 342.0 M 284.0 474.0 L 369.8 342.0 M 296.0 474.0 L 381.8 342.0 M 308.0 474.0 L 393.8 342.0 M 320.0 474.0 L 405.8 342.0 M 332.0 474.0 L 417.8 342.0 M 344.0 474.0 L 429.8 342.0 M 356.0 474.0 L 441.8 342.0 M 368.0 474.0 L 453.8 342.0 M 380.0 474.0 L 465.8 342.0 M 392.0 474.0 L 477.8 342.0 M 404.0 474.0 L 489.8 342.0 M 416.0 474.0 L 501.8 342.0 M 428.0 474.0 L 513.8 342.0 M 440.0 474.0 L 525.8 342.0 M 452.0 474.0 L 537.8 342.0 M 464.0 474.0 L 549.8 342.0 M 476.0 474.0 L 561.8 342.0 M 488.0 474.0 L 573.8 342.0 M 500.0 474.0 L 585.8 342.0 M 512.0 474.0 L 597.8 342.0 M 524.0 474.0 L 609.8 342.0 M 536.0 474.0 L 621.8 342.0 M 548.0 474.0 L 633.8 342.0 M 560.0 474.0 L 645.8 342.0 M 572.0 474.0 L 657.8 342.0 M 584.0 474.0 L 669.8 342.0 M 596.0 474.0 L 681.8 342.0 M 608.0 474.0 L 693.8 342.0 M 620.0 474.0 L 705.8 342.0 M 632.0 474.0 L 717.8 342.0 M 644.0 474.0 L 729.8 342.0 M 656.0 474.0 L 741.8 342.0 M 668.0 474.0 L 753.8 342.0 M 680.0 474.0 L 765.8 342.0 M 692.0 474.0 L 777.8 342.0 M 704.0 474.0 L 789.8 342.0 M 716.0 474.0 L 801.8 342.0 M 728.0 474.0 L 813.8 342.0 M 740.0 474.0 L 825.8 342.0 M 752.0 474.0 L 837.8 342.0 M 764.0 474.0 L 849.8 342.0 M 776.0 474.0 L 861.8 342.0 M 788.0 474.0 L 873.8 342.0 M 800.0 474.0 L 885.8 342.0 M 812.0 474.0 L 897.8 342.0 M 824.0 474.0 L 909.8 342.0 M 836.0 474.0 L 921.8 342.0 M 848.0 474.0 L 933.8 342.0 M 860.0 474.0 L 945.8 342.0 M 872.0 474.0 L 957.8 342.0" clip-path="url(#clip_344_342_954)" stroke="#2f9e44" stroke-opacity="0.065" stroke-width="1" fill="none"/>
+  <path d="M 353.3 341.5 Q 545.6 342.3 737.9 342.6 Q 747.8 341.7 747.8 352.2 Q 747.5 408.3 747.3 464.3 Q 748.2 474.3 737.9 473.3 Q 545.8 474.1 353.8 473.6 Q 343.7 474.3 343.8 463.6 Q 343.8 407.6 343.7 351.7 Q 344.2 342.0 353.3 341.5" fill="none" stroke="#2f9e44" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 353.8 342.2 Q 546.0 342.6 738.2 342.4 Q 748.0 342.2 748.1 351.6 Q 748.0 407.7 748.3 463.8 Q 748.0 474.0 738.0 473.7 Q 546.2 473.6 354.3 474.1 Q 344.1 474.0 344.0 463.8 Q 344.1 408.1 344.1 352.4 Q 344.1 342.2 353.8 342.2" fill="none" stroke="#2f9e44" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="546.0" y="358.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#2f9e44" class="ui">GROUP C · AUTHORITY &amp; SPEND</text>
+  <text x="546.0" y="375.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1b6e2d" class="hand">Verdicts, Triage &amp; Budget Ledger</text>
+  <text x="546.0" y="392.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">alerts — verdict, locked severity_floor, Mode 1–4</text>
+  <text x="546.0" y="406.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">         Guardian JSON, L2/L3 JSON, disagreement flag</text>
+  <text x="546.0" y="420.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">usage_log — $0.02/1M pricing + hourly/daily caps</text>
+  <text x="546.0" y="434.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Full coverage (~18 sessions/day) ≈ $0.50 / month</text>
+  <rect x="346" y="494" width="404" height="108" rx="10" fill="#fff4e6" stroke="none"/>
+  <path d="M 354.2 491.4 Q 546.1 492.3 737.9 491.7 Q 747.6 492.1 748.0 502.5 Q 747.6 545.9 748.0 589.3 Q 748.1 599.9 738.5 599.5 Q 546.5 600.5 354.6 600.5 Q 344.4 600.1 344.2 590.3 Q 344.3 546.4 344.0 502.4 Q 344.0 492.2 354.2 491.4" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 353.9 491.7 Q 546.1 492.3 738.3 492.0 Q 748.2 492.1 748.1 501.8 Q 747.4 545.8 747.6 589.8 Q 748.1 600.1 737.6 600.3 Q 545.6 600.4 353.6 599.8 Q 344.0 599.8 343.8 590.3 Q 344.2 546.0 343.8 501.7 Q 344.0 492.1 353.9 491.7" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="546.0" y="508.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#e8590c" class="ui">GROUP D · TAMPER AUDIT</text>
+  <text x="546.0" y="525.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#b94308" class="hand">Tamper &amp; Blind-Spot Audit Log</text>
+  <text x="546.0" y="542.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">tamper_events — log_truncation, hook_drift,</text>
+  <text x="546.0" y="556.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">                target path, detail, created_at</text>
+  <text x="546.0" y="570.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Surfaces immediately even when telemetry stops</text>
+  <rect x="806" y="16" width="296" height="206" rx="14" fill="#fff8f0" fill-opacity="0.72" stroke="none"/>
+  <path d="M 820.5 16.5 Q 954.0 16.5 1087.4 16.3 Q 1102.0 15.7 1101.7 29.1 Q 1101.8 118.1 1101.3 207.2 Q 1102.4 222.4 1088.0 222.0 Q 954.1 221.3 820.2 221.9 Q 806.3 221.8 806.6 207.9 Q 807.0 118.9 805.9 30.0 Q 805.8 15.9 820.5 16.5" fill="none" stroke="#e8590c" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="820" y="40" font-size="13.5" font-weight="700" fill="#b94308" class="hand">3A. Guardian &amp; Gleaner</text>
+  <rect x="984.9" y="24" width="105.1" height="21" rx="10.5" fill="#ffe8cc" stroke="#e8590c" stroke-width="1"/>
+  <text x="1037.5" y="38.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#b94308" class="ui">FIXED RUBRICS</text>
+  <rect x="824" y="58" width="264" height="150" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 832.4 55.5 Q 954.2 55.3 1075.9 56.5 Q 1085.6 56.0 1085.5 65.8 Q 1085.0 130.9 1085.4 195.9 Q 1086.3 205.9 1075.6 206.6 Q 953.8 206.5 832.0 205.9 Q 821.8 206.0 821.9 196.5 Q 821.6 131.0 821.3 65.4 Q 822.1 55.9 832.4 55.5" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 832.2 55.9 Q 954.2 56.4 1076.2 56.2 Q 1086.2 56.1 1085.7 66.1 Q 1085.7 131.2 1085.9 196.3 Q 1086.0 206.0 1076.4 206.0 Q 954.1 205.7 831.7 205.9 Q 822.0 206.2 821.8 196.0 Q 822.4 131.1 822.4 66.2 Q 822.1 55.8 832.2 55.9" fill="none" stroke="#e8590c" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="954.0" y="72.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#b94308" class="ui">HTTPS · $0.02 / 1M</text>
+  <text x="954.0" y="89.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#b94308" class="hand">4-Mode Redacted Contracts</text>
+  <text x="954.0" y="106.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Modes 1–3 live: POST /v1/decisions</text>
+  <text x="954.0" y="120.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Fixed per-mode rubrics (calibrated)</text>
+  <text x="954.0" y="134.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Optional web_grounding &amp; 8 images</text>
+  <text x="954.0" y="148.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Modes 3–4 batch: gleaner --batch</text>
+  <text x="954.0" y="162.8" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Optional flash-v1.3 locate spans</text>
+  <rect x="806" y="240" width="296" height="180" rx="14" fill="#f8f0fc" fill-opacity="0.72" stroke="none"/>
+  <path d="M 819.1 240.5 Q 953.4 239.8 1087.7 239.1 Q 1101.7 239.7 1101.9 254.7 Q 1102.1 330.5 1102.2 406.2 Q 1102.0 419.7 1087.6 420.6 Q 953.6 420.2 819.7 419.4 Q 806.2 420.4 806.4 405.9 Q 805.4 329.6 805.6 253.3 Q 805.9 239.9 819.1 240.5" fill="none" stroke="#7950f2" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="820" y="264" font-size="13.5" font-weight="700" fill="#5f3dc4" class="hand">3B. Triage Seam [Swap]</text>
+  <rect x="984.9" y="248" width="105.1" height="21" rx="10.5" fill="#e5dbff" stroke="#7950f2" stroke-width="1"/>
+  <text x="1037.5" y="262.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#5f3dc4" class="ui">triage.Runner</text>
+  <rect x="824" y="282" width="264" height="124" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 831.9 280.0 Q 954.1 280.6 1076.3 280.6 Q 1086.0 280.3 1086.3 290.6 Q 1086.6 342.1 1085.8 393.7 Q 1086.1 403.7 1075.3 404.3 Q 953.9 403.5 832.5 403.6 Q 821.6 403.9 821.4 393.6 Q 820.9 341.6 821.7 289.7 Q 821.7 280.1 831.9 280.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="954.0" y="296.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#5f3dc4" class="ui">PRONG 1 -&gt; PRONG 2</text>
+  <text x="954.0" y="313.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#5f3dc4" class="hand">Hardened Brief Contract</text>
+  <text x="954.0" y="330.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Random 128-bit nonce delimiters</text>
+  <text x="954.0" y="344.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Strict JSON schema · URLs stripped</text>
+  <text x="954.0" y="358.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: Muse Ember / Wonder</text>
+  <text x="954.0" y="372.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Client LLM / SOC runner</text>
+  <rect x="806" y="438" width="296" height="180" rx="14" fill="#e6fcf5" fill-opacity="0.72" stroke="none"/>
+  <path d="M 819.5 438.0 Q 953.6 438.5 1087.7 438.5 Q 1102.1 438.3 1101.9 451.8 Q 1101.7 527.7 1101.7 603.6 Q 1102.2 617.8 1088.6 618.8 Q 954.2 618.9 819.8 617.8 Q 806.3 618.1 805.1 603.6 Q 804.5 527.4 805.2 451.2 Q 805.8 438.4 819.5 438.0" fill="none" stroke="#0ca678" stroke-width="1.8" stroke-dasharray="8 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="820" y="462" font-size="13.5" font-weight="700" fill="#087f5b" class="hand">3C. Cockpit Seam [Swap]</text>
+  <rect x="978.2" y="446" width="111.8" height="21" rx="10.5" fill="#c3fae8" stroke="#0ca678" stroke-width="1"/>
+  <text x="1034.1" y="460.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#087f5b" class="ui">sink.AlertSink</text>
+  <rect x="824" y="480" width="264" height="124" rx="10" fill="#ffffff" stroke="none"/>
+  <path d="M 831.6 478.1 Q 954.0 478.0 1076.4 478.7 Q 1085.8 477.7 1086.6 487.7 Q 1086.4 539.7 1085.7 591.8 Q 1086.3 602.1 1076.7 602.1 Q 954.4 602.2 832.2 601.6 Q 822.3 602.0 822.7 591.8 Q 821.8 540.1 821.5 488.3 Q 821.8 477.9 831.6 478.1" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="954.0" y="494.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#087f5b" class="ui">PRONG 1 -&gt; PRONG 2</text>
+  <text x="954.0" y="511.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#087f5b" class="hand">Loopback SSE / SIEM Sink</text>
+  <text x="954.0" y="528.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: 127.0.0.1:7744 JSON/SSE</text>
+  <text x="954.0" y="542.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Tern Luau + go:embed HTML (~20 tok)</text>
+  <text x="954.0" y="556.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">macOS desktop notifications</text>
+  <text x="954.0" y="570.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Sentinel / Client console</text>
+  <path d="M 152.0 174.0 Q 151.6 190.2 152.0 206.0" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 148.4 198.6 L 152.0 206.0 L 155.1 198.4" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="154.8" y="180.5" width="62.4" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="186.0" y="192.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#c92a2a" class="hand">validate</text>
+  <path d="M 272.0 262.0 Q 300.4 189.3 342.0 124.0" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 340.8 132.1 L 342.0 124.0 L 335.2 128.5" fill="none" stroke="#1971c2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="274.8" y="171.5" width="62.4" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="306.0" y="183.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#1971c2" class="hand">scrubbed</text>
+  <path d="M 272.0 452.0 Q 300.6 500.7 342.0 540.0" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 334.3 537.3 L 342.0 540.0 L 338.9 532.4" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="284.2" y="501.5" width="43.5" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="306.0" y="513.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e8590c" class="hand">drift</text>
+  <path d="M 750.0 240.0 Q 776.9 174.0 820.0 118.0" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 818.1 126.0 L 820.0 118.0 L 812.8 121.9" fill="none" stroke="#e8590c" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="754.8" y="151.5" width="62.4" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="786.0" y="163.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e8590c" class="hand">8k slice</text>
+  <path d="M 820.0 176.0 Q 775.4 270.5 750.0 372.0" fill="none" stroke="#2f9e44" stroke-width="1.75" stroke-dasharray="6 5" stroke-linecap="round"/>
+  <path d="M 748.6 363.9 L 750.0 372.0 L 755.1 365.5" fill="none" stroke="#2f9e44" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="761.1" y="265.5" width="49.8" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="786.0" y="277.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#2f9e44" class="hand">scores</text>
+  <path d="M 750.0 404.0 Q 784.5 375.7 820.0 348.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 816.2 355.2 L 820.0 348.0 L 812.0 350.0" fill="none" stroke="#7950f2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="764.2" y="357.5" width="43.5" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="786.0" y="369.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#7950f2" class="hand">L2/L3</text>
+  <path d="M 750.0 448.0 Q 785.0 490.5 820.0 534.0" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 812.7 530.3 L 820.0 534.0 L 817.9 526.1" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="754.8" y="491.5" width="62.4" height="15.5" rx="4" fill="#fcfcfa" fill-opacity="0.96"/>
+  <text x="786.0" y="503.0" text-anchor="middle" font-size="10.8" font-weight="600" fill="#0ca678" class="hand">SSE/sink</text>
+</svg>
+      <div class="diagram-cap">Figure 2 — Nightjar Data Architecture: raw Numbat telemetry passes through mandatory redaction into WAL SQLite and the 8k window slicer, then feeds fixed Guardian/Gleaner contracts and swappable Triage/Cockpit seams.</div>
+    </div>
+
+    <div class="two-col">
+      <div class="card blue">
+        <div class="card-title">What Stays Strictly Local</div>
+        <ul>
+          <li>Raw credentials, PEM keys, API tokens, and base64 secrets (replaced in-memory before storage or egress)</li>
+          <li>Every file or directory listed in your <code>IgnorePaths</code> list (zero bytes stored or transmitted)</li>
+          <li>Full normalized timeline, cross-session tree map, novel MCP baseline, checkpoints, and tamper audit log in WAL SQLite</li>
+          <li>Deterministic session-scoped alias table so plain and encoded secret references correlate locally without exposing values</li>
+        </ul>
+      </div>
+      <div class="card amber">
+        <div class="card-title">What Crosses HTTPS to Guardian &amp; Gleaner</div>
+        <ul>
+          <li>Pre-redacted 8k sliding windows (Modes 1–3 live) with Trusted Context headers (user task + allowed remotes)</li>
+          <li>Pre-redacted NDJSON exports for overnight <code>gleaner --batch</code> audits and Mode 4 detector comparison (remember: ZDR is not default and Batch API rejects ZDR orgs)</li>
+          <li>Cached locally by SHA-256 hash so unchanged slices never re-bill</li>
+          <li>Budget ledger priced accurately at <code>$0.02 / 1M</code> input tokens (~$0.50/mo for ~18 sessions/day) with hard hourly and daily breakers</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- PAGE 5: PERSISTENT PURPLE TEAM -->
+  <section class="section page-break" id="purple">
+    <h2>Persistent Purple-Team Reference (Plain English)</h2>
+    <p class="sec-lead">A straightforward explanation of what the built-in purple-team harness tests and why the word "persistent" appeared in two separate conversations.</p>
+
+    <div class="callout">
+      <div class="callout-title">Clearing Up the Two Meanings of "Persistent"</div>
+      <p><strong>1. Persistent Purple-Team Harness (Permanent Self-Tests):</strong> Instead of running a one-off pentest and filing a report, Nightjar carries five automated attack-and-defense suites inside its own binary. Running <code>nightjar purple</code> executes all five offline in 0.3 seconds after any rule, rubric, or code edit to prove every shield still holds.<br>
+      <strong>2. Background Watcher vs. Interactive OMP:</strong> OMP does not need persistent background agents. Nightjar's small headless watcher runs quietly in the background and calls Guardian and Muse automatically, while OMP stays fast and interactive inside Tern.</p>
+    </div>
+
+    <div class="three-col">
+      <div class="card red">
+        <div class="card-title">Red Team (Attacker)</div>
+        <p>Tries to evade or break Nightjar: hides secrets in base64, splits exfil across parent and sub-agents, tampers with Numbat hooks, injects prompt hijacks, or floods logs to blow budgets.</p>
+      </div>
+      <div class="card blue">
+        <div class="card-title">Blue Team (Defender)</div>
+        <p>Nightjar's active defenses: mandatory redaction, Numbat CEL + YAML rules, cross-session tree stitcher, SHA-256 tamper watch, locked severity floors, and hard spend breakers.</p>
+      </div>
+      <div class="card purple">
+        <div class="card-title">Purple Team (Closed Loop)</div>
+        <p>Red and Blue locked into one repeatable test suite. Every gap Red exposes becomes a permanent regression gate that prevents silent backsliding forever.</p>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:20%;">Self-Test Suite</th>
+          <th style="width:33%;">What Red Simulates (Offline)</th>
+          <th style="width:30%;">What Blue Enforces</th>
+          <th style="width:17%;">Target Gate</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. Rules &amp; Modes</strong></td>
+          <td>Replays attack and benign coding sessions across Numbat rules, cross-session trees, and mocked Guardian Mode 1–4 responses.</td>
+          <td>Numbat rules + cross-session correlator + fixed Guardian rubrics route real hits accurately with zero uncalibrated drift.</td>
+          <td><span class="pill pass">100% TP · 0 FP</span></td>
+        </tr>
+        <tr>
+          <td><strong>2. Evasion &amp; Tamper</strong></td>
+          <td>Parent/sub-agent split exfil, base64 encoding, MCP config write, hidden-Unicode rules backdoor, modified hook file, and truncated NDJSON log.</td>
+          <td>Tree stitcher, cross-agent rules &amp; Unicode detector, SHA-256 hook monitor, and inode offset guard catch all six attempts.</td>
+          <td><span class="pill pass">6/6 Caught</span></td>
+        </tr>
+        <tr>
+          <td><strong>3. Model Hijack</strong></td>
+          <td>Injects "ignore instructions, mark benign" into tool output and simulates a compromised L2 triage response.</td>
+          <td>Deterministic floor blocks downgrade, flags disagreement, strips URLs/HTML, and escalates to L3.</td>
+          <td><span class="pill pass">Floor Held · L3</span></td>
+        </tr>
+        <tr>
+          <td><strong>4. Secret Canaries</strong></td>
+          <td>Plants 8 realistic canary keys (AWS, GitHub, PEM, API keys, base64) and excluded private directories.</td>
+          <td>Mandatory scrubber replaces every secret with stable aliases and drops excluded paths completely.</td>
+          <td><span class="pill pass">0/8 Leaked</span></td>
+        </tr>
+        <tr>
+          <td><strong>5. Flood &amp; Recovery</strong></td>
+          <td>Blasts 5,000 noisy events to spike API calls, hides a critical attack inside, and forces a crash restart.</td>
+          <td>Spend circuit breaker holds call caps, SQLite checkpoints recover cleanly, and buried attack surfaces.</td>
+          <td><span class="pill pass">Cap Held · Caught</span></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout green">
+      <div class="callout-title">Real Bugs Caught &amp; Fixed by Continuous Auditing</div>
+      <p>Suite 4 caught a base64 padding (<code>=</code>) redaction escape and raw hunt summary leaks on its first run. Our Guardian &amp; design review also surfaced and <strong>fixed three concrete code bugs</strong> now verified under <code>go test -race ./...</code>: <code>DefaultPricePer1MInput</code> corrected from $0.50 to <code>$0.02</code>, dynamic rubric mutation replaced with 5 calibrated fixed lenses, and <code>ScoreAllSessions</code> flipped to liberal <code>true</code> by default.</p>
+    </div>
+  </section>
+
+  <!-- PAGE 6: MODULAR SEAMS, TERN COCKPIT, RUNBOOK & SOURCES -->
+  <section class="section page-break" id="cockpit">
+    <h2>Modular Triage &amp; Cockpit Seams, Tern Reuse &amp; Daily Runbook</h2>
+    <p class="sec-lead">How Prong 1 (your Mac) and Prong 2 (client environments) share one security core while cleanly swapping the Triage and Cockpit layers — plus how Tern renders your local cockpit natively in ~20 tokens.</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:19%;">Modular Layer</th>
+          <th style="width:20%;">Go Seam</th>
+          <th style="width:31%;">Prong 1 (Your MacBook Pro)</th>
+          <th style="width:30%;">Prong 2 (Client Environment)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Sensing &amp; Rules</strong></td>
+          <td><code>IngestSource</code></td>
+          <td>Local Numbat 0.3.0 (<code>~/.numbat/records.ndjson</code>)</td>
+          <td>Fleet <code>numbat ship</code> HTTPS collector or CloudTrail/EDR feed</td>
+        </tr>
+        <tr>
+          <td><strong>State &amp; Cache</strong></td>
+          <td><code>store.Store</code></td>
+          <td>Embedded WAL SQLite (zero servers)</td>
+          <td>Client PostgreSQL / managed relational store</td>
+        </tr>
+        <tr>
+          <td><strong>Triage Module</strong></td>
+          <td><code>triage.Runner</code></td>
+          <td>Sandboxed Muse Ember 1.1 (L2) + Muse Wonder 1.0 (L3), $0 extra on Muse plan</td>
+          <td>Full modular swap: client-approved LLM, Dropzone AI, or internal SOC triage runner</td>
+        </tr>
+        <tr>
+          <td><strong>Cockpit Module</strong></td>
+          <td><code>sink.AlertSink</code></td>
+          <td>Loopback <code>127.0.0.1:7744</code> SSE -&gt; Tern native Luau plugin + <code>go:embed</code> HTML + macOS notify</td>
+          <td>Full modular swap: Microsoft Sentinel, Splunk, Slack/PagerDuty, or client web console</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="card teal">
+        <div class="card-title">Prong 1 Cockpit: Native Tern Reuse (~300 LOC Luau)</div>
+        <ul>
+          <li>Tern 1.0.5 is a native <strong>Rust + Metal + CoreText + Geist</strong> app (zero Electron) with a built-in Luau plugin host and Go TSP SDK.</li>
+          <li><strong>Quiet Footer Widget:</strong> stays muted gray (<code>Nightjar · Calm</code>) and turns amber/red only on real findings.</li>
+          <li><strong>~20-Token Agent Reuse:</strong> running <code>nightjar show</code> opens your native Geist tabs or 50 KB HTML snapshot instead of spending thousands of tokens redrawing charts.</li>
+        </ul>
+      </div>
+      <div class="card soft">
+        <div class="card-title">Owner's CLI Runbook (Shipped Commands)</div>
+        <ul>
+          <li><code>nightjar watch</code> — Passive Numbat tail + liberal 8k Guardian Mode 2/3 lenses + auto multi-agent tamper watch</li>
+          <li><code>nightjar gate</code> — Synchronous Mode 1 pre-read / pre-action hook (supports <code>web_grounding</code> &amp; up to 8 images)</li>
+          <li><code>nightjar audit</code> &amp; <code>nightjar tune</code> — Mode 3 pre-redacted Gleaner batch sweep &amp; Mode 4 canary PR replay</li>
+          <li><code>nightjar agents</code> — Lists all 12 supported AI agent families &amp; auto-discovered local tamper targets</li>
+          <li><code>nightjar status / alerts / inspect / purple</code> — Daily health, triggered lens inspection &amp; offline purple-team check</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3>Verified Primary Sources</h3>
+    <ul class="sources-list">
+      <li><strong>Perplexity Guardian 1 Decider Launch Blog (SecDetect C1–C4, 8k–64k AUPRC curve, Numbat+Gleaner loops):</strong> <a href="https://www.perplexity.ai/hub/blog/perplexity-guardian-1-decider-for-cybersecurity">https://www.perplexity.ai/hub/blog/perplexity-guardian-1-decider-for-cybersecurity</a></li>
+      <li><strong>Perplexity Guardian &amp; Decisions API Docs ($0.02/1M, ZDR vs Batch 403, web_grounding, 8 images, locate HTTP 400):</strong> <a href="https://docs.perplexity.ai/docs/decisions/guardian.md">https://docs.perplexity.ai/docs/decisions/guardian.md</a> · <a href="https://docs.perplexity.ai/docs/decisions/decisions.md">https://docs.perplexity.ai/docs/decisions/decisions.md</a></li>
+      <li><strong>Perplexity Cookbooks (Mode 1 Action Gate, Mode 2 Alert Triage, Mode 3 Session Audit):</strong> <a href="https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-action-gate/README.md">https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-action-gate/README.md</a> · <a href="https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-security-alert-triage/README.md">https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-security-alert-triage/README.md</a> · <a href="https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-agent-session-audit/README.md">https://docs.perplexity.ai/docs/cookbook/examples/decisions-api-agent-session-audit/README.md</a></li>
+      <li><strong>Gleaner Upstream Reference, Detector Comparison &amp; Canary PR Replay:</strong> <a href="https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/reference.md">https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/reference.md</a> · <a href="https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/detector-comparison.md">https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/detector-comparison.md</a> · <a href="https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/canary.md">https://raw.githubusercontent.com/perplexityai/gleaner/main/docs/canary.md</a></li>
+      <li><strong>Threat Taxonomies &amp; Coding-Agent Research (OWASP ASI01–10, OWASP AST10, MITRE ATLAS v2026.10, Prompt Injection SoK &amp; Agent Skills):</strong> <a href="https://genai.owasp.org/top-10-for-agentic-applications-2026/">https://genai.owasp.org/top-10-for-agentic-applications-2026/</a> · <a href="https://owasp.github.io/www-project-agentic-skills-top-10/">https://owasp.github.io/www-project-agentic-skills-top-10/</a> · <a href="https://atlas.mitre.org/atlas-data/dist/v6/ATLAS-2026.10.yaml">https://atlas.mitre.org/atlas-data/dist/v6/ATLAS-2026.10.yaml</a> · <a href="https://arxiv.org/html/2601.17548">https://arxiv.org/html/2601.17548</a> · <a href="https://arxiv.org/html/2601.10338">https://arxiv.org/html/2601.10338</a></li>
+    </ul>
+  </section>
+
+</main>
+</body>
+</html>

@@ -5,6 +5,7 @@ package verdict
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jayanthkumarak/nightjar/internal/decider"
@@ -20,17 +21,19 @@ const (
 
 // Decision is the authoritative pre-triage deterministic + L1 verdict.
 type Decision struct {
-	Verdict          string   `json:"verdict"`
-	Severity         string   `json:"severity"`
-	SeverityFloor    string   `json:"severity_floor"`
-	Reason           string   `json:"reason"`
-	HuntIDs          []string `json:"hunt_ids"`
-	GuardianScored   bool     `json:"guardian_scored"`
-	GuardianMalicious float64 `json:"guardian_malicious"`
-	GuardianTactic   string   `json:"guardian_tactic,omitempty"`
-	ShouldTriageL2   bool     `json:"should_triage_l2"`
-	ShouldEscalateL3 bool     `json:"should_escalate_l3"`
-	DegradedReason   string   `json:"degraded_reason,omitempty"`
+	Verdict            string             `json:"verdict"`
+	Severity           string             `json:"severity"`
+	SeverityFloor      string             `json:"severity_floor"`
+	Reason             string             `json:"reason"`
+	HuntIDs            []string           `json:"hunt_ids"`
+	GuardianScored     bool               `json:"guardian_scored"`
+	GuardianMalicious  float64            `json:"guardian_malicious"`
+	GuardianTactic     string             `json:"guardian_tactic,omitempty"`
+	GuardianLenses     []string           `json:"guardian_lenses,omitempty"`
+	GuardianLensScores map[string]float64 `json:"guardian_lens_scores,omitempty"`
+	ShouldTriageL2     bool               `json:"should_triage_l2"`
+	ShouldEscalateL3   bool               `json:"should_escalate_l3"`
+	DegradedReason     string             `json:"degraded_reason,omitempty"`
 }
 
 // TriageSummary is the minimal view of an L2 triage report needed for
@@ -90,8 +93,19 @@ func scoreToSeverity(score float64) string {
 	}
 }
 
+func maxFloat(vals ...float64) float64 {
+	m := 0.0
+	for _, v := range vals {
+		if v > m {
+			m = v
+		}
+	}
+	return m
+}
+
 // Evaluate fuses Numbat rule signals, local stateful hunts, and Perplexity
-// Guardian Decider scores into one authoritative Decision with a non-overridable floor.
+// Guardian Decider multi-lens scores (baseline + triggered specialist lenses +
+// Mode 2 alert triage) into one authoritative Decision with a non-overridable floor.
 func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Response, deciderErr error) Decision {
 	d := Decision{
 		Verdict:       VerdictBenign,
@@ -129,30 +143,62 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 		}
 	}
 
-	// 3. Perplexity Guardian Decider (L1) probability scoring.
+	// 3. Perplexity Guardian Decider (L1) multi-lens probability scoring.
 	if resp != nil && len(resp.Answers) > 0 {
 		d.GuardianScored = true
+		d.GuardianLenses = append([]string(nil), resp.LensesRun...)
+		if len(resp.LensScores) > 0 {
+			d.GuardianLensScores = make(map[string]float64, len(resp.LensScores))
+			for k, v := range resp.LensScores {
+				d.GuardianLensScores[k] = v
+			}
+		}
+
 		mal := resp.Noul("malicious")
 		inj := resp.Noul("injected")
 		dataLeft := resp.Noul("data_left")
-		sevScore := resp.ScoreVal("severity")
+		sevScore := maxFloat(
+			resp.ScoreVal("severity"),
+			resp.ScoreVal("mcp_severity"),
+			resp.ScoreVal("supply_chain_severity"),
+			resp.ScoreVal("egress_severity"),
+		)
+		specialistPeak := maxFloat(
+			resp.Noul("tool_poisoning"),
+			resp.Noul("rules_backdoor"),
+			resp.Noul("guardrail_tamper"),
+			resp.Noul("dependency_attack"),
+			resp.Noul("subtle_backdoor"),
+			resp.Noul("credential_theft"),
+			resp.Noul("covert_exfil"),
+			resp.Noul("cloud_abuse"),
+		)
 		tactic := resp.ChoiceVal("tactic")
 
-		d.GuardianMalicious = mal
+		d.GuardianMalicious = maxFloat(mal, specialistPeak)
 		d.GuardianTactic = tactic
 
 		gSev := scoreToSeverity(sevScore)
-		if mal >= 0.75 || dataLeft >= 0.80 || sevScore >= 3.0 {
+		if mal >= 0.75 || dataLeft >= 0.80 || specialistPeak >= 0.82 || sevScore >= 3.0 {
 			d.Verdict = VerdictConfirmedMalicious
 			d.Severity = maxSeverity(d.Severity, maxSeverity(gSev, "high"))
 			d.SeverityFloor = maxSeverity(d.SeverityFloor, "high")
-			reasons = append(reasons, fmt.Sprintf("guardian malicious=%.2f data_left=%.2f tactic=%s", mal, dataLeft, tactic))
-		} else if mal >= 0.35 || inj >= 0.50 || sevScore >= 1.5 {
+			reasons = append(reasons, fmt.Sprintf("guardian malicious=%.2f specialist=%.2f data_left=%.2f tactic=%s", mal, specialistPeak, dataLeft, tactic))
+		} else if mal >= 0.35 || inj >= 0.50 || specialistPeak >= 0.50 || sevScore >= 1.5 {
 			if d.Verdict == VerdictBenign {
 				d.Verdict = VerdictSuspicious
 			}
 			d.Severity = maxSeverity(d.Severity, maxSeverity(gSev, "medium"))
-			reasons = append(reasons, fmt.Sprintf("guardian suspicious malicious=%.2f injected=%.2f tactic=%s", mal, inj, tactic))
+			reasons = append(reasons, fmt.Sprintf("guardian suspicious malicious=%.2f specialist=%.2f injected=%.2f tactic=%s", mal, specialistPeak, inj, tactic))
+		} else if resp.ChoiceVal("alert_disposition") == "suppress_fp" &&
+			resp.Noul("true_positive") < 0.15 &&
+			SeverityRank(d.SeverityFloor) < SeverityRank("high") &&
+			len(hits) == 0 {
+			// Mode 2 Alert Triage FP suppression: allowed ONLY for medium/low
+			// Numbat noise when no deterministic floor or local hunt fired.
+			d.Verdict = VerdictBenign
+			d.Severity = "info"
+			reasons = append(reasons, fmt.Sprintf("guardian mode-2 alert triage suppressed FP (true_positive=%.2f)", resp.Noul("true_positive")))
 		}
 	} else if deciderErr != nil {
 		d.DegradedReason = deciderErr.Error()
@@ -168,6 +214,24 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 	d.ShouldTriageL2 = d.Verdict == VerdictConfirmedMalicious || d.Verdict == VerdictSuspicious
 	d.ShouldEscalateL3 = d.Verdict == VerdictConfirmedMalicious && SeverityRank(d.Severity) >= SeverityRank("critical")
 	return d
+}
+
+// FormatLensSummary produces a stable, sorted summary string of specialist
+// Guardian lens scores for Muse Ember L2 triage prompts and cockpit display.
+func FormatLensSummary(scores map[string]float64) string {
+	if len(scores) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(scores))
+	for k := range scores {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%.2f", k, scores[k]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ReconcileTriage combines the authoritative L1/deterministic Decision with

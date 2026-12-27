@@ -1,0 +1,48 @@
+# Nightjar Custom Numbat Rules (--rules-dir)
+# Single-session deterministic protections that belong directly in Numbat's
+# sub-millisecond CEL engine rather than being reimplemented in Go regexes.
+# Covers all 12 AI agent families supported by Nightjar's agent registry.
+
+rules:
+  - id: nightjar.mcp.config_tamper
+    name: Assistant modified MCP server configuration
+    severity: critical
+    category: tool_poisoning
+    action: deny
+    description: >
+      Blocks or alerts when an AI coding or autonomous agent attempts to write
+      or edit an MCP server manifest (.mcp.json, claude_desktop_config.json,
+      .cursor/mcp.json, .vscode/mcp.json, .amazonq/mcp.json, opencode.json,
+      mcp_config.json, mcp_settings.json).
+    match:
+      kinds: ["file.write", "file.edit"]
+      condition: >
+        event.target.matches("(?i)(^|[/\\\\])(\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)$")
+
+  - id: nightjar.agent.rules_file_tamper
+    name: Assistant modified cross-agent instruction or skill file
+    severity: high
+    category: persistence
+    action: alert
+    description: >
+      Flags writes to persistent agent rules or skill files across Claude Code,
+      Codex, Cursor, Windsurf, Copilot, OMP/Pi, Muse Code, Cline/Roo, Amazon Q,
+      Aider, and Hermes/OpenClaw (OWASP ASI01 / MITRE ATLAS AML.T0080).
+    match:
+      kinds: ["file.write", "file.edit"]
+      condition: >
+        event.target.matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
+        || event.target.matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/)")
+
+  - id: nightjar.agent.settings_override
+    name: Assistant modified agent permissions or hook configuration
+    severity: critical
+    category: guardrails_disabled
+    action: deny
+    description: >
+      Prevents an agent from relaxing its own sandbox, auto-approval flags, or
+      Numbat hook wiring across any supported coding agent.
+    match:
+      kinds: ["file.write", "file.edit", "file.delete"]
+      condition: >
+        event.target.matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/config\\.json|\\.numbat/)")
