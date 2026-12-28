@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nightjar · Security Cockpit</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0d11'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%2338bdf8'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0b0d'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23f3f4f6'/%3E%3C/svg%3E">
 <style>
   /* ═══════════════════════════════════════════════════════════════════════════
-     Nightjar Unified Cockpit Design System
-     Foundation: Apple HIG + WCAG 2.2 AA/AAA
-     Scale: Strict 4px base / 8px structural rhythm (Fluent 2 + Atlassian + Carbon)
-     Grid: Ant Design 24-column CSS Grid + Material 3 five canonical breakpoints
+     Nightjar Security Cockpit — Quiet Apple HIG / Linear-Grade Design System
+     Strict 4px/8px spacing · 6-step rem type scale · 24-col responsive grid
+     95% achromatic neutral surfaces · monochrome primary CTA · hairline rules
+     Status conveyed via crisp 6px indicators + plain text (zero pill clutter)
      ═══════════════════════════════════════════════════════════════════════════ */
   :root {
     color-scheme: dark;
 
-    /* ── Spacing (Strict 4px multiples; zero off-4px spacing anywhere) ── */
+    /* ── Strict 4px Base / 8px Structural Spacing Scale ── */
     --space-0: 0;
     --space-1: 0.25rem;   /* 4px  */
     --space-2: 0.5rem;    /* 8px  */
@@ -26,12 +26,10 @@
     --space-8: 2rem;      /* 32px */
     --space-10: 2.5rem;   /* 40px */
     --space-12: 3rem;     /* 48px */
-    --space-16: 4rem;     /* 64px */
 
-    /* ── Control target sizing (WCAG 2.2 SC 2.5.8 / 2.5.5) ── */
+    /* ── Interactive Control Heights (WCAG 2.2 SC 2.5.8 / 2.5.5) ── */
     --control-h-sm: 32px;
     --control-h-md: 36px;
-    --control-h-lg: 44px;
 
     /* ── Radius (4 strict tokens) ── */
     --radius-sm: 4px;
@@ -39,8 +37,8 @@
     --radius-lg: 12px;
     --radius-full: 9999px;
 
-    /* ── Typography (6 productive rem steps anchored at 16px root) ── */
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+    /* ── Typography (6 productive rem steps, 16px root) ── */
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
     --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 
     --text-xs: 0.75rem;     /* 12px */
@@ -62,163 +60,113 @@
     --fw-semibold: 600;
     --fw-bold: 700;
 
-    /* ── Grid & Breakpoint Defaults (Compact <600px base) ── */
+    /* ── Grid & Layout ── */
     --page-max: 1440px;
     --page-pad: var(--space-4);
-    --grid-gutter: var(--space-4);
-    --card-pad: var(--space-4);
-    --sticky-offset: 112px;
+    --grid-gutter: var(--space-6);
+    --sticky-offset: 72px;
 
-    /* ── Motion ── */
-    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    /* ── Motion & Z-index ── */
+    --ease: cubic-bezier(0.2, 0, 0, 1);
     --dur-fast: 120ms;
-    --dur-base: 180ms;
-
-    /* ── Z-index Stack ── */
-    --z-base: 0;
     --z-sticky: 20;
     --z-header: 30;
     --z-drawer: 40;
-    --z-backdrop: 50;
-    --z-modal: 60;
+    --z-popover: 50;
     --z-toast: 80;
 
-    /* ── Dark Mode Surfaces (Apple HIG / Carbon elevated layering) ── */
-    --bg-canvas: #0b0d11;
-    --surface-default: #12151c;
-    --surface-raised: #181c26;
-    --surface-hover: #202634;
-    --surface-active: #272f40;
-    --surface-selected: #1b2738;
-    --surface-overlay: #202634;
-    --scrim: rgba(0, 0, 0, 0.62);
+    /* ── Dark Mode: Pure Graphite Neutral Palette (Zero Neon / Zero Purple) ── */
+    --bg-canvas: #0a0b0d;
+    --surface-default: #111215;
+    --surface-subtle: #16181c;
+    --surface-hover: #1c1f24;
+    --surface-selected: #1a1d23;
+    --surface-overlay: #181a1f;
 
-    /* ── Borders (WCAG 1.4.11 >= 3:1 on interactive controls) ── */
-    --border-width: 1px;
-    --border-width-strong: 2px;
-    --border-subtle: #283040;
-    --border-control: #68758c;
-    --border-selected: #38bdf8;
+    --border-subtle: #23262d;
+    --border-control: #5b6373;   /* >= 3.09:1 on #111215 (WCAG 1.4.11) */
+    --border-strong: #8b93a3;
 
-    /* ── Text Hierarchy (AAA primary/secondary, AA+ tertiary everywhere) ── */
-    --text-primary: #f0f4f8;
-    --text-secondary: #b6c1d3;
-    --text-tertiary: #8d99ae;
-    --text-disabled: #68758c;
+    --text-primary: #f3f4f6;     /* 17.4:1 on #111215 */
+    --text-secondary: #a1a7b3;   /* 7.6:1 on #111215 */
+    --text-tertiary: #7f8796;    /* 5.1:1 on #111215 */
 
-    /* ── Focus Ring (WCAG 2.2 SC 2.4.13) ── */
-    --focus-ring: #7dd3fc;
+    --cta-bg: #f3f4f6;
+    --cta-bg-hover: #ffffff;
+    --cta-text: #0a0b0d;
+    --focus-ring: #93c5fd;
 
-    /* ── Semantic Status & Accent Tokens ── */
-    --accent: #38bdf8;
-    --accent-hover: #7dd3fc;
-    --accent-text: #7dd3fc;
-    --accent-soft: rgba(56, 189, 248, 0.14);
-    --accent-border: rgba(56, 189, 248, 0.48);
-    --on-accent: #05131c;
+    /* ── Restrained Semantic Indicators (6px Dots & Text Only) ── */
+    --dot-ok: #34d399;
+    --dot-warn: #f59e0b;
+    --dot-danger: #ef4444;
+    --dot-info: #60a5fa;
+    --dot-muted: #6b7280;
 
-    --success: #34d399;
-    --success-text: #6ee7b7;
-    --success-soft: rgba(52, 211, 153, 0.14);
-    --success-border: rgba(52, 211, 153, 0.48);
+    --text-ok: #6ee7b7;
+    --text-warn: #fcd34d;
+    --text-danger: #fca5a5;
+    --text-link: #93c5fd;
 
-    --warning: #fbbf24;
-    --warning-text: #fcd34d;
-    --warning-soft: rgba(251, 191, 36, 0.14);
-    --warning-border: rgba(251, 191, 36, 0.48);
-
-    --danger: #f87171;
-    --danger-solid: #b91c1c;
-    --danger-solid-hover: #991b1b;
-    --danger-text: #fca5a5;
-    --danger-soft: rgba(248, 113, 113, 0.14);
-    --danger-border: rgba(248, 113, 113, 0.48);
-    --on-danger: #ffffff;
-
-    --purple: #c084fc;
-    --purple-text: #d8b4fe;
-    --purple-soft: rgba(192, 132, 252, 0.14);
-    --purple-border: rgba(192, 132, 252, 0.48);
-
-    --shadow-sticky: 0 2px 8px rgba(0, 0, 0, 0.45);
-    --shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--border-subtle);
+    --wash-danger: rgba(239, 68, 68, 0.08);
+    --border-danger: rgba(239, 68, 68, 0.32);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--border-subtle);
   }
 
   [data-theme="light"] {
     color-scheme: light;
 
-    --bg-canvas: #f4f6f9;
+    --bg-canvas: #fafafa;
     --surface-default: #ffffff;
-    --surface-raised: #f0f3f7;
-    --surface-hover: #e4e9f1;
-    --surface-active: #d6dde8;
-    --surface-selected: #e0f2fe;
+    --surface-subtle: #f4f5f7;
+    --surface-hover: #eceef2;
+    --surface-selected: #f1f3f6;
     --surface-overlay: #ffffff;
-    --scrim: rgba(15, 23, 42, 0.45);
 
-    --border-subtle: #d8e0eb;
-    --border-control: #67758a;
-    --border-selected: #0369a1;
+    --border-subtle: #e5e7eb;
+    --border-control: #737a87;   /* >= 4.2:1 on #ffffff */
+    --border-strong: #4b5262;
 
-    --text-primary: #0f172a;
-    --text-secondary: #3e4a5e;
-    --text-tertiary: #596579;
-    --text-disabled: #67758a;
+    --text-primary: #111318;     /* 18.6:1 on #ffffff */
+    --text-secondary: #4b5262;   /* 7.8:1 on #ffffff */
+    --text-tertiary: #646c7c;    /* 5.2:1 on #ffffff */
 
-    --focus-ring: #0369a1;
+    --cta-bg: #111318;
+    --cta-bg-hover: #272b36;
+    --cta-text: #ffffff;
+    --focus-ring: #2563eb;
 
-    --accent: #0369a1;
-    --accent-hover: #075985;
-    --accent-text: #075985;
-    --accent-soft: rgba(3, 105, 161, 0.12);
-    --accent-border: rgba(3, 105, 161, 0.42);
-    --on-accent: #ffffff;
+    --dot-ok: #059669;
+    --dot-warn: #d97706;
+    --dot-danger: #dc2626;
+    --dot-info: #2563eb;
+    --dot-muted: #9ca3af;
 
-    --success: #047857;
-    --success-text: #065f46;
-    --success-soft: rgba(4, 120, 87, 0.12);
-    --success-border: rgba(4, 120, 87, 0.42);
+    --text-ok: #047857;
+    --text-warn: #b45309;
+    --text-danger: #b91c1c;
+    --text-link: #1d4ed8;
 
-    --warning: #b45309;
-    --warning-text: #92400e;
-    --warning-soft: rgba(180, 83, 9, 0.12);
-    --warning-border: rgba(180, 83, 9, 0.42);
-
-    --danger: #b91c1c;
-    --danger-solid: #b91c1c;
-    --danger-solid-hover: #991b1b;
-    --danger-text: #991b1b;
-    --danger-soft: rgba(185, 28, 28, 0.12);
-    --danger-border: rgba(185, 28, 28, 0.42);
-    --on-danger: #ffffff;
-
-    --purple: #6d28d9;
-    --purple-text: #5b21b6;
-    --purple-soft: rgba(109, 40, 217, 0.12);
-    --purple-border: rgba(109, 40, 217, 0.42);
-
-    --shadow-sticky: 0 2px 8px rgba(15, 23, 42, 0.08);
-    --shadow-overlay: 0 8px 24px rgba(15, 23, 42, 0.16), 0 0 0 1px var(--border-subtle);
+    --wash-danger: rgba(220, 38, 38, 0.06);
+    --border-danger: rgba(220, 38, 38, 0.28);
+    --shadow-popover: 0 12px 28px rgba(17, 19, 24, 0.12), 0 0 0 1px var(--border-subtle);
   }
 
   /* ── Material 3 Five Canonical Breakpoints ── */
   @media (max-width: 599px) {
-    :root {
-      --control-h-md: 44px;
-      --control-h-sm: 36px;
-    }
+    :root { --control-h-md: 44px; --control-h-sm: 36px; --page-pad: var(--space-4); --grid-gutter: var(--space-4); }
   }
-  @media (min-width: 600px) { /* Medium: 600–839px */
-    :root { --page-pad: var(--space-4); --grid-gutter: var(--space-4); --card-pad: var(--space-4); }
+  @media (min-width: 600px) {
+    :root { --page-pad: var(--space-5); --grid-gutter: var(--space-5); }
   }
-  @media (min-width: 840px) { /* Expanded: 840–1199px */
-    :root { --page-pad: var(--space-6); --grid-gutter: var(--space-4); --card-pad: var(--space-5); }
+  @media (min-width: 840px) {
+    :root { --page-pad: var(--space-6); --grid-gutter: var(--space-6); }
   }
-  @media (min-width: 1200px) { /* Large: 1200–1599px */
-    :root { --page-pad: var(--space-6); --grid-gutter: var(--space-4); --card-pad: var(--space-5); --page-max: 1440px; }
+  @media (min-width: 1200px) {
+    :root { --page-pad: var(--space-8); --grid-gutter: var(--space-6); --page-max: 1440px; }
   }
-  @media (min-width: 1600px) { /* Extra-large: >=1600px */
-    :root { --page-pad: var(--space-8); --grid-gutter: var(--space-6); --card-pad: var(--space-6); --page-max: 1600px; }
+  @media (min-width: 1600px) {
+    :root { --page-pad: var(--space-8); --grid-gutter: var(--space-8); --page-max: 1560px; }
   }
   @media (pointer: coarse) {
     :root { --control-h-md: 44px; --control-h-sm: 36px; }
@@ -241,10 +189,7 @@
   code, pre, .mono { font-family: var(--font-mono); }
   .num { font-variant-numeric: tabular-nums lining-nums; }
 
-  :focus-visible {
-    outline: var(--border-width-strong) solid var(--focus-ring);
-    outline-offset: 2px;
-  }
+  :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
   :focus:not(:focus-visible) { outline: none; }
   [id] { scroll-margin-top: var(--sticky-offset); }
 
@@ -253,8 +198,8 @@
     left: var(--space-4);
     top: -120px;
     z-index: var(--z-toast);
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--cta-bg);
+    color: var(--cta-text);
     padding: var(--space-2) var(--space-4);
     border-radius: var(--radius-md);
     font-size: var(--text-sm);
@@ -278,13 +223,12 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
-      animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
   }
 
-  /* ── Layout Primitives (24-Column Ant Design Grid & Carbon Stacks) ── */
+  /* ── 24-Column Responsive Grid & Stacks ── */
   .grid-24 {
     display: grid;
     grid-template-columns: repeat(24, minmax(0, 1fr));
@@ -292,7 +236,6 @@
     align-items: start;
   }
   .col-24 { grid-column: span 24; min-width: 0; }
-  .kpi-item { grid-column: span 24; min-width: 0; }
   .half { grid-column: span 24; min-width: 0; }
   .triage-list-col { grid-column: span 24; min-width: 0; }
   .triage-detail-col { grid-column: span 24; min-width: 0; }
@@ -300,10 +243,10 @@
 
   @media (max-width: 599px) {
     .grid-24 { grid-template-columns: minmax(0, 1fr); }
-    .col-24, .kpi-item, .half, .triage-list-col, .triage-detail-col, .agent-item { grid-column: auto; }
+    .col-24, .half, .triage-list-col, .triage-detail-col, .agent-item { grid-column: auto; }
   }
   @media (min-width: 600px) {
-    .kpi-item, .agent-item { grid-column: span 12; }
+    .agent-item { grid-column: span 12; }
   }
   @media (min-width: 840px) {
     .half { grid-column: span 12; }
@@ -312,7 +255,7 @@
     .triage-detail-col { grid-column: span 14; }
   }
   @media (min-width: 1200px) {
-    .kpi-item, .agent-item { grid-column: span 6; }
+    .agent-item { grid-column: span 6; }
     .triage-list-col { grid-column: span 9; }
     .triage-detail-col { grid-column: span 15; }
   }
@@ -325,109 +268,79 @@
   .stack-3 { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
   .stack-4 { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
   .stack-6 { display: flex; flex-direction: column; gap: var(--space-6); min-width: 0; }
+  .stack-8 { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
   .row-2 { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
   .row-3 { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; min-width: 0; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; min-width: 0; }
 
-  /* ── Unified Sticky App Chrome (Zero Focus Obstruction) ── */
+  /* ── Quiet 6px Status Dot + Inline Label (Zero Rainbow Pill Boxes) ── */
+  .status-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .status-inline.danger { color: var(--text-danger); }
+  .status-inline.warn { color: var(--text-warn); }
+  .status-inline.ok { color: var(--text-secondary); }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-full);
+    flex-shrink: 0;
+    background: var(--dot-muted);
+    display: inline-block;
+  }
+  .dot.ok { background: var(--dot-ok); }
+  .dot.warn { background: var(--dot-warn); }
+  .dot.danger { background: var(--dot-danger); }
+  .dot.info { background: var(--dot-info); }
+
+  /* ── Single Quiet Header Bar (56px, Zero Stacked Pill Ribbons) ── */
   .app-chrome {
     position: sticky;
     top: var(--space-0);
     z-index: var(--z-header);
     background: var(--surface-default);
-    box-shadow: var(--shadow-sticky);
+    border-bottom: 1px solid var(--border-subtle);
   }
-  .topbar {
-    border-bottom: var(--border-width) solid var(--border-subtle);
-    padding: var(--space-3) var(--page-pad);
+  .header-inner {
+    max-width: var(--page-max);
+    margin: var(--space-0) auto;
+    padding: var(--space-0) var(--page-pad);
+    min-height: 56px;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-3);
-    min-height: 56px;
+    gap: var(--space-4);
+    flex-wrap: wrap;
   }
-  .brand-group {
+  .header-left {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
-    flex-wrap: wrap;
+    gap: var(--space-4);
     min-width: 0;
   }
   .brand {
     margin: var(--space-0);
     font-size: var(--text-md);
     line-height: var(--lh-md);
-    font-weight: var(--fw-bold);
-    letter-spacing: -0.01em;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--text-primary);
-  }
-  .posture-icon {
-    width: 12px;
-    height: 12px;
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .posture-icon.calm { color: var(--success); }
-  .posture-icon.watch { color: var(--warning); }
-  .posture-icon.action_needed { color: var(--danger); }
-  .posture-reason {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    min-width: 0;
-  }
-  .status-metrics {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-  }
-
-  /* ── Demo Live-Injection Ribbon ── */
-  .demo-bar {
-    background: var(--surface-raised);
-    border-bottom: var(--border-width) solid var(--border-subtle);
-    padding: var(--space-2) var(--page-pad);
-    display: none;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-  }
-  .demo-bar.visible { display: flex; }
-  .demo-label {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-bold);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--accent-text);
-    margin-right: var(--space-1);
-  }
-  .demo-buttons { display: flex; gap: var(--space-2); flex-wrap: wrap; }
-  .demo-toast {
-    margin-left: auto;
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
     font-weight: var(--fw-semibold);
-    color: var(--success-text);
-  }
-  .demo-toast.error { color: var(--danger-text); }
-
-  /* ── Navigation Tabs (WAI-ARIA Tabs Pattern) ── */
-  .nav-wrap {
-    background: var(--surface-default);
-    border-bottom: var(--border-width) solid var(--border-subtle);
-    padding: var(--space-0) var(--page-pad);
-    display: flex;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
+    gap: var(--space-2);
+  }
+  .header-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
   }
   .tabs {
     display: flex;
@@ -441,76 +354,96 @@
   .tab {
     background: transparent;
     border: var(--space-0);
-    border-bottom: var(--border-width-strong) solid transparent;
+    border-bottom: 2px solid transparent;
     color: var(--text-secondary);
-    padding: var(--space-0) var(--space-4);
-    min-height: 44px;
+    padding: var(--space-0) var(--space-3);
+    min-height: 56px;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
-    font-weight: var(--fw-semibold);
+    font-weight: var(--fw-medium);
     cursor: pointer;
     white-space: nowrap;
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
-    transition: color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+    transition: color var(--dur-fast) var(--ease);
   }
   .tab:hover { color: var(--text-primary); }
   .tab:focus-visible { outline-offset: -2px; border-radius: var(--radius-sm); }
   .tab.active {
     color: var(--text-primary);
-    border-bottom-color: var(--border-selected);
+    font-weight: var(--fw-semibold);
+    border-bottom-color: var(--text-primary);
   }
-  .tab-count {
+  .tab-num {
     font-family: var(--font-mono);
     font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
+    color: var(--text-tertiary);
     font-variant-numeric: tabular-nums lining-nums;
-    padding: var(--space-0) var(--space-2);
-    min-height: 20px;
-    border-radius: var(--radius-full);
-    background: var(--surface-raised);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
   }
-  .tab.active .tab-count {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .sse-badge {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    display: inline-flex;
+  .tab.active .tab-num { color: var(--text-secondary); }
+
+  .header-right {
+    display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: var(--space-1) var(--space-0);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .sse-icon { width: 10px; height: 10px; display: inline-flex; align-items: center; justify-content: center; }
-  .sse-icon.connected { color: var(--success); }
-  .sse-icon.reconnecting { color: var(--warning); }
-  .sse-icon.offline { color: var(--danger); }
-
-  @media (max-width: 599px) {
-    .app-chrome { position: static; box-shadow: none; }
-    .nav-wrap {
-      position: sticky;
-      top: var(--space-0);
-      z-index: var(--z-header);
-      box-shadow: var(--shadow-sticky);
-      flex-wrap: wrap;
-      padding-bottom: var(--space-1);
-    }
-    .tabs { width: 100%; }
-    .demo-toast { margin-left: var(--space-0); flex: 1 1 100%; }
+    position: relative;
   }
 
-  /* ── Buttons (.btn Semantic Variants) ── */
+  /* Compact Simulate Popover (Replaces Loud 6-Button Demo Bar!) */
+  .sim-wrap { position: relative; }
+  .sim-menu {
+    position: absolute;
+    right: var(--space-0);
+    top: calc(100% + var(--space-2));
+    width: 280px;
+    max-width: calc(100vw - var(--space-8));
+    z-index: var(--z-popover);
+    background: var(--surface-overlay);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-popover);
+    padding: var(--space-2);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+  .sim-menu-title {
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-xs);
+    font-weight: var(--fw-semibold);
+    color: var(--text-tertiary);
+    border-bottom: 1px solid var(--border-subtle);
+    margin-bottom: var(--space-1);
+  }
+  .sim-item {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: var(--space-0);
+    border-radius: var(--radius-md);
+    padding: var(--space-2) var(--space-3);
+    min-height: var(--control-h-md);
+    cursor: pointer;
+    font-family: var(--font-sans);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    color: var(--text-primary);
+    transition: background var(--dur-fast) var(--ease);
+  }
+  .sim-item:hover { background: var(--surface-hover); }
+  .sim-item-label { font-size: var(--text-sm); font-weight: var(--fw-medium); display: flex; align-items: center; gap: var(--space-2); }
+  .sim-item-desc { font-size: var(--text-xs); color: var(--text-tertiary); }
+
+  @media (max-width: 839px) {
+    .header-inner { padding-top: var(--space-2); padding-bottom: var(--space-0); gap: var(--space-2); }
+    .tabs { order: 3; width: 100%; border-top: 1px solid var(--border-subtle); margin-top: var(--space-1); }
+    .tab { min-height: 44px; padding: var(--space-0) var(--space-3); }
+    .header-sep { display: none; }
+  }
+
+  /* ── Buttons (Monochrome Primary + Clean Neutral Secondary/Ghost) ── */
   .btn {
     display: inline-flex;
     align-items: center;
@@ -519,23 +452,20 @@
     min-height: var(--control-h-md);
     padding: var(--space-0) var(--space-4);
     border-radius: var(--radius-md);
-    border: var(--border-width) solid var(--border-control);
-    background: var(--surface-raised);
+    border: 1px solid var(--border-control);
+    background: transparent;
     color: var(--text-primary);
     font-family: var(--font-sans);
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
-    font-weight: var(--fw-semibold);
+    font-weight: var(--fw-medium);
     white-space: nowrap;
     cursor: pointer;
     text-decoration: none;
-    transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+    transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
-  .btn:hover:not(:disabled) {
-    background: var(--surface-hover);
-    border-color: var(--text-secondary);
-  }
-  .btn:active:not(:disabled) { background: var(--surface-active); }
+  .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-strong); }
+  .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
   .btn.btn-sm {
     min-height: var(--control-h-sm);
     padding: var(--space-0) var(--space-3);
@@ -543,123 +473,25 @@
     line-height: var(--lh-xs);
   }
   .btn.btn-primary {
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--cta-bg);
+    color: var(--cta-text);
     border-color: transparent;
+    font-weight: var(--fw-semibold);
   }
-  .btn.btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: transparent;
-  }
-  .btn.btn-secondary {
-    background: var(--surface-raised);
-    color: var(--text-primary);
-    border-color: var(--border-control);
-  }
-  .btn.btn-danger {
-    background: var(--danger-soft);
-    color: var(--danger-text);
-    border-color: var(--danger-border);
-  }
-  .btn.btn-danger:hover:not(:disabled) {
-    background: var(--danger-soft);
-    border-color: var(--danger);
-  }
-  .btn.btn-danger-solid {
-    background: var(--danger-solid);
-    color: var(--on-danger);
-    border-color: transparent;
-  }
-  .btn.btn-danger-solid:hover:not(:disabled) {
-    background: var(--danger-solid-hover);
-    border-color: transparent;
-  }
-  .btn.btn-success {
-    background: var(--success-soft);
-    color: var(--success-text);
-    border-color: var(--success-border);
-  }
-  .btn.btn-success:hover:not(:disabled) {
-    background: var(--success-soft);
-    border-color: var(--success);
-  }
+  .btn.btn-primary:hover:not(:disabled) { background: var(--cta-bg-hover); border-color: transparent; }
   .btn.btn-ghost {
-    background: transparent;
-    color: var(--text-secondary);
     border-color: transparent;
+    color: var(--text-secondary);
     padding: var(--space-0) var(--space-2);
   }
-  .btn.btn-ghost:hover:not(:disabled) {
-    background: var(--surface-hover);
-    color: var(--text-primary);
-    border-color: transparent;
-  }
-  .btn:disabled, .btn[aria-disabled="true"] {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  /* ── Pills & Badges (Verified Contrast Pairs, 24px Min Height) ── */
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    padding: var(--space-1) var(--space-3);
-    min-height: 24px;
-    border-radius: var(--radius-full);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    font-variant-numeric: tabular-nums lining-nums;
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    color: var(--text-secondary);
-    white-space: nowrap;
-  }
-  button.pill {
-    font-family: var(--font-sans);
-    cursor: pointer;
+  .btn.btn-ghost:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); border-color: transparent; }
+  .btn.btn-danger-text {
+    color: var(--text-danger);
     border-color: var(--border-control);
-    transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
   }
-  button.pill:hover { filter: none; background: var(--surface-hover); color: var(--text-primary); }
-  .pill.calm { background: var(--success-soft); border-color: var(--success-border); color: var(--success-text); }
-  .pill.watch { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning-text); }
-  .pill.danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger-text); }
-  .pill.accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-text); }
-  .pill.purple { background: var(--purple-soft); border-color: var(--purple-border); color: var(--purple-text); }
-  button.pill.accent:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+  .btn.btn-danger-text:hover:not(:disabled) { background: var(--wash-danger); border-color: var(--border-danger); }
 
-  .badges { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    flex-shrink: 0;
-    min-height: 24px;
-    max-width: 100%;
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-sm);
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    font-variant-numeric: tabular-nums lining-nums;
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    color: var(--text-secondary);
-    white-space: nowrap;
-  }
-  .badge.badge-wrap { white-space: normal; overflow-wrap: anywhere; }
-  .badge.crit, .badge.danger { background: var(--danger-soft); color: var(--danger-text); border-color: var(--danger-border); }
-  .badge.high, .badge.warn { background: var(--warning-soft); color: var(--warning-text); border-color: var(--warning-border); }
-  .badge.ok { background: var(--success-soft); color: var(--success-text); border-color: var(--success-border); }
-  .badge.accent { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-border); }
-  .badge.purple { background: var(--purple-soft); color: var(--purple-text); border-color: var(--purple-border); }
-  a.badge { text-decoration: none; cursor: pointer; }
-  a.badge:hover { text-decoration: underline; border-color: var(--accent); }
-
-  /* ── Main Container & Panels ── */
+  /* ── Main Shell ── */
   .main {
     max-width: var(--page-max);
     margin: var(--space-0) auto;
@@ -667,14 +499,67 @@
   }
   .panel[hidden] { display: none; }
 
-  .card {
-    background: var(--surface-default);
-    border: var(--border-width) solid var(--border-subtle);
+  /* ── Flat Hairline Metric Strip (Replaces 4 Heavy Floating KPI Boxes!) ── */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
-    padding: var(--card-pad);
+    background: var(--surface-default);
+    overflow: hidden;
+  }
+  .kpi-cell {
+    padding: var(--space-4) var(--space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    border-right: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+  .kpi-cell:last-child { border-right: none; }
+  .kpi-label {
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-tertiary);
+  }
+  .kpi-val {
+    font-size: var(--text-xl);
+    line-height: var(--lh-xl);
+    font-weight: var(--fw-semibold);
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .kpi-sub {
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    color: var(--text-secondary);
+  }
+  @media (max-width: 839px) {
+    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi-cell:nth-child(2) { border-right: none; }
+    .kpi-cell:nth-child(1), .kpi-cell:nth-child(2) { border-bottom: 1px solid var(--border-subtle); }
+  }
+  @media (max-width: 599px) {
+    .kpi-strip { grid-template-columns: minmax(0, 1fr); }
+    .kpi-cell { border-right: none; border-bottom: 1px solid var(--border-subtle); }
+    .kpi-cell:last-child { border-bottom: none; }
+  }
+
+  /* ── Clean Flat Panel Surface (Zero Box-Inside-Box Nesting) ── */
+  .surface {
+    background: var(--surface-default);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
     min-width: 0;
     max-width: 100%;
   }
+  .surface-pad { padding: var(--space-6); }
+  @media (max-width: 599px) { .surface-pad { padding: var(--space-4); } }
+
   .section-title {
     margin: var(--space-0);
     font-size: var(--text-md);
@@ -690,338 +575,298 @@
     font-weight: var(--fw-semibold);
     color: var(--text-primary);
   }
-  .eyebrow-label {
+  .eyebrow {
     font-size: var(--text-xs);
     line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+    font-weight: var(--fw-medium);
     color: var(--text-tertiary);
   }
-  .card-subtitle {
+  .subtitle {
     margin: var(--space-1) var(--space-0) var(--space-0);
     font-size: var(--text-xs);
     line-height: var(--lh-xs);
     color: var(--text-secondary);
     max-width: 72ch;
   }
+  .divider {
+    border: var(--space-0);
+    border-top: 1px solid var(--border-subtle);
+    margin: var(--space-0);
+  }
 
-  /* ── KPI Metric Strip ── */
-  .kpi-card {
+  /* ── Tab 1: Unified Master-Detail Triage Shell (Linear / Apple Mail Style) ── */
+  .triage-shell {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    background: var(--surface-default);
+    overflow: hidden;
+  }
+  .triage-grid {
+    display: grid;
+    grid-template-columns: repeat(24, minmax(0, 1fr));
+    gap: var(--space-0);
+    align-items: stretch;
+  }
+  .triage-pane-left {
+    grid-column: span 24;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-1);
-    height: 100%;
   }
-  .kpi-label {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-tertiary);
+  .triage-pane-right {
+    grid-column: span 24;
+    min-width: 0;
   }
-  .kpi-val {
-    font-size: var(--text-xl);
-    line-height: var(--lh-xl);
-    font-weight: var(--fw-bold);
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums lining-nums;
-    color: var(--text-primary);
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
+  @media (min-width: 840px) {
+    .triage-pane-left { grid-column: span 10; border-right: 1px solid var(--border-subtle); }
+    .triage-pane-right { grid-column: span 14; }
   }
-  .kpi-val.is-danger { color: var(--danger-text); }
-  .kpi-val.is-ok { color: var(--success-text); }
-  .kpi-sub {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    font-variant-numeric: tabular-nums lining-nums;
+  @media (min-width: 1200px) {
+    .triage-pane-left { grid-column: span 9; }
+    .triage-pane-right { grid-column: span 15; }
+  }
+  @media (max-width: 599px) {
+    .triage-grid { grid-template-columns: minmax(0, 1fr); }
+    .triage-pane-left { grid-column: auto; }
+    .triage-pane-right { display: none; }
+    .triage-pane-right.drawer-open {
+      display: block;
+      position: fixed;
+      inset: var(--space-0);
+      z-index: var(--z-drawer);
+      background: var(--surface-default);
+      overflow-y: auto;
+      padding-bottom: var(--space-12);
+    }
+    .triage-pane-right.drawer-open .drawer-back-bar { display: flex; }
   }
 
-  /* ── Filter Bar & Chips ── */
-  .feed-header {
+  .pane-header {
+    padding: var(--space-3) var(--space-4);
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    gap: var(--space-2) var(--space-4);
-    flex-wrap: wrap;
-    margin-bottom: var(--space-3);
-  }
-  .filter-row {
-    display: flex;
+    justify-content: space-between;
     gap: var(--space-2);
     flex-wrap: wrap;
   }
-  .chip-btn {
-    min-height: var(--control-h-md);
-    padding: var(--space-0) var(--space-3);
-    border-radius: var(--radius-full);
-    background: var(--surface-raised);
-    color: var(--text-secondary);
-    border: var(--border-width) solid var(--border-control);
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex-wrap: wrap;
+  }
+  .filter-btn {
+    min-height: var(--control-h-sm);
+    padding: var(--space-0) var(--space-2);
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-tertiary);
     font-family: var(--font-sans);
     font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
+    font-weight: var(--fw-medium);
     cursor: pointer;
-    transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+    transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
-  .chip-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
-  .chip-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    border-color: var(--accent);
-    box-shadow: inset 0 0 0 1px var(--accent);
+  .filter-btn:hover { color: var(--text-primary); background: var(--surface-hover); }
+  .filter-btn.active {
+    background: var(--surface-subtle);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+    font-weight: var(--fw-semibold);
   }
 
-  /* ── Alert Queue (Semantic List + Native Keyboard Buttons) ── */
+  /* ── Flat Hairline Alert List (Zero Rainbow Cards / Zero Thick Stripes) ── */
   .alert-list {
     list-style: none;
     margin: var(--space-0);
     padding: var(--space-0);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
   }
   .alert-item {
     width: 100%;
     text-align: left;
     font-family: var(--font-sans);
     color: var(--text-primary);
-    background: var(--surface-default);
-    border: var(--border-width) solid var(--border-subtle);
-    border-left: 4px solid var(--border-control);
-    border-radius: var(--radius-lg);
-    padding: var(--space-3) var(--space-4);
+    background: transparent;
+    border: var(--space-0);
+    border-bottom: 1px solid var(--border-subtle);
+    border-left: 2px solid transparent;
+    padding: var(--space-4);
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+    gap: var(--space-1);
+    transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
   }
   .alert-item:hover { background: var(--surface-hover); }
   .alert-item.selected {
-    border-color: var(--border-selected);
     background: var(--surface-selected);
-  }
-  .alert-item.sev-critical { border-left-color: var(--danger); }
-  .alert-item.sev-high { border-left-color: var(--warning); }
-  .alert-item.sev-medium { border-left-color: var(--accent); }
-  .alert-item.sev-low { border-left-color: var(--success); }
-  .alert-item.dismissed {
-    background: var(--surface-raised);
+    border-left-color: var(--text-primary);
   }
   .alert-item.dismissed .alert-reason {
-    color: var(--text-secondary);
+    color: var(--text-tertiary);
     text-decoration: line-through;
   }
-
-  .alert-row-top {
+  .alert-top {
     display: flex;
-    justify-content: space-between;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-2);
-    flex-wrap: wrap;
     width: 100%;
-  }
-  .alert-meta-time {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-variant-numeric: tabular-nums lining-nums;
-    color: var(--text-tertiary);
   }
   .alert-reason {
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
     font-weight: var(--fw-medium);
     color: var(--text-primary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
     overflow-wrap: anywhere;
   }
+  .alert-meta {
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    color: var(--text-tertiary);
+    overflow-wrap: anywhere;
+  }
+  .alert-time {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-tertiary);
+    white-space: nowrap;
+  }
 
-  /* ── Inspector Pane & Compact (<600px) Slide-Over Drawer ── */
-  .inspector { display: flex; flex-direction: column; gap: var(--space-4); }
+  /* ── Editorial Right Inspector (Single Quiet Document, Hairline Sections) ── */
   .drawer-back-bar {
     display: none;
     align-items: center;
     justify-content: space-between;
     padding: var(--space-3) var(--space-4);
     background: var(--surface-default);
-    border-bottom: var(--border-width) solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
     position: sticky;
     top: var(--space-0);
     z-index: var(--z-sticky);
   }
-  @media (max-width: 599px) {
-    .triage-detail-col { display: none; }
-    .triage-detail-col.drawer-open {
-      display: block;
-      position: fixed;
-      inset: var(--space-0);
-      z-index: var(--z-drawer);
-      background: var(--bg-canvas);
-      overflow-y: auto;
-      padding: var(--space-0) var(--space-0) var(--space-12);
-    }
-    .triage-detail-col.drawer-open .drawer-back-bar { display: flex; }
-    .triage-detail-col.drawer-open .inspector { padding: var(--space-4); }
+  .inspector {
+    padding: var(--space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
   }
+  @media (max-width: 599px) { .inspector { padding: var(--space-4); } }
 
-  .inspector-banner {
-    border-radius: var(--radius-lg);
+  .callout-danger {
     padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--wash-danger);
+    border: 1px solid var(--border-danger);
+    color: var(--text-danger);
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
+  }
+  .inspector-headline {
+    margin: var(--space-1) var(--space-0);
+    font-size: var(--text-lg);
+    line-height: var(--lh-lg);
     font-weight: var(--fw-semibold);
-    background: var(--danger-soft);
-    border: var(--border-width) solid var(--danger-border);
-    color: var(--danger-text);
-  }
-  .inspector-reason {
-    margin: var(--space-2) var(--space-0) var(--space-1);
-    font-size: var(--text-md);
-    line-height: var(--lh-md);
-    font-weight: var(--fw-bold);
+    letter-spacing: -0.015em;
     color: var(--text-primary);
-  }
-  .inspector-ids {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-variant-numeric: tabular-nums lining-nums;
-    color: var(--text-tertiary);
     overflow-wrap: anywhere;
   }
-  .intent-box {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-left: 4px solid var(--accent);
-    border-radius: var(--radius-md);
-    padding: var(--space-3) var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-  .intent-box.is-crit { border-left-color: var(--danger); }
-  .intent-box.is-warn { border-left-color: var(--warning); }
-  .intent-box.is-ok { border-left-color: var(--success); }
-
-  .lens-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(192px, 1fr));
-    gap: var(--space-3);
-  }
-  .lens-card {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: var(--space-3);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-  .lens-head {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--space-2);
-    font-family: var(--font-mono);
+  .meta-line {
     font-size: var(--text-xs);
     line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    font-variant-numeric: tabular-nums lining-nums;
-  }
-  .bar-track {
-    height: var(--space-2);
-    border-radius: var(--radius-full);
-    background: var(--surface-default);
-    border: var(--border-width) solid var(--border-subtle);
-    overflow: hidden;
-  }
-  .bar-fill { height: 100%; border-radius: var(--radius-full); background: var(--accent); }
-  .bar-fill.crit { background: var(--danger); }
-  .bar-fill.high { background: var(--warning); }
-  .bar-fill.ok { background: var(--success); }
-
-  .triage-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: var(--space-3);
-  }
-  .triage-box {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: var(--space-4);
+    color: var(--text-tertiary);
     display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-  .triage-box.l3 { border-color: var(--purple-border); border-left: 4px solid var(--purple); }
-  .triage-box h4 {
-    margin: var(--space-0);
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
-    font-weight: var(--fw-semibold);
-    display: flex;
-    justify-content: space-between;
     align-items: center;
     gap: var(--space-2);
     flex-wrap: wrap;
   }
-  .triage-model {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    font-weight: var(--fw-regular);
-    color: var(--text-tertiary);
-  }
-  .triage-box p {
-    margin: var(--space-0);
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
+  .intent-quote {
+    padding: var(--space-2) var(--space-4);
+    border-left: 2px solid var(--border-control);
+    background: var(--surface-subtle);
+    border-radius: var(--space-0) var(--radius-sm) var(--radius-sm) var(--space-0);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
     color: var(--text-secondary);
     max-width: 72ch;
   }
-  .triage-box ul {
+
+  /* Slender Minimal Lens Bars (4px Hairline Track, Zero Giant Boxes) */
+  .lens-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: var(--space-4);
+  }
+  .lens-row { display: flex; flex-direction: column; gap: var(--space-2); }
+  .lens-head {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+  .bar-track {
+    height: var(--space-1);
+    border-radius: var(--radius-full);
+    background: var(--surface-hover);
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: var(--radius-full); background: var(--text-secondary); }
+  .bar-fill.crit { background: var(--dot-danger); }
+  .bar-fill.warn { background: var(--dot-warn); }
+
+  /* Two-Column Editorial Triage Dossier (Zero Purple Borders!) */
+  .triage-cols {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: var(--space-6);
+  }
+  .triage-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding-top: var(--space-1);
+  }
+  .triage-col p {
     margin: var(--space-0);
-    padding-left: var(--space-5);
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
+    color: var(--text-secondary);
+    max-width: 68ch;
+  }
+  .triage-col ul {
+    margin: var(--space-1) var(--space-0) var(--space-0);
+    padding-left: var(--space-5);
     color: var(--text-secondary);
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
   }
 
-  /* ── Investigation & Feedback Controls ── */
-  .control-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    align-items: center;
-    padding-top: var(--space-4);
-    border-top: var(--border-width) solid var(--border-subtle);
-  }
-  .control-bar.no-border { padding-top: var(--space-0); border-top: none; }
+  /* ── Form Controls ── */
+  .control-bar { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
   .input, .field input, .field select, .field textarea {
     width: 100%;
     min-height: var(--control-h-md);
-    background: var(--surface-raised);
+    background: var(--surface-subtle);
     color: var(--text-primary);
-    border: var(--border-width) solid var(--border-control);
+    border: 1px solid var(--border-control);
     border-radius: var(--radius-md);
     padding: var(--space-2) var(--space-3);
     font-family: var(--font-sans);
     font-size: var(--text-sm);
     line-height: var(--lh-sm);
   }
-  .input::placeholder, .field input::placeholder, .field textarea::placeholder {
-    color: var(--text-tertiary);
-  }
-  .input.grow { flex: 1 1 220px; width: auto; }
-  .input.select-effort { flex: 0 0 auto; width: 136px; }
+  .input::placeholder, .field input::placeholder, .field textarea::placeholder { color: var(--text-tertiary); }
+  .input.grow { flex: 1 1 200px; width: auto; }
+  .input.select-effort { flex: 0 0 auto; width: 132px; }
   @media (max-width: 599px) {
     .input, .field input, .field select, .field textarea { font-size: var(--text-md); }
     .input.select-effort { width: 100%; }
@@ -1029,96 +874,78 @@
   .field label {
     display: block;
     font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
+    font-weight: var(--fw-medium);
     color: var(--text-secondary);
     margin-bottom: var(--space-1);
   }
-  .field textarea {
-    font-family: var(--font-mono);
-    min-height: 96px;
-    resize: vertical;
-  }
+  .field textarea { font-family: var(--font-mono); min-height: 96px; resize: vertical; }
   .checkbox-label {
     min-height: var(--control-h-md);
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
     font-size: var(--text-sm);
-    line-height: var(--lh-sm);
     color: var(--text-secondary);
     cursor: pointer;
   }
   .checkbox-label input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+    accent-color: var(--text-primary);
     margin: var(--space-0);
     cursor: pointer;
   }
-  .status-note {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    min-height: 16px;
-  }
-  .status-note.error { color: var(--danger-text); }
-  .status-note.ok { color: var(--success-text); }
 
-  .intel-result {
+  .status-note { font-size: var(--text-xs); color: var(--text-tertiary); min-height: 16px; }
+  .status-note.error { color: var(--text-danger); }
+  .status-note.ok { color: var(--text-ok); }
+
+  .intel-box {
     padding: var(--space-4);
     border-radius: var(--radius-md);
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
   }
   .intel-answer {
     font-size: var(--text-sm);
-    line-height: var(--lh-sm);
+    line-height: var(--lh-md);
     white-space: pre-wrap;
     color: var(--text-primary);
     max-width: 72ch;
   }
-  .intel-sources {
-    padding-top: var(--space-3);
-    border-top: var(--border-width) solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
+  .source-link {
+    font-size: var(--text-xs);
+    color: var(--text-link);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
   }
+  .source-link:hover { text-decoration: underline; }
 
-  /* ── Redacted Session Timeline ── */
-  .timeline {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    max-height: 360px;
-    overflow-y: auto;
+  /* ── Progressive Disclosure & Redacted Timeline ── */
+  .disclosure { min-width: 0; max-width: 100%; }
+  .disclosure summary {
+    cursor: pointer;
+    font-size: var(--text-sm);
+    font-weight: var(--fw-medium);
+    color: var(--text-secondary);
+    padding: var(--space-2) var(--space-0);
+    list-style-position: inside;
   }
+  .disclosure summary:hover { color: var(--text-primary); }
+  .disclosure[open] summary { margin-bottom: var(--space-3); color: var(--text-primary); }
+
+  .timeline { display: flex; flex-direction: column; border-top: 1px solid var(--border-subtle); }
   .tl-item {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: var(--space-3);
+    padding: var(--space-3) var(--space-0);
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
-  }
-  .tl-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-  }
-  .tl-target {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-primary);
-    overflow-wrap: anywhere;
   }
   .tl-body {
     font-family: var(--font-mono);
@@ -1129,242 +956,99 @@
     word-break: break-word;
   }
   .redacted-tok {
-    display: inline-block;
-    padding: var(--space-0) var(--space-1);
-    border-radius: var(--radius-sm);
-    font-weight: var(--fw-bold);
-    background: var(--warning-soft);
-    color: var(--warning-text);
+    font-weight: var(--fw-semibold);
+    color: var(--text-warn);
   }
 
-  /* ── Key-Value Lists & Modes ── */
-  .mode-card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    height: 100%;
-  }
-  .mode-card h3 {
-    margin: var(--space-0);
-    font-size: var(--text-md);
-    line-height: var(--lh-md);
-    font-weight: var(--fw-semibold);
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-  }
+  /* ── Hairline Key-Value Lists & Tables ── */
   .kv {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
     flex-wrap: wrap;
     padding: var(--space-2) var(--space-0);
-    border-bottom: var(--border-width) solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
     font-size: var(--text-sm);
-    line-height: var(--lh-sm);
     gap: var(--space-2) var(--space-4);
   }
   .kv:last-child { border-bottom: none; }
-  .kv-k { color: var(--text-secondary); flex-shrink: 0; }
+  .kv-k { color: var(--text-secondary); }
   .kv-v {
     font-family: var(--font-mono);
     font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-weight: var(--fw-semibold);
-    font-variant-numeric: tabular-nums lining-nums;
-    text-align: right;
     color: var(--text-primary);
+    text-align: right;
     min-width: 0;
-    max-width: 100%;
     overflow-wrap: anywhere;
   }
-  .kv-v.is-ok { color: var(--success-text); }
-  .kv-v.is-danger { color: var(--danger-text); }
 
-  .gate-row {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: var(--space-3);
+  .table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    min-width: 0;
+    border-top: 1px solid var(--border-subtle);
   }
-  @media (min-width: 840px) {
-    .gate-row { grid-template-columns: 1fr 1fr; }
+  table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+  th, td {
+    text-align: left;
+    padding: var(--space-3);
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: top;
   }
+  th {
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-tertiary);
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { padding-left: var(--space-0); }
+  th:last-child, td:last-child { padding-right: var(--space-0); }
+  tbody tr:last-child td { border-bottom: none; }
+  td.num-col, th.num-col { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
+  .cell-sub { font-size: var(--text-xs); color: var(--text-tertiary); overflow-wrap: break-word; margin-top: var(--space-1); }
+  .col-target { min-width: 184px; }
 
-  /* ── Agents Grid & Auto-Updater Cards ── */
-  .agent-card {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
+  /* ── Quiet Agent Directory Grid (Zero Neon Green Box Borders!) ── */
+  .agent-cell {
     padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--surface-default);
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
     height: 100%;
   }
-  .agent-card.active {
-    border-color: var(--success-border);
-    border-left: 4px solid var(--success);
-  }
   .agent-name {
-    font-weight: var(--fw-semibold);
     font-size: var(--text-sm);
-    line-height: var(--lh-sm);
+    font-weight: var(--fw-medium);
+    color: var(--text-primary);
     display: flex;
-    justify-content: space-between;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-2);
   }
-  .agent-meta {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    font-variant-numeric: tabular-nums lining-nums;
-    color: var(--text-secondary);
-    overflow-wrap: anywhere;
-  }
-  .agent-meta.muted { color: var(--text-tertiary); }
+  .agent-meta { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-tertiary); overflow-wrap: anywhere; }
 
-  .updater-tool-card {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-    height: 100%;
-  }
-  .updater-tool-card.has-update {
-    border-color: var(--accent-border);
-    border-left: 4px solid var(--accent);
-  }
-  .updater-tool-card.is-ok {
-    border-color: var(--success-border);
-    border-left: 4px solid var(--success);
-  }
-  .updater-tool-card.is-err {
-    border-color: var(--danger-border);
-    border-left: 4px solid var(--danger);
-  }
-  .updater-callout {
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-sm);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    background: var(--surface-default);
-    border: var(--border-width) solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-  .updater-callout.error {
-    background: var(--danger-soft);
-    border-color: var(--danger-border);
-    color: var(--danger-text);
-  }
-  .updater-footer {
-    border-top: var(--border-width) solid var(--border-subtle);
-    padding-top: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-    min-width: 0;
-    max-width: 100%;
-  }
-  .disclosure { min-width: 0; max-width: 100%; }
-  .disclosure summary {
-    cursor: pointer;
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
-    font-weight: var(--fw-semibold);
-    color: var(--text-secondary);
-    padding: var(--space-2) var(--space-0);
-    list-style-position: inside;
-  }
-  .disclosure summary:hover { color: var(--text-primary); }
-  .disclosure[open] summary { margin-bottom: var(--space-2); color: var(--text-primary); }
-
-  /* ── Data Tables (Accessible Scroll Wrapper + Scope) ── */
-  .table-wrap {
-    overflow-x: auto;
-    max-width: 100%;
-    min-width: 0;
-    border: var(--border-width) solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    background: var(--surface-default);
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
-  }
-  th, td {
-    text-align: left;
-    padding: var(--space-3);
-    border-bottom: var(--border-width) solid var(--border-subtle);
-    vertical-align: top;
-  }
-  th {
-    padding: var(--space-2) var(--space-3);
-    background: var(--surface-raised);
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-tertiary);
-    font-weight: var(--fw-semibold);
-    white-space: nowrap;
-  }
-  tbody tr:last-child td { border-bottom: none; }
-  td.num-col, th.num-col {
-    text-align: right;
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums lining-nums;
-    white-space: nowrap;
-  }
-  .cell-sub {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-tertiary);
-    overflow-wrap: anywhere;
-  }
-  .break-all { word-break: break-all; }
-
-  /* ── Purple-Team Suites ── */
-  .suite-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-  .suite-card {
-    background: var(--surface-raised);
-    border: var(--border-width) solid var(--border-subtle);
-    border-left: 4px solid var(--success);
-    border-radius: var(--radius-md);
-    padding: var(--space-3) var(--space-4);
+  /* ── Clean Suite List (Tab 4) ── */
+  .suite-row {
+    padding: var(--space-4) var(--space-0);
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    gap: var(--space-3);
+    align-items: flex-start;
+    gap: var(--space-4);
     flex-wrap: wrap;
   }
-  .suite-card.fail { border-left-color: var(--danger); }
-  .suite-name {
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
-    font-weight: var(--fw-bold);
-    color: var(--text-primary);
-  }
-  .suite-summary {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    margin-top: var(--space-1);
-  }
+  .suite-row:last-child { border-bottom: none; }
+  .suite-name { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: var(--fw-semibold); color: var(--text-primary); }
+  .suite-summary { font-size: var(--text-xs); color: var(--text-secondary); margin-top: var(--space-1); max-width: 72ch; }
 
-  /* ── Empty, Loading & Error States + Dismissible Toast ── */
+  .gate-row { display: grid; grid-template-columns: 1fr; gap: var(--space-3); }
+  @media (min-width: 840px) { .gate-row { grid-template-columns: 1fr 1fr; } }
+
+  /* ── Empty, Error & Subtle Toast ── */
   .state-empty, .state-error {
     padding: var(--space-8) var(--space-4);
     display: flex;
@@ -1373,158 +1057,142 @@
     gap: var(--space-2);
     text-align: center;
   }
-  .state-title {
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
-    font-weight: var(--fw-semibold);
-    color: var(--text-primary);
-  }
-  .state-desc {
-    font-size: var(--text-xs);
-    line-height: var(--lh-xs);
-    color: var(--text-secondary);
-    max-width: 48ch;
-  }
-  .state-error .state-title { color: var(--danger-text); }
+  .state-title { font-size: var(--text-sm); font-weight: var(--fw-medium); color: var(--text-primary); }
+  .state-desc { font-size: var(--text-xs); color: var(--text-tertiary); max-width: 48ch; }
+  .state-error .state-title { color: var(--text-danger); }
 
   .toast-region {
     position: fixed;
-    right: var(--space-4);
-    bottom: var(--space-4);
+    right: var(--space-6);
+    bottom: var(--space-6);
     z-index: var(--z-toast);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    max-width: 420px;
+    max-width: 380px;
     width: calc(100vw - var(--space-8));
     pointer-events: none;
   }
   @media (max-width: 599px) {
-    .toast-region { left: var(--space-4); right: var(--space-4); width: auto; max-width: none; }
-    .pill { max-width: 100%; white-space: normal; }
+    .toast-region { left: var(--space-4); right: var(--space-4); bottom: var(--space-4); width: auto; max-width: none; }
   }
   .toast {
     pointer-events: auto;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
     padding: var(--space-3) var(--space-4);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     background: var(--surface-overlay);
-    border: var(--border-width) solid var(--border-subtle);
-    box-shadow: var(--shadow-overlay);
-    font-size: var(--text-sm);
-    line-height: var(--lh-sm);
+    box-shadow: var(--shadow-popover);
+    font-size: var(--text-xs);
     color: var(--text-primary);
   }
-  .toast.error {
-    background: var(--surface-overlay);
-    border-color: var(--danger-border);
-    border-left: 4px solid var(--danger);
-    color: var(--danger-text);
-  }
-  .toast.ok {
-    border-color: var(--success-border);
-    border-left: 4px solid var(--success);
-    color: var(--success-text);
-  }
+  .toast.error { color: var(--text-danger); }
+  .muted-meta { color: var(--text-tertiary); font-weight: var(--fw-regular); }
 </style>
 </head>
 <body>
 
 <a href="#main-content" class="skip-link">Skip to main content</a>
 
-<div id="appChrome" class="app-chrome">
-  <header class="topbar" aria-label="Security posture status">
-    <div class="brand-group">
+<header id="appChrome" class="app-chrome" aria-label="Nightjar navigation and security posture">
+  <div class="header-inner">
+    <div class="header-left">
       <h1 class="brand">
-        <span id="postureIcon" class="posture-icon calm" aria-hidden="true"></span>
+        <span id="postureDot" class="dot ok" aria-hidden="true"></span>
         <span>Nightjar</span>
       </h1>
-      <span id="posturePill" class="pill calm">Calm</span>
-      <span id="postureReason" class="posture-reason">Connecting to local orchestrator...</span>
+      <span id="postureText" class="status-inline">Connecting...</span>
+      <span class="header-sep" aria-hidden="true"></span>
     </div>
-    <div class="status-metrics">
-      <span id="agentsPill" class="pill num">Agents: 0/12</span>
-      <span id="tamperPill" class="pill calm num">Integrity: Intact</span>
-      <button id="updatesTopPill" type="button" class="pill num" title="Open Sensor & Toolchain Auto-Updater">Tools: Checked</button>
-      <span id="spendPill" class="pill accent num">Guardian: $0.0000 / $2.00</span>
-      <span id="purplePill" class="pill num">Purple: --</span>
-      <button id="themeBtn" type="button" class="btn btn-sm btn-secondary" aria-label="Switch to light theme">Light</button>
-    </div>
-  </header>
 
-  <div id="demoBar" class="demo-bar" aria-label="Live demo attack injection">
-    <span class="demo-label">Live Demo Pipeline</span>
-    <div id="demoButtons" class="demo-buttons"></div>
-    <span id="demoToast" class="demo-toast" role="status" aria-live="polite"></span>
-  </div>
-
-  <nav class="nav-wrap" aria-label="Primary sections">
-    <div class="tabs" role="tablist" aria-label="Cockpit views">
+    <nav class="tabs" role="tablist" aria-label="Cockpit views">
       <button type="button" role="tab" id="tab-triage" class="tab active" data-tab="triage" aria-selected="true" aria-controls="panel-triage" tabindex="0">
-        Triage Queue <span id="tabAlertCount" class="tab-count num">0</span>
+        Triage <span id="tabAlertCount" class="tab-num num">0</span>
       </button>
       <button type="button" role="tab" id="tab-modes" class="tab" data-tab="modes" aria-selected="false" aria-controls="panel-modes" tabindex="-1">
-        4 Modes &amp; Gate <span id="tabGateCount" class="tab-count num">0</span>
+        Modes &amp; Gate
       </button>
       <button type="button" role="tab" id="tab-agents" class="tab" data-tab="agents" aria-selected="false" aria-controls="panel-agents" tabindex="-1">
-        Agents &amp; Integrity <span id="tabAgentCount" class="tab-count num">0/12</span>
+        Agents &amp; Updates <span id="tabAgentCount" class="tab-num num">0/12</span>
       </button>
       <button type="button" role="tab" id="tab-purple" class="tab" data-tab="purple" aria-selected="false" aria-controls="panel-purple" tabindex="-1">
-        Purple-Team Proof <span id="tabPurpleCount" class="tab-count num">--</span>
+        Verification <span id="tabPurpleCount" class="tab-num num">--</span>
       </button>
-    </div>
-    <div id="sseBadge" class="sse-badge" role="status" aria-live="polite" aria-atomic="true">
-      <span id="sseIcon" class="sse-icon connected" aria-hidden="true"></span>
-      <span id="sseText">Live SSE · Connecting</span>
+    </nav>
+
+    <div class="header-right">
+      <button id="updatesTopBtn" type="button" class="btn btn-sm btn-ghost" hidden>
+        <span class="dot info" aria-hidden="true"></span>
+        <span id="updatesTopLabel" class="num">2 updates</span>
+      </button>
+      <span id="sseStatus" class="status-inline" role="status" aria-live="polite" title="Live SSE telemetry connected">
+        <span id="sseDot" class="dot ok" aria-hidden="true"></span>
+        <span id="sseLabel" class="sr-only">Live SSE connected</span>
+      </span>
       <button id="sseReconnectBtn" type="button" class="btn btn-sm btn-ghost" hidden>Reconnect</button>
+
+      <div id="simWrap" class="sim-wrap" hidden>
+        <button id="simTrigger" type="button" class="btn btn-sm" aria-haspopup="menu" aria-expanded="false" aria-controls="simMenu">Simulate ▾</button>
+        <div id="simMenu" class="sim-menu" role="menu" aria-label="Live demo attack scenarios" hidden>
+          <div class="sim-menu-title">Inject Live Demo Telemetry</div>
+          <div id="simList"></div>
+        </div>
+      </div>
+
+      <button id="themeBtn" type="button" class="btn btn-sm btn-ghost" aria-label="Switch to light theme">Light</button>
     </div>
-  </nav>
-</div>
+  </div>
+</header>
 
 <main id="main-content" class="main" tabindex="-1">
-  <!-- TAB 1: TRIAGE QUEUE -->
+  <!-- TAB 1: TRIAGE -->
   <section id="panel-triage" class="panel stack-6" role="tabpanel" aria-labelledby="tab-triage" tabindex="0">
-    <div id="kpiGrid" class="grid-24" aria-label="Key security metrics"></div>
-    <div class="grid-24">
-      <div class="triage-list-col" role="region" aria-label="Alert queue">
-        <div class="feed-header">
-          <h2 class="section-title">Alerts &amp; Escalations</h2>
-          <div class="filter-row" role="group" aria-label="Filter alerts">
-            <button type="button" class="chip-btn active" data-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="chip-btn" data-filter="open" aria-pressed="false">Open</button>
-            <button type="button" class="chip-btn" data-filter="disagreement" aria-pressed="false">Disagreements</button>
-            <button type="button" class="chip-btn" data-filter="critical" aria-pressed="false">Critical/High</button>
+    <div id="kpiStrip" class="kpi-strip" aria-label="Key security metrics"></div>
+
+    <div class="triage-shell">
+      <div class="triage-grid">
+        <div class="triage-pane-left" role="region" aria-label="Alert queue">
+          <div class="pane-header">
+            <h2 class="subsection-title">Alerts</h2>
+            <div class="filter-bar" role="group" aria-label="Filter alerts">
+              <button type="button" class="filter-btn active" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-btn" data-filter="open" aria-pressed="false">Open</button>
+              <button type="button" class="filter-btn" data-filter="disagreement" aria-pressed="false">Conflicts</button>
+              <button type="button" class="filter-btn" data-filter="critical" aria-pressed="false">Critical/High</button>
+            </div>
           </div>
+          <ul id="alertList" class="alert-list" role="list"></ul>
         </div>
-        <ul id="alertList" class="alert-list" role="list"></ul>
-      </div>
-      <div id="inspectorCol" class="triage-detail-col" role="region" aria-label="Alert detail inspector">
-        <div class="drawer-back-bar">
-          <button id="drawerBackBtn" type="button" class="btn btn-ghost">← Back to Queue</button>
-          <span class="eyebrow-label">Alert Inspector</span>
-        </div>
-        <div id="inspector" class="inspector">
-          <div class="card state-empty">
-            <div class="state-title">No alert selected</div>
-            <div class="state-desc">Select an alert from the queue to inspect Guardian lens probabilities, locked severity floors, Muse L2/L3 triage, web-grounded investigation, and the redacted session timeline.</div>
+
+        <div id="inspectorCol" class="triage-pane-right" role="region" aria-label="Alert detail inspector">
+          <div class="drawer-back-bar">
+            <button id="drawerBackBtn" type="button" class="btn btn-sm btn-ghost">← Back to Queue</button>
+            <span class="eyebrow">Alert Inspector</span>
+          </div>
+          <div id="inspector" class="inspector">
+            <div class="state-empty">
+              <div class="state-title">No alert selected</div>
+              <div class="state-desc">Select an alert from the list to inspect Guardian scores, triage findings, web-grounded investigation, and the redacted session timeline.</div>
+            </div>
           </div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 2: 4 MODES & GATE -->
+  <!-- TAB 2: MODES & GATE -->
   <section id="panel-modes" class="panel stack-6" role="tabpanel" aria-labelledby="tab-modes" tabindex="0" hidden>
-    <h2 class="sr-only">Perplexity Guardian Four Operational Modes Overview</h2>
+    <h2 class="sr-only">Perplexity Guardian Operational Modes</h2>
     <div id="modesGrid" class="grid-24"></div>
+
     <div class="grid-24">
-      <div class="card half stack-3">
+      <div class="surface surface-pad half stack-4">
         <div>
-          <h2 class="section-title">Mode 1 Interactive Pre-Action Gate Sandbox</h2>
-          <p class="card-subtitle">Screen a proposed tool call or untrusted page through Guardian Mode 1 before execution. Secrets are scrubbed in memory before leaving the host.</p>
+          <h2 class="section-title">Mode 1 Pre-Action Gate Sandbox</h2>
+          <p class="subtitle">Screen a proposed tool call or untrusted snippet through Guardian Mode 1 before execution. Secrets are scrubbed in memory prior to egress.</p>
         </div>
         <div class="stack-3">
           <div class="gate-row">
@@ -1540,7 +1208,7 @@
               </select>
             </div>
             <div class="field">
-              <label for="gateTarget">Target / URL / File</label>
+              <label for="gateTarget">Target / File / URL</label>
               <input id="gateTarget" value=".cursor/rules/sec.mdc" placeholder="File path or domain">
             </div>
           </div>
@@ -1559,87 +1227,95 @@
           <div class="row-between">
             <label class="checkbox-label" for="gateWebGround">
               <input id="gateWebGround" type="checkbox">
-              <span>Enable live web grounding (supply chain / novel domain)</span>
+              <span>Live web grounding</span>
             </label>
             <div class="row-2">
-              <button id="gateBenignPreset" class="btn btn-secondary" type="button">Load Safe Example</button>
-              <button id="gateSubmitBtn" class="btn btn-primary" type="button">Run Mode 1 Gate</button>
+              <button id="gateBenignPreset" class="btn btn-sm" type="button">Load Safe Example</button>
+              <button id="gateSubmitBtn" class="btn btn-sm btn-primary" type="button">Run Mode 1 Gate</button>
             </div>
           </div>
           <div id="gateResult" aria-live="polite" aria-atomic="true"></div>
         </div>
       </div>
-      <div class="card half stack-3">
-        <h2 class="section-title">Recent Mode 1 Gate Decisions</h2>
+
+      <div class="surface surface-pad half stack-4">
+        <div>
+          <h2 class="section-title">Recent Gate Decisions</h2>
+          <p class="subtitle">Synchronous pre-action verdicts logged by Mode 1.</p>
+        </div>
         <div id="gateHistory"></div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 3: AGENTS & INTEGRITY (INCLUDING NUMBAT + GLEANER AUTO-UPDATER) -->
+  <!-- TAB 3: AGENTS & UPDATES -->
   <section id="panel-agents" class="panel stack-6" role="tabpanel" aria-labelledby="tab-agents" tabindex="0" hidden>
-    <div class="grid-24">
-      <div class="card col-24 stack-3">
-        <div class="row-between">
-          <div>
-            <h2 class="section-title">Broad AI Agent Coverage (12 Built-In Families)</h2>
-            <p class="card-subtitle">Automatic config discovery, cross-agent rules and MCP tamper monitoring, and unified canonical naming.</p>
-          </div>
-          <span id="watchedCfgPill" class="pill accent num">0 watched config files</span>
-        </div>
-        <div id="agentGrid" class="grid-24"></div>
-      </div>
-
-      <!-- SENSOR & TOOLCHAIN AUTO-UPDATER CARD -->
-      <div id="updaterCard" class="card col-24 stack-4" aria-label="Sensor and toolchain auto-updater">
-        <div class="row-between">
-          <div>
-            <h2 class="section-title">Sensor &amp; Toolchain Auto-Updater (Numbat + Gleaner)</h2>
-            <p class="card-subtitle">Fail-closed SHA-256 verified updates from GitHub Releases or pinned Rust commits, with pre-swap smoke tests, .prev rollback backup, and authorized TamperMonitor hook re-baselining.</p>
-          </div>
-          <div class="row-2">
-            <span id="updModePill" class="pill num">Mode: check</span>
-            <span id="updIntervalPill" class="pill num">24h</span>
-            <button id="updCheckBtn" type="button" class="btn btn-secondary">Check Now</button>
-            <button id="updApplyAllBtn" type="button" class="btn btn-primary" disabled aria-disabled="true">Apply Updates</button>
-          </div>
-        </div>
-        <div class="row-between">
-          <label class="checkbox-label" for="updRefreshHooks">
-            <input id="updRefreshHooks" type="checkbox" checked>
-            <span>Refresh Numbat hooks (<code>numbat hook install</code>) and re-baseline TamperMonitor after upgrade</span>
-          </label>
-          <div id="updStatusMsg" class="status-note" role="status" aria-live="polite"></div>
-        </div>
-        <div id="updaterToolsGrid" class="grid-24"></div>
-        <div id="updaterFooter" class="updater-footer"></div>
-      </div>
-
-      <div class="card half stack-3">
+    <!-- Sensor & Toolchain Auto-Updater -->
+    <div id="updaterCard" class="surface surface-pad stack-4" aria-label="Sensor and toolchain auto-updater">
+      <div class="row-between">
         <div>
-          <h2 class="section-title">Tamper &amp; Blind-Spot Audit Log</h2>
-          <p class="card-subtitle">Tracks hook and config SHA-256 drift plus NDJSON log truncation even when telemetry stops.</p>
+          <h2 class="section-title">Sensor &amp; Toolchain Updates</h2>
+          <p class="subtitle">SHA-256 verified updates for Numbat and Gleaner with pre-swap smoke testing, .prev rollback backup, and authorized TamperMonitor hook re-baselining.</p>
+        </div>
+        <div class="row-2">
+          <span id="updPolicyText" class="eyebrow mono num">mode: check · 24h</span>
+          <button id="updCheckBtn" type="button" class="btn btn-sm">Check Now</button>
+          <button id="updApplyAllBtn" type="button" class="btn btn-sm btn-primary" disabled aria-disabled="true">Apply Updates</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <label class="checkbox-label" for="updRefreshHooks">
+          <input id="updRefreshHooks" type="checkbox" checked>
+          <span>Refresh Numbat hooks (<code>numbat hook install</code>) and re-baseline TamperMonitor on upgrade</span>
+        </label>
+        <div id="updStatusMsg" class="status-note" role="status" aria-live="polite"></div>
+      </div>
+      <div id="updaterTableWrap"></div>
+      <div id="updaterFooter" class="stack-2"></div>
+    </div>
+
+    <!-- 12 Agent Families -->
+    <div class="surface surface-pad stack-4">
+      <div class="row-between">
+        <div>
+          <h2 class="section-title">Monitored AI Agents</h2>
+          <p class="subtitle">12 built-in agent families with automatic config discovery and rules/MCP tamper monitoring.</p>
+        </div>
+        <span id="watchedCfgText" class="eyebrow mono num">0 watched configs</span>
+      </div>
+      <div id="agentGrid" class="grid-24"></div>
+    </div>
+
+    <!-- Tamper Log & Privacy -->
+    <div class="grid-24">
+      <div class="surface surface-pad half stack-4">
+        <div>
+          <h2 class="section-title">Tamper &amp; Blind-Spot Log</h2>
+          <p class="subtitle">Tracks unauthorized hook/config SHA-256 drift and NDJSON log truncation.</p>
         </div>
         <div id="tamperList"></div>
       </div>
 
-      <div class="card half stack-3">
-        <h2 class="section-title">Local Novelty Baselines &amp; Privacy Guardrails</h2>
+      <div class="surface surface-pad half stack-4">
+        <div>
+          <h2 class="section-title">Privacy Guardrails &amp; Baselines</h2>
+          <p class="subtitle">In-memory secret redaction and observed local novelty indicators.</p>
+        </div>
         <div id="privacySummary"></div>
         <div id="indicatorList"></div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 4: PURPLE-TEAM PROOF -->
+  <!-- TAB 4: VERIFICATION (PURPLE-TEAM PROOF) -->
   <section id="panel-purple" class="panel stack-6" role="tabpanel" aria-labelledby="tab-purple" tabindex="0" hidden>
-    <div class="card stack-4">
+    <div class="surface surface-pad stack-4">
       <div class="row-between">
         <div>
-          <h2 class="section-title">Persistent Offline Purple-Team Verification Harness</h2>
-          <p class="card-subtitle">Zero-spend adversarial self-tests proving redaction, severity floors, evasion resistance, and budget breakers hold after every change.</p>
+          <h2 class="section-title">Offline Purple-Team Verification</h2>
+          <p class="subtitle">Zero-spend self-tests verifying redaction, locked severity floors, evasion resistance, and budget circuit breakers.</p>
         </div>
-        <button id="runPurpleBtn" type="button" class="btn btn-primary">Run All 5 Suites Now</button>
+        <button id="runPurpleBtn" type="button" class="btn btn-sm btn-primary">Run All 5 Suites Now</button>
       </div>
       <div id="purpleContent" class="stack-3"></div>
     </div>
@@ -1668,19 +1344,6 @@
     lastFocusedAlertBtn: null
   };
 
-  /* ── Non-Color SVG Status Icons (Apple HIG Redundancy) ── */
-  const ICONS = {
-    calm: `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="6" cy="6" r="5"/></svg>`,
-    watch: `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="6,1 11,10.5 1,10.5"/></svg>`,
-    action_needed: `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="3.5,1 8.5,1 11,3.5 11,8.5 8.5,11 3.5,11 1,8.5 1,3.5"/></svg>`,
-    sseConnected: `<svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"/></svg>`,
-    sseReconnecting: `<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="5" r="3.5"/></svg>`,
-    sseOffline: `<svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg>`,
-    check: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="2,6.5 4.8,9.2 10,3"/></svg>`,
-    arrowUp: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="10" x2="6" y2="2.5"/><polyline points="2.8,5.5 6,2.2 9.2,5.5"/></svg>`,
-    alert: `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="2.5" x2="6" y2="6.8"/><circle cx="6" cy="9.5" r="0.8" fill="currentColor"/></svg>`
-  };
-
   function esc(s) {
     if (s === null || s === undefined) return "";
     return String(s).replace(/[&<>"']/g, c => ({
@@ -1704,45 +1367,37 @@
     return s.length > 12 ? s.slice(0, 12) : s;
   }
 
-  function sevClass(sev) {
+  function cap(s) {
+    if (!s) return "";
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  function sevTone(sev) {
     const s = (sev || "").toLowerCase();
-    if (s === "critical") return "crit";
-    if (s === "high") return "high";
-    if (s === "medium") return "accent";
+    if (s === "critical") return "danger";
+    if (s === "high") return "warn";
+    if (s === "medium") return "info";
     return "ok";
   }
 
-  /* ── Accessible Dismissible Toast Notifications (Zero window.alert) ── */
   function showToast(message, kind) {
     const region = document.getElementById("toastRegion");
+    region.innerHTML = "";
     const toast = document.createElement("div");
-    toast.className = "toast " + (kind === "ok" ? "ok" : "error");
-    toast.setAttribute("role", kind === "ok" ? "status" : "alert");
+    toast.className = "toast " + (kind === "error" ? "error" : "");
+    toast.setAttribute("role", kind === "error" ? "alert" : "status");
     toast.innerHTML = `
       <span>${esc(message)}</span>
-      <button type="button" class="btn btn-sm btn-ghost" aria-label="Dismiss notification">Close</button>
+      <button type="button" class="btn btn-sm btn-ghost" aria-label="Dismiss notification">Dismiss</button>
     `;
-    const closeBtn = toast.querySelector("button");
-    closeBtn.addEventListener("click", () => toast.remove());
+    toast.querySelector("button").addEventListener("click", () => toast.remove());
     region.appendChild(toast);
-    if (kind === "ok") {
-      setTimeout(() => { if (toast.isConnected) toast.remove(); }, 6000);
+    if (kind !== "error") {
+      setTimeout(() => { if (toast.isConnected) toast.remove(); }, 4000);
     }
   }
 
-  /* ── Sticky Chrome Offset Sync (WCAG 2.2 SC 2.4.11 Focus Not Obscured) ── */
-  function syncStickyOffset() {
-    const chrome = document.getElementById("appChrome");
-    if (chrome) {
-      document.documentElement.style.setProperty("--sticky-offset", (chrome.offsetHeight + 16) + "px");
-    }
-  }
-  if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(syncStickyOffset).observe(document.getElementById("appChrome"));
-  }
-  window.addEventListener("resize", syncStickyOffset);
-
-  /* ── Theme Init (localStorage + prefers-color-scheme) ── */
+  /* ── Theme Init ── */
   function applyTheme(theme, persist) {
     document.documentElement.setAttribute("data-theme", theme);
     const btn = document.getElementById("themeBtn");
@@ -1777,25 +1432,40 @@
     return data;
   }
 
-  /* ── WAI-ARIA Tab Switching + Keyboard Navigation ── */
+  /* ── Simulate Popover Menu ── */
+  const simTrigger = document.getElementById("simTrigger");
+  const simMenu = document.getElementById("simMenu");
+  function setSimOpen(open) {
+    simMenu.hidden = !open;
+    simTrigger.setAttribute("aria-expanded", String(open));
+  }
+  simTrigger.addEventListener("click", e => {
+    e.stopPropagation();
+    setSimOpen(simMenu.hidden);
+  });
+  document.addEventListener("click", e => {
+    if (!simMenu.hidden && !document.getElementById("simWrap").contains(e.target)) {
+      setSimOpen(false);
+    }
+  });
+
+  /* ── Tabs & Keyboard Navigation ── */
   function setTab(tab, focusTab) {
     state.activeTab = tab;
     document.querySelectorAll('[role="tab"]').forEach(b => {
-      const isSelected = b.dataset.tab === tab;
-      b.classList.toggle("active", isSelected);
-      b.setAttribute("aria-selected", String(isSelected));
-      b.setAttribute("tabindex", isSelected ? "0" : "-1");
-      if (isSelected && focusTab) b.focus();
+      const sel = b.dataset.tab === tab;
+      b.classList.toggle("active", sel);
+      b.setAttribute("aria-selected", String(sel));
+      b.setAttribute("tabindex", sel ? "0" : "-1");
+      if (sel && focusTab) b.focus();
     });
     document.querySelectorAll('[role="tabpanel"]').forEach(p => {
       p.hidden = p.id !== "panel-" + tab;
     });
     closeMobileDrawer(false);
+    window.scrollTo(0, 0);
     if (tab === "modes") loadModes();
-    if (tab === "agents") {
-      loadAgents();
-      loadUpdates();
-    }
+    if (tab === "agents") { loadAgents(); loadUpdates(); }
     if (tab === "purple") loadPurple();
   }
 
@@ -1804,34 +1474,25 @@
     b.addEventListener("keydown", e => {
       const idx = TAB_ORDER.indexOf(b.dataset.tab);
       if (idx < 0) return;
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        setTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length], true);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        setTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length], true);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        setTab(TAB_ORDER[0], true);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        setTab(TAB_ORDER[TAB_ORDER.length - 1], true);
-      }
+      if (e.key === "ArrowRight") { e.preventDefault(); setTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length], true); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); setTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length], true); }
+      else if (e.key === "Home") { e.preventDefault(); setTab(TAB_ORDER[0], true); }
+      else if (e.key === "End") { e.preventDefault(); setTab(TAB_ORDER[TAB_ORDER.length - 1], true); }
     });
   });
 
-  document.getElementById("updatesTopPill").addEventListener("click", () => {
+  document.getElementById("updatesTopBtn").addEventListener("click", () => {
     setTab("agents", false);
     const card = document.getElementById("updaterCard");
     if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
-  document.querySelectorAll(".chip-btn").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".filter-btn").forEach(b => b.addEventListener("click", () => {
     state.filter = b.dataset.filter;
-    document.querySelectorAll(".chip-btn").forEach(x => {
-      const active = x === b;
-      x.classList.toggle("active", active);
-      x.setAttribute("aria-pressed", String(active));
+    document.querySelectorAll(".filter-btn").forEach(x => {
+      const act = x === b;
+      x.classList.toggle("active", act);
+      x.setAttribute("aria-pressed", String(act));
     });
     renderAlertList();
   }));
@@ -1853,141 +1514,110 @@
   }
   document.getElementById("drawerBackBtn").addEventListener("click", () => closeMobileDrawer(true));
 
-  /* ── Overview & KPI Rendering ── */
+  /* ── Overview & Flat KPI Strip ── */
   function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
 
-    const pIcon = document.getElementById("postureIcon");
-    pIcon.className = "posture-icon " + ov.posture;
-    pIcon.innerHTML = ICONS[ov.posture] || ICONS.calm;
-
-    const pill = document.getElementById("posturePill");
+    const pDot = document.getElementById("postureDot");
+    const pTxt = document.getElementById("postureText");
+    const tone = ov.posture === "calm" ? "ok" : (ov.posture === "watch" ? "warn" : "danger");
     const labelMap = { calm: "Calm", watch: "Watch", action_needed: "Action Needed" };
-    const pillCls = ov.posture === "calm" ? "calm" : (ov.posture === "watch" ? "watch" : "danger");
-    pill.className = "pill " + pillCls;
-    pill.textContent = labelMap[ov.posture] || ov.posture;
+    pDot.className = "dot " + tone;
+    pTxt.className = "status-inline " + tone;
+    pTxt.textContent = labelMap[ov.posture] || cap(ov.posture);
+    pTxt.title = ov.posture_reason || "";
 
-    document.getElementById("postureReason").textContent = ov.posture_reason || "";
-    document.getElementById("agentsPill").textContent = `Agents: ${ov.agents_active}/${ov.agents_supported}`;
-
-    const tp = document.getElementById("tamperPill");
-    if (ov.tamper_healthy) {
-      tp.className = "pill calm num";
-      tp.textContent = `Integrity: Intact (${ov.watched_configs} watched)`;
-    } else {
-      tp.className = "pill danger num";
-      tp.textContent = `Tamper: ${ov.coverage.tamper_events} alert(s)`;
-    }
-
-    const upTop = document.getElementById("updatesTopPill");
     const updAvail = ov.updates_available || 0;
-    if (updAvail > 0) {
-      upTop.className = "pill accent num";
-      upTop.textContent = `Updates: ${updAvail} ready`;
-    } else if (ov.auto_update_mode === "off") {
-      upTop.className = "pill num";
-      upTop.textContent = "Tools: Auto-update off";
-    } else {
-      upTop.className = "pill calm num";
-      upTop.textContent = "Tools: Up to date";
-    }
+    const updBtn = document.getElementById("updatesTopBtn");
+    updBtn.hidden = updAvail === 0;
+    document.getElementById("updatesTopLabel").textContent = `${updAvail} update${updAvail === 1 ? "" : "s"}`;
 
-    const dailyCost = (ov.coverage && ov.coverage.daily_decider_cost) ? ov.coverage.daily_decider_cost.cost_usd : 0;
-    const cap = (ov.budget && ov.budget.MaxUSDPerDay) ? ov.budget.MaxUSDPerDay : 2.0;
-    document.getElementById("spendPill").textContent = `Guardian: $${dailyCost.toFixed(4)} / $${cap.toFixed(2)}`;
-
-    const pp = document.getElementById("purplePill");
+    document.getElementById("tabAlertCount").textContent = String(ov.open_alerts);
+    document.getElementById("tabAgentCount").textContent = `${ov.agents_active}/${ov.agents_supported}`;
     if (ov.purple_passed === true) {
-      pp.className = "pill calm num";
-      pp.textContent = `Purple: ${ov.purple_suites_pass}/${ov.purple_suites_total} PASS`;
       document.getElementById("tabPurpleCount").textContent = `${ov.purple_suites_pass}/${ov.purple_suites_total}`;
     } else if (ov.purple_passed === false) {
-      pp.className = "pill danger num";
-      pp.textContent = `Purple: ${ov.purple_suites_pass}/${ov.purple_suites_total} FAIL`;
       document.getElementById("tabPurpleCount").textContent = "FAIL";
     } else {
-      pp.className = "pill num";
-      pp.textContent = "Purple: Ready";
       document.getElementById("tabPurpleCount").textContent = "5";
     }
 
-    document.getElementById("tabAlertCount").textContent = String(ov.open_alerts);
-    document.getElementById("tabGateCount").textContent = String(ov.gate_events_count || 0);
-    document.getElementById("tabAgentCount").textContent = `${ov.agents_active}/${ov.agents_supported}`;
-
     const cov = ov.coverage || {};
-    const cacheEntries = (ov.cache && ov.cache.entries) || 0;
+    const dailyCost = (cov.daily_decider_cost && cov.daily_decider_cost.cost_usd) || 0;
     const dailyCalls = (cov.daily_decider_cost && cov.daily_decider_cost.calls) || 0;
-    document.getElementById("kpiGrid").innerHTML = `
-      <div class="card kpi-card kpi-item">
-        <div class="kpi-label">Active Alerts</div>
-        <div class="kpi-val num ${ov.open_alerts > 0 ? "is-danger" : "is-ok"}">
+    const capUsd = (ov.budget && ov.budget.MaxUSDPerDay) ? ov.budget.MaxUSDPerDay : 2.0;
+
+    document.getElementById("kpiStrip").innerHTML = `
+      <div class="kpi-cell">
+        <div class="kpi-label">Open alerts</div>
+        <div class="kpi-val num">
+          <span class="dot ${ov.open_alerts > 0 ? "danger" : "ok"}" aria-hidden="true"></span>
           <span>${ov.open_alerts}</span>
-          <span class="badge ${ov.open_alerts > 0 ? "crit" : "ok"}">${ov.open_alerts > 0 ? "OPEN" : "CLEAR"}</span>
         </div>
-        <div class="kpi-sub num">${ov.critical_alerts} critical · ${ov.high_alerts} high · ${cov.disagreements || 0} L1/L2 conflicts</div>
+        <div class="kpi-sub num">${ov.critical_alerts} critical · ${ov.high_alerts} high · ${cov.disagreements || 0} conflict</div>
       </div>
-      <div class="card kpi-card kpi-item">
-        <div class="kpi-label">Liberal Session Coverage</div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Session coverage</div>
         <div class="kpi-val num">${cov.scored_sessions || 0} / ${cov.total_sessions || 0}</div>
-        <div class="kpi-sub num">${cov.total_events || 0} normalized events · ${ov.score_all_sessions ? "all-session mode" : "flagged-only"}</div>
+        <div class="kpi-sub num">${cov.total_events || 0} normalized events</div>
       </div>
-      <div class="card kpi-card kpi-item">
-        <div class="kpi-label">Guardian Spend ($0.02/1M)</div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Guardian spend</div>
         <div class="kpi-val num">$${dailyCost.toFixed(4)}</div>
-        <div class="kpi-sub num">${dailyCalls} live calls · ${cacheEntries} cached slices</div>
+        <div class="kpi-sub num">${dailyCalls} calls · $${capUsd.toFixed(2)} daily cap</div>
       </div>
-      <div class="card kpi-card kpi-item">
-        <div class="kpi-label">Sensor &amp; Hook Integrity</div>
-        <div class="kpi-val num ${ov.tamper_healthy ? "is-ok" : "is-danger"}">
-          <span>${ov.tamper_healthy ? "INTACT" : "ALERT"}</span>
+      <div class="kpi-cell">
+        <div class="kpi-label">Sensor integrity</div>
+        <div class="kpi-val">
+          <span class="dot ${ov.tamper_healthy ? "ok" : "danger"}" aria-hidden="true"></span>
+          <span>${ov.tamper_healthy ? "Intact" : "Tamper"}</span>
         </div>
-        <div class="kpi-sub num">${ov.watched_configs} configs hashed · ${ov.feedback_count || 0} dispositions</div>
+        <div class="kpi-sub num">${ov.watched_configs} configs · ${updAvail > 0 ? updAvail + " tool updates ready" : "tools current"}</div>
       </div>
     `;
 
-    const demoBar = document.getElementById("demoBar");
+    // Populate clean Simulate popover menu in demo mode
+    const simWrap = document.getElementById("simWrap");
     if (ov.demo_mode && ov.demo_scenarios && ov.demo_scenarios.length) {
-      demoBar.classList.add("visible");
-      const wrap = document.getElementById("demoButtons");
-      if (!wrap.dataset.built) {
-        wrap.dataset.built = "1";
-        wrap.innerHTML = ov.demo_scenarios.map(sc => {
-          const cls = sc.category === "benign" ? "btn-success" : (sc.category === "tamper" || sc.category === "hijack" ? "btn-danger" : "btn-secondary");
-          return `<button type="button" class="btn btn-sm ${cls}" data-scenario="${esc(sc.id)}" title="${esc(sc.description)}">+ ${esc(sc.label)}</button>`;
+      simWrap.hidden = false;
+      const list = document.getElementById("simList");
+      if (!list.dataset.built) {
+        list.dataset.built = "1";
+        list.innerHTML = ov.demo_scenarios.map(sc => {
+          const dTone = sc.category === "benign" ? "ok" : (sc.category === "tamper" || sc.category === "hijack" ? "danger" : "warn");
+          return `
+            <button type="button" role="menuitem" class="sim-item" data-scenario="${esc(sc.id)}">
+              <span class="sim-item-label"><span class="dot ${dTone}" aria-hidden="true"></span><span>${esc(sc.label)}</span></span>
+              <span class="sim-item-desc">${esc(sc.description)}</span>
+            </button>
+          `;
         }).join("");
-        wrap.querySelectorAll("button").forEach(btn => {
-          btn.addEventListener("click", () => triggerDemoScenario(btn.dataset.scenario, btn));
+        list.querySelectorAll("button").forEach(btn => {
+          btn.addEventListener("click", () => {
+            setSimOpen(false);
+            triggerDemoScenario(btn.dataset.scenario);
+          });
         });
       }
-      syncStickyOffset();
     }
   }
 
-  async function triggerDemoScenario(id, btn) {
-    const toast = document.getElementById("demoToast");
-    btn.disabled = true;
-    toast.className = "demo-toast";
-    toast.textContent = "Injecting real Numbat telemetry into live pipeline...";
+  async function triggerDemoScenario(id) {
     try {
       const res = await api("/api/demo/scenario", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scenario: id })
       });
-      toast.textContent = res.message || "Scenario processed live.";
+      showToast(res.message || "Scenario processed.", "ok");
       await refreshCore();
     } catch (e) {
-      toast.className = "demo-toast error";
-      toast.textContent = "Error: " + e.message;
-      showToast("Demo injection failed: " + e.message, "error");
-    } finally {
-      btn.disabled = false;
+      showToast("Simulation failed: " + e.message, "error");
     }
   }
 
-  /* ── Tab 1: Alert Queue & Inspector ── */
+  /* ── Tab 1: Alert List & Editorial Inspector ── */
   function filteredAlerts() {
     return state.alerts.filter(a => {
       if (state.filter === "open") return a.latest_feedback !== "false_positive";
@@ -2002,43 +1632,40 @@
     const el = document.getElementById("alertList");
     if (!list.length) {
       el.innerHTML = `
-        <li class="card state-empty">
+        <li class="state-empty">
           <div class="state-title">No alerts matching this filter</div>
-          <div class="state-desc">Nightjar is watching quietly across all active agent sessions.</div>
-          ${state.filter !== "all" ? `<button type="button" id="clearFilterBtn" class="btn btn-sm btn-secondary">Show All Alerts</button>` : ""}
+          <div class="state-desc">All monitored agent sessions are quiet.</div>
+          ${state.filter !== "all" ? `<button type="button" id="clearFilterBtn" class="btn btn-sm">Show all alerts</button>` : ""}
         </li>
       `;
       const clr = document.getElementById("clearFilterBtn");
-      if (clr) {
-        clr.addEventListener("click", () => {
-          const allBtn = document.querySelector('.chip-btn[data-filter="all"]');
-          if (allBtn) allBtn.click();
-        });
-      }
+      if (clr) clr.addEventListener("click", () => document.querySelector('.filter-btn[data-filter="all"]').click());
       return;
     }
+
     el.innerHTML = list.map(a => {
       const isSelected = a.alert_id === state.selectedAlertId;
       const isDismissed = a.latest_feedback === "false_positive";
-      const prob = a.malicious_prob ? `L1 ${(a.malicious_prob * 100).toFixed(0)}%` : "Deterministic";
-      const badges = (a.threat_badges || []).slice(0, 4).map(b => {
-        const cls = b.includes("Disagreement") || b.includes("Tamper") || b.includes("Unicode") || b.includes("Lethal") ? "crit" : "accent";
-        return `<span class="badge ${cls}">${esc(b)}</span>`;
-      }).join("");
-      const fbBadge = a.latest_feedback ? `<span class="badge purple">${isDismissed ? "DISMISSED" : esc(a.latest_feedback)}</span>` : "";
+      const tone = sevTone(a.severity);
+      const prob = a.malicious_prob ? `${Math.round(a.malicious_prob * 100)}%` : "Rule";
+      const tags = [
+        `floor: ${a.severity_floor || "info"}`,
+        ...(a.threat_badges || []).slice(0, 2),
+        ...(isDismissed ? ["Dismissed"] : (a.latest_feedback ? [a.latest_feedback] : []))
+      ];
       return `
         <li>
-          <button type="button" class="alert-item sev-${esc(a.severity)} ${isSelected ? "selected" : ""} ${isDismissed ? "dismissed" : ""}" data-id="${esc(a.alert_id)}" aria-current="${isSelected ? "true" : "false"}">
-            <div class="alert-row-top">
-              <div class="badges">
-                <span class="badge ${sevClass(a.severity)}">${esc((a.severity || "").toUpperCase())}</span>
-                <span class="badge">floor:${esc(a.severity_floor || "info")}</span>
-                <span class="badge accent">${esc(a.agent || "agent")}</span>
-              </div>
-              <span class="alert-meta-time num">${esc(prob)} · ${fmtTime(a.updated_at)}</span>
+          <button type="button" class="alert-item ${isSelected ? "selected" : ""} ${isDismissed ? "dismissed" : ""}" data-id="${esc(a.alert_id)}" aria-current="${isSelected ? "true" : "false"}">
+            <div class="alert-top">
+              <span class="status-inline ${tone}">
+                <span class="dot ${tone}" aria-hidden="true"></span>
+                <span>${esc(cap(a.severity || "info"))}</span>
+                <span class="muted-meta">· ${esc(a.agent || "agent")}</span>
+              </span>
+              <span class="alert-time num">${esc(prob)} · ${fmtTime(a.updated_at)}</span>
             </div>
             <div class="alert-reason">${esc(a.reason)}</div>
-            <div class="badges">${badges}${fbBadge}</div>
+            <div class="alert-meta">${esc(tags.join(" · "))}</div>
           </button>
         </li>
       `;
@@ -2060,9 +1687,7 @@
 
     let sessionData = null;
     if (alert.session_key && !alert.session_key.startsWith("tamper:")) {
-      try {
-        sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key));
-      } catch (_) {}
+      try { sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key)); } catch (_) {}
     }
     renderInspector(alert, sessionData);
     if (fromUserClick) openMobileDrawer();
@@ -2070,83 +1695,124 @@
 
   function renderInspector(a, sess) {
     const el = document.getElementById("inspector");
+    const tone = sevTone(a.severity);
+
     const lensScores = (a.guardian && a.guardian.lens_scores) ? Object.entries(a.guardian.lens_scores) : [];
     const lensHtml = lensScores.length ? lensScores.map(([name, sc]) => {
       const pct = Math.max(0, Math.min(100, Math.round(sc * 100)));
-      const cls = pct >= 80 ? "crit" : (pct >= 45 ? "high" : "ok");
+      const barCls = pct >= 80 ? "crit" : (pct >= 45 ? "warn" : "");
       return `
-        <div class="lens-card">
+        <div class="lens-row">
           <div class="lens-head"><span>${esc(name)}</span><span class="num">${pct}%</span></div>
-          <div class="bar-track" role="progressbar" aria-label="${esc(name)} calibrated probability" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
-            <div class="bar-fill ${cls}" style="width:${pct}%"></div>
+          <div class="bar-track" role="progressbar" aria-label="${esc(name)} score" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+            <div class="bar-fill ${barCls}" style="width:${pct}%"></div>
           </div>
         </div>
       `;
-    }).join("") : `<div class="status-note">Deterministic rule or tamper floor (no Guardian lens required).</div>`;
+    }).join("") : `<div class="status-note">Deterministic rule or tamper check (no Guardian call required).</div>`;
 
     const disagreeBanner = a.triage_disagreement ? `
-      <div class="inspector-banner" role="alert">
-        L1 / L2 Disagreement Blocked — Sandboxed L2 triage attempted to mark a high-confidence hit benign. Nightjar preserved the locked severity floor (${esc(a.severity_floor.toUpperCase())}) and automatically escalated to L3 Wonder.
+      <div class="callout-danger" role="alert">
+        L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${esc((a.severity_floor || "").toUpperCase())}) preserved and escalated to L3 Wonder.
       </div>
     ` : "";
 
     const intentText = (sess && sess.trusted_intent) || a.trusted_intent;
     const intentHtml = intentText ? `
-      <div class="intent-box">
-        <div class="eyebrow-label">Pinned Trusted User Intent (Redacted)</div>
-        <div>${highlightRedacted(intentText)}</div>
+      <div class="intent-quote">
+        <span class="eyebrow">Pinned trusted user intent</span>
+        <span>${highlightRedacted(intentText)}</span>
       </div>
     ` : "";
 
-    const renderTriageCard = (title, rep, isL3) => {
+    const renderTriage = (title, rep) => {
       if (!rep) return "";
       const actions = (rep.recommended_actions || []).map(x => `<li>${esc(x)}</li>`).join("");
-      const dispCls = rep.triage_disposition === "true_positive" ? "crit" : (rep.triage_disposition === "likely_benign" ? "ok" : "warn");
+      const dispTone = rep.triage_disposition === "true_positive" ? "danger" : (rep.triage_disposition === "likely_benign" ? "ok" : "warn");
       return `
-        <div class="triage-box ${isL3 ? "l3" : ""}">
-          <h4>
-            <span>${esc(title)} · <span class="triage-model">${esc(rep.model || "")}</span></span>
-            <span class="badge ${dispCls}">${esc(rep.triage_disposition)}</span>
-          </h4>
-          <p><strong>Summary:</strong> ${esc(rep.summary)}</p>
+        <div class="triage-col">
+          <div class="row-between">
+            <h4 class="subsection-title">${esc(title)} <span class="eyebrow mono">${esc(rep.model || "")}</span></h4>
+            <span class="status-inline ${dispTone}"><span class="dot ${dispTone}" aria-hidden="true"></span>${esc(rep.triage_disposition)}</span>
+          </div>
+          <p>${esc(rep.summary)}</p>
           <p>${esc(rep.attack_narrative)}</p>
-          ${actions ? `<div class="subsection-title">Recommended Actions</div><ul>${actions}</ul>` : ""}
+          ${actions ? `<ul>${actions}</ul>` : ""}
         </div>
       `;
     };
 
-    const triageHtml = (a.l2_triage || a.l3_triage) ? `
-      <div class="card stack-3">
-        <h3 class="section-title">Sandboxed Triage Dossier (URLs &amp; HTML Stripped)</h3>
-        <div class="triage-grid">
-          ${renderTriageCard("L2 Triage (Muse Ember)", a.l2_triage, false)}
-          ${renderTriageCard("L3 Escalation (Muse Wonder)", a.l3_triage, true)}
+    const triageSection = (a.l2_triage || a.l3_triage) ? `
+      <hr class="divider">
+      <div class="stack-3">
+        <h3 class="eyebrow">Sandboxed Triage Dossier</h3>
+        <div class="triage-cols">
+          ${renderTriage("L2 Triage", a.l2_triage)}
+          ${renderTriage("L3 Escalation", a.l3_triage)}
         </div>
       </div>
     ` : "";
 
-    const tl = (sess && sess.timeline) || [];
-    const tlHtml = tl.length ? `
-      <div class="card stack-3">
-        <div class="row-between">
-          <h3 class="section-title">Redacted Session Tree Timeline (<span class="num">${tl.length}</span> events)</h3>
-          <div class="badges">
-            <span class="badge accent num">${(sess && sess.redacted_secrets) || 0} secrets aliased</span>
-            <span class="badge num">${(sess && sess.estimated_tokens) || 0} est. tokens</span>
-          </div>
+    const inv = state.investigations[a.alert_id] || null;
+    const apiCfg = state.overview && state.overview.agent_api_configured;
+    const apiMode = (state.overview && state.overview.agent_api_mode) || "unconfigured";
+    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
+
+    const invResultHtml = inv ? `
+      <div class="intel-box">
+        <div class="meta-line mono num">
+          <span>${esc(inv.model || "perplexity-agent")}</span>
+          <span>·</span>
+          <span>effort: ${esc(inv.effort || "low")}</span>
+          <span>·</span>
+          <span>${inv.input_tokens || 0} in / ${inv.output_tokens || 0} out tok</span>
+          ${inv.total_cost_usd ? `<span>· $${Number(inv.total_cost_usd).toFixed(5)}</span>` : ""}
         </div>
+        <div class="intel-answer">${esc(inv.answer || "")}</div>
+        ${(inv.citations && inv.citations.length) ? `
+          <div class="row-3">
+            ${inv.citations.filter(c => safeUrl(c.url)).map(c => `<a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" class="source-link">${esc(c.title || c.url)} ↗</a>`).join("")}
+          </div>
+        ` : ""}
+      </div>
+    ` : "";
+
+    const invSection = `
+      <hr class="divider">
+      <div class="stack-3">
+        <div class="row-between">
+          <h3 class="eyebrow">Web-Grounded Investigation (Perplexity Agent API)</h3>
+          <span class="eyebrow mono">${apiMode === "live" ? "live api" : (apiMode === "demo-emulator" ? "demo mode" : "key needed")}</span>
+        </div>
+        ${apiCfg ? `
+          <div class="control-bar">
+            <select id="invEffort" class="input select-effort" aria-label="Investigation effort level">
+              <option value="fast">Fast</option>
+              <option value="low" selected>Low</option>
+              <option value="medium">Medium</option>
+            </select>
+            <input id="invQuestion" class="input grow" aria-label="Investigation question" placeholder="${inv && inv.response_id ? "Ask a follow-up question..." : "Optional focus question (blank = full CVE/IOC check)"}">
+            <button type="button" class="btn btn-sm btn-primary" id="invRunBtn">${inv && inv.response_id ? "Follow Up" : "Investigate"}</button>
+          </div>
+          <div id="invStatus" class="status-note" role="status" aria-live="polite"></div>
+          ${invResultHtml}
+        ` : `<p class="subtitle">Export <code class="mono">PERPLEXITY_API_KEY</code> and restart Nightjar to query live web search over pre-redacted alert context.</p>`}
+      </div>
+    `;
+
+    const tl = (sess && sess.timeline) || [];
+    const tlSection = tl.length ? `
+      <hr class="divider">
+      <details class="disclosure">
+        <summary>Redacted session timeline (<span class="num">${tl.length}</span> events · <span class="num">${(sess && sess.redacted_secrets) || 0}</span> secrets aliased)</summary>
         <div class="timeline">
           ${tl.map(ev => `
             <div class="tl-item">
-              <div class="tl-head">
-                <div class="badges">
-                  <span class="badge accent">${esc(ev.agent)}</span>
-                  <span class="badge">${esc(ev.kind)}</span>
-                  ${ev.numbat_rule_id ? `<span class="badge crit">rule:${esc(ev.numbat_rule_id)}</span>` : ""}
-                  ${ev.mcp_server ? `<span class="badge purple">mcp:${esc(ev.mcp_server)}</span>` : ""}
-                  <span class="tl-target">${highlightRedacted(ev.target || "")}</span>
-                </div>
-                <span class="alert-meta-time num">${fmtTime(ev.ts)} · ${esc(ev.session_key)}</span>
+              <div class="row-between">
+                <span class="meta-line mono">
+                  <strong>${esc(ev.agent)}</strong> · ${esc(ev.kind)} ${ev.numbat_rule_id ? `· rule:${esc(ev.numbat_rule_id)}` : ""} · ${highlightRedacted(ev.target || "")}
+                </span>
+                <span class="alert-time num">${fmtTime(ev.ts)}</span>
               </div>
               ${ev.text ? `<div class="tl-body">${highlightRedacted(ev.text)}</div>` : ""}
               ${ev.tool_input ? `<div class="tl-body">in: ${highlightRedacted(ev.tool_input)}</div>` : ""}
@@ -2154,93 +1820,48 @@
             </div>
           `).join("")}
         </div>
-      </div>
+      </details>
     ` : "";
 
-    const fbList = (a.feedback || []).map(f => `<span class="badge purple">${esc(f.disposition)}${f.note ? ": " + esc(f.note) : ""}</span>`).join("");
-
-    const inv = state.investigations[a.alert_id] || null;
-    const apiCfg = state.overview && state.overview.agent_api_configured;
-    const apiMode = (state.overview && state.overview.agent_api_mode) || "unconfigured";
-    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
-    const invResultHtml = inv ? `
-      <div class="intel-result">
-        <div class="badges">
-          <span class="badge accent">${esc(inv.model || "perplexity-agent")}</span>
-          <span class="badge">effort: ${esc(inv.effort || "low")}</span>
-          <span class="badge num">${inv.input_tokens || 0} in / ${inv.output_tokens || 0} out tok</span>
-          ${inv.total_cost_usd ? `<span class="badge ok num">$${Number(inv.total_cost_usd).toFixed(5)}</span>` : ""}
-          ${inv.redacted_secrets ? `<span class="badge purple num">${inv.redacted_secrets} secrets scrubbed before egress</span>` : ""}
-        </div>
-        <div class="intel-answer">${esc(inv.answer || "")}</div>
-        ${(inv.citations && inv.citations.length) ? `
-          <div class="intel-sources">
-            <div class="eyebrow-label">Verified Web Sources (search_results)</div>
-            <div class="badges">
-              ${inv.citations.filter(c => safeUrl(c.url)).map(c => `<a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" class="badge accent">${esc(c.title || c.url)}</a>`).join("")}
-            </div>
-          </div>
-        ` : ""}
-      </div>
-    ` : "";
-
-    const investigateHtml = `
-      <div class="card stack-3">
-        <div class="row-between">
-          <div>
-            <h3 class="section-title">Web-Grounded Investigation (Perplexity Agent API)</h3>
-            <p class="card-subtitle">POST /v1/agent with live web_search over pre-redacted alert context. Multi-turn follow-ups chain previous_response_id.</p>
-          </div>
-          <span class="badge ${apiCfg ? (apiMode === "live" ? "ok" : "accent") : "warn"}">${apiMode === "live" ? "LIVE API" : (apiMode === "demo-emulator" ? "DEMO EMULATOR" : "KEY NEEDED")}</span>
-        </div>
-        ${apiCfg ? `
-          <div class="control-bar no-border">
-            <select id="invEffort" class="input select-effort" aria-label="Investigation effort level">
-              <option value="fast">Effort: Fast</option>
-              <option value="low" selected>Effort: Low</option>
-              <option value="medium">Effort: Medium</option>
-            </select>
-            <input id="invQuestion" class="input grow" aria-label="Investigation question" placeholder="${inv && inv.response_id ? "Ask a follow-up question (chains previous_response_id)..." : "Optional focus question (blank = full CVE/IOC and remediation check)"}">
-            <button type="button" class="btn btn-primary" id="invRunBtn">${inv && inv.response_id ? "Follow Up" : "Investigate"}</button>
-          </div>
-          <div id="invStatus" class="status-note" role="status" aria-live="polite"></div>
-          ${invResultHtml}
-        ` : `
-          <p class="card-subtitle">Set <code class="mono">PERPLEXITY_API_KEY</code> in your terminal (from <code class="mono">https://console.perplexity.ai</code>) and restart Nightjar to enable live web-grounded alert investigation.</p>
-        `}
-      </div>
-    `;
+    const fbHistory = (a.feedback || []).map(f => `${f.disposition}${f.note ? ` (${f.note})` : ""}`).join(" · ");
 
     el.innerHTML = `
       ${disagreeBanner}
-      <div class="card stack-4">
-        <div class="stack-2">
-          <div class="badges">
-            <span class="badge ${sevClass(a.severity)}">${esc((a.severity || "").toUpperCase())}</span>
-            <span class="badge">verdict: ${esc(a.verdict)}</span>
-            <span class="badge">locked floor: ${esc(a.severity_floor)}</span>
-            ${a.primary_tactic ? `<span class="badge purple">tactic: ${esc(a.primary_tactic)}</span>` : ""}
-            <span class="badge accent">${esc(a.agent)}</span>
-          </div>
-          <h3 class="inspector-reason">${esc(a.reason)}</h3>
-          <div class="inspector-ids num">alert=${esc(a.alert_id)} · session=${esc(a.session_key)}</div>
+      <div class="stack-2">
+        <div class="meta-line">
+          <span class="status-inline ${tone}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(cap(a.severity))}</span>
+          <span>·</span>
+          <span class="mono">${esc(a.agent)}</span>
+          <span>·</span>
+          <span class="mono">floor: ${esc(a.severity_floor)}</span>
+          ${a.primary_tactic ? `<span>·</span><span>${esc(a.primary_tactic)}</span>` : ""}
+          <span>·</span>
+          <span class="mono">${esc(a.verdict)}</span>
         </div>
-        ${intentHtml}
-        <div class="stack-2">
-          <div class="eyebrow-label">Per-Lens Guardian Calibrated Scores</div>
-          <div class="lens-grid">${lensHtml}</div>
-        </div>
-        <div class="control-bar">
-          <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Optional tuning note or path to ignore (feeds Mode 4 calibration)">
-          <button type="button" class="btn btn-danger" data-disp="confirmed_tp">Confirm True Positive</button>
-          <button type="button" class="btn btn-success" data-disp="false_positive">Dismiss False Positive</button>
-          <button type="button" class="btn btn-secondary" data-disp="ignore_path">Add IgnorePath</button>
-        </div>
-        ${fbList ? `<div class="badges"><span class="eyebrow-label">History</span>${fbList}</div>` : ""}
+        <h3 class="inspector-headline">${esc(a.reason)}</h3>
+        <div class="meta-line mono num">${esc(a.alert_id)} · ${esc(a.session_key)}</div>
       </div>
-      ${triageHtml}
-      ${investigateHtml}
-      ${tlHtml}
+
+      ${intentHtml}
+
+      <div class="stack-3">
+        <div class="eyebrow">Guardian Lens Probabilities</div>
+        <div class="lens-list">${lensHtml}</div>
+      </div>
+
+      <div class="stack-2">
+        <div class="control-bar">
+          <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Tuning note or path to ignore...">
+          <button type="button" class="btn btn-sm btn-danger-text" data-disp="confirmed_tp">Confirm TP</button>
+          <button type="button" class="btn btn-sm" data-disp="false_positive">Dismiss FP</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-disp="ignore_path">Ignore Path</button>
+        </div>
+        ${fbHistory ? `<div class="eyebrow">Dispositions: ${esc(fbHistory)}</div>` : ""}
+      </div>
+
+      ${triageSection}
+      ${invSection}
+      ${tlSection}
     `;
 
     const invBtn = document.getElementById("invRunBtn");
@@ -2251,9 +1872,8 @@
         const stEl = document.getElementById("invStatus");
         const prev = state.investigations[a.alert_id];
         invBtn.disabled = true;
-        invBtn.setAttribute("aria-busy", "true");
         stEl.className = "status-note";
-        stEl.textContent = "Querying Perplexity Agent API (/v1/agent) with web_search...";
+        stEl.textContent = "Querying Perplexity Agent API...";
         try {
           const res = await api("/api/alerts/" + encodeURIComponent(a.alert_id) + "/investigate", {
             method: "POST",
@@ -2269,10 +1889,8 @@
         } catch (e) {
           stEl.className = "status-note error";
           stEl.textContent = "Investigation failed: " + e.message;
-          showToast("Investigation failed: " + e.message, "error");
         } finally {
           invBtn.disabled = false;
-          invBtn.removeAttribute("aria-busy");
         }
       });
     }
@@ -2288,11 +1906,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               disposition: disp,
-              note: note,
+              note,
               ignore_path: disp === "ignore_path" ? note : ""
             })
           });
-          showToast("Saved owner disposition (" + disp + ").", "ok");
+          showToast("Saved disposition: " + disp, "ok");
           await refreshCore();
           await selectAlert(a.alert_id, false);
         } catch (e) {
@@ -2304,70 +1922,69 @@
     });
   }
 
-  /* ── Tab 2: 4 Modes & Mode 1 Gate ── */
+  /* ── Tab 2: 4 Modes & Gate ── */
   async function loadModes() {
     try {
       state.modes = await api("/api/modes");
       renderModes();
     } catch (e) {
-      document.getElementById("modesGrid").innerHTML = `
-        <div class="card col-24 state-error">
-          <div class="state-title">Failed to load mode telemetry</div>
-          <div class="state-desc">${esc(e.message)}</div>
-          <button type="button" class="btn btn-sm btn-secondary" id="retryModesBtn">Retry</button>
-        </div>
-      `;
-      const rb = document.getElementById("retryModesBtn");
-      if (rb) rb.addEventListener("click", loadModes);
+      document.getElementById("modesGrid").innerHTML = `<div class="surface surface-pad col-24 state-error"><div class="state-title">Failed to load modes</div><div class="state-desc">${esc(e.message)}</div></div>`;
     }
   }
 
   function renderModes() {
     const m = state.modes;
     if (!m) return;
-    const m1 = m.mode1_gate || {};
-    const m2 = m.mode2_alert_triage || {};
-    const m3 = m.mode3_session_audit || {};
-    const m4 = m.mode4_canary_tuning || {};
-    const pb = m.privacy_and_budget || {};
+    const m1 = m.mode1_gate || {}, m2 = m.mode2_alert_triage || {}, m3 = m.mode3_session_audit || {}, m4 = m.mode4_canary_tuning || {}, pb = m.privacy_and_budget || {};
     const lensStr = Object.entries(m3.lens_counts || {}).map(([k, v]) => `${k} (${v})`).join(", ") || "ready";
 
     document.getElementById("modesGrid").innerHTML = `
-      <div class="card mode-card half">
-        <h3><span>Mode 1 · Pre-Read / Pre-Action Gate</span><span class="badge ok">ACTIVE</span></h3>
+      <div class="surface surface-pad half stack-3">
+        <div class="row-between">
+          <h3 class="subsection-title">Mode 1 · Pre-Action Gate</h3>
+          <span class="status-inline ok"><span class="dot ok" aria-hidden="true"></span>Active</span>
+        </div>
         <div>
-          <div class="kv"><span class="kv-k">Synchronous hook command</span><span class="kv-v">nightjar gate</span></div>
-          <div class="kv"><span class="kv-k">Live web grounding</span><span class="kv-v">${m1.web_grounding ? "Enabled" : "On demand"}</span></div>
-          <div class="kv"><span class="kv-k">Multimodal screenshot limit</span><span class="kv-v">Up to ${m1.max_images || 8} images</span></div>
-          <div class="kv"><span class="kv-k">Fail-safe on API timeout</span><span class="kv-v">ask (human review)</span></div>
+          <div class="kv"><span class="kv-k">Hook command</span><span class="kv-v">nightjar gate</span></div>
+          <div class="kv"><span class="kv-k">Web grounding</span><span class="kv-v">${m1.web_grounding ? "Enabled" : "On demand"}</span></div>
+          <div class="kv"><span class="kv-k">Screenshot limit</span><span class="kv-v">${m1.max_images || 8} images</span></div>
+          <div class="kv"><span class="kv-k">Timeout fail-safe</span><span class="kv-v">ask (human review)</span></div>
         </div>
       </div>
-      <div class="card mode-card half">
-        <h3><span>Mode 2 · Numbat Alert Triage</span><span class="badge accent">CALIBRATED</span></h3>
+      <div class="surface surface-pad half stack-3">
+        <div class="row-between">
+          <h3 class="subsection-title">Mode 2 · Alert Triage</h3>
+          <span class="eyebrow">Calibrated</span>
+        </div>
         <div>
-          <div class="kv"><span class="kv-k">Numbat built-in CEL rules</span><span class="kv-v">${m2.numbat_builtin_rules || 51}</span></div>
-          <div class="kv"><span class="kv-k">Custom YAML rule packs</span><span class="kv-v">${esc((m2.custom_yaml_rules || []).join(", ") || "none")}</span></div>
-          <div class="kv"><span class="kv-k">Findings reviewed by Mode 2</span><span class="kv-v">${m2.reviewed || 0}</span></div>
-          <div class="kv"><span class="kv-k">Routine noise suppressed (CLOSE)</span><span class="kv-v">${m2.suppressed_fp || 0}</span></div>
+          <div class="kv"><span class="kv-k">Numbat built-in CEL rules</span><span class="kv-v num">${m2.numbat_builtin_rules || 51}</span></div>
+          <div class="kv"><span class="kv-k">Custom YAML packs</span><span class="kv-v">${esc((m2.custom_yaml_rules || []).join(", ") || "none")}</span></div>
+          <div class="kv"><span class="kv-k">Findings reviewed</span><span class="kv-v num">${m2.reviewed || 0}</span></div>
+          <div class="kv"><span class="kv-k">Noise suppressed</span><span class="kv-v num">${m2.suppressed_fp || 0}</span></div>
         </div>
       </div>
-      <div class="card mode-card half">
-        <h3><span>Mode 3 · Liberal Session &amp; Diff Audit</span><span class="badge ok">${m3.liberal_all_sessions ? "ALL SESSIONS" : "FLAGGED"}</span></h3>
+      <div class="surface surface-pad half stack-3">
+        <div class="row-between">
+          <h3 class="subsection-title">Mode 3 · Session &amp; Diff Audit</h3>
+          <span class="eyebrow">${m3.liberal_all_sessions ? "All sessions" : "Flagged only"}</span>
+        </div>
         <div>
-          <div class="kv"><span class="kv-k">Target sliding window</span><span class="kv-v">~${m3.window_target_tokens || 8000} tokens</span></div>
-          <div class="kv"><span class="kv-k">Sessions scored / total</span><span class="kv-v">${m3.sessions_scored || 0} / ${m3.sessions_total || 0}</span></div>
-          <div class="kv"><span class="kv-k">Cached slices (zero re-bill)</span><span class="kv-v">${m3.cache_entries || 0}</span></div>
-          <div class="kv"><span class="kv-k">ZDR Batch API guard</span><span class="kv-v">${m3.batch_blocked_by_zdr ? "ZDR active (batch blocked)" : "Pre-redacted batch ready"}</span></div>
+          <div class="kv"><span class="kv-k">Sliding window</span><span class="kv-v num">~${m3.window_target_tokens || 8000} tokens</span></div>
+          <div class="kv"><span class="kv-k">Sessions scored</span><span class="kv-v num">${m3.sessions_scored || 0} / ${m3.sessions_total || 0}</span></div>
+          <div class="kv"><span class="kv-k">Cached slices</span><span class="kv-v num">${m3.cache_entries || 0}</span></div>
           <div class="kv"><span class="kv-k">Lenses observed</span><span class="kv-v">${esc(lensStr)}</span></div>
         </div>
       </div>
-      <div class="card mode-card half">
-        <h3><span>Mode 4 · Gleaner Rule &amp; Canary Loop</span><span class="badge purple">HUMAN APPROVED</span></h3>
+      <div class="surface surface-pad half stack-3">
+        <div class="row-between">
+          <h3 class="subsection-title">Mode 4 · Rule &amp; Canary Loop</h3>
+          <span class="eyebrow">Human approved</span>
+        </div>
         <div>
-          <div class="kv"><span class="kv-k">Owner dispositions logged</span><span class="kv-v">${m4.human_feedback_count || 0}</span></div>
+          <div class="kv"><span class="kv-k">Owner dispositions</span><span class="kv-v num">${m4.human_feedback_count || 0}</span></div>
           <div class="kv"><span class="kv-k">Canary replay target</span><span class="kv-v">${esc(m4.canary_target || "open-prs")}</span></div>
-          <div class="kv"><span class="kv-k">Daily budget circuit breaker</span><span class="kv-v">$${((pb.budget && pb.budget.MaxUSDPerDay) || 2).toFixed(2)} / day</span></div>
-          <div class="kv"><span class="kv-k">IgnorePaths exclusions</span><span class="kv-v">${(pb.ignore_paths || []).length} configured</span></div>
+          <div class="kv"><span class="kv-k">Daily budget cap</span><span class="kv-v num">$${((pb.budget && pb.budget.MaxUSDPerDay) || 2).toFixed(2)} / day</span></div>
+          <div class="kv"><span class="kv-k">IgnorePaths rules</span><span class="kv-v num">${(pb.ignore_paths || []).length}</span></div>
         </div>
       </div>
     `;
@@ -2380,20 +1997,17 @@
           <thead>
             <tr>
               <th scope="col">Decision</th>
-              <th scope="col">Agent &amp; Target</th>
+              <th scope="col">Agent &amp; target</th>
               <th scope="col" class="num-col">Prob</th>
               <th scope="col">Reason</th>
             </tr>
           </thead>
           <tbody>
             ${evs.map(g => {
-              const cls = g.decision === "block" ? "crit" : (g.decision === "ask" ? "warn" : "ok");
+              const t = g.decision === "block" ? "danger" : (g.decision === "ask" ? "warn" : "ok");
               return `<tr>
-                <td><span class="badge ${cls}">${esc((g.decision || "").toUpperCase())}</span></td>
-                <td>
-                  <div class="mono">${esc(g.agent)}</div>
-                  <div class="cell-sub">${esc(g.target || g.action_summary)}</div>
-                </td>
+                <td><span class="status-inline ${t}"><span class="dot ${t}" aria-hidden="true"></span>${esc(cap(g.decision))}</span></td>
+                <td class="col-target"><div class="mono">${esc(g.agent)}</div><div class="cell-sub mono">${esc(g.target || g.action_summary)}</div></td>
                 <td class="num-col">${Math.round((g.malicious_prob || 0) * 100)}%</td>
                 <td>${esc(g.reason)}</td>
               </tr>`;
@@ -2401,7 +2015,7 @@
           </tbody>
         </table>
       </div>
-    ` : `<div class="state-empty"><div class="state-title">No Mode 1 gate events yet</div><div class="state-desc">Run the interactive sandbox on the left to test synchronous pre-action screening live.</div></div>`;
+    ` : `<div class="state-empty"><div class="state-title">No gate decisions yet</div><div class="state-desc">Run the Mode 1 sandbox to evaluate a tool call live.</div></div>`;
   }
 
   document.getElementById("gateBenignPreset").addEventListener("click", () => {
@@ -2416,7 +2030,6 @@
     const btn = document.getElementById("gateSubmitBtn");
     const out = document.getElementById("gateResult");
     btn.disabled = true;
-    btn.setAttribute("aria-busy", "true");
     try {
       const res = await api("/api/gate/test", {
         method: "POST",
@@ -2431,90 +2044,76 @@
         })
       });
       const d = res.decision || {};
-      const cls = d.action === "block" ? "crit" : (d.action === "ask" ? "warn" : "ok");
-      const boxCls = d.action === "block" ? "is-crit" : (d.action === "ask" ? "is-warn" : "is-ok");
+      const t = d.action === "block" ? "danger" : (d.action === "ask" ? "warn" : "ok");
       out.innerHTML = `
-        <div class="intent-box ${boxCls}">
+        <div class="intent-quote">
           <div class="row-2">
-            <span class="badge ${cls}">${esc((d.action || "ask").toUpperCase())}</span>
-            <span class="badge num">malicious=${Math.round((d.malicious_prob || 0) * 100)}%</span>
+            <span class="status-inline ${t}"><span class="dot ${t}" aria-hidden="true"></span><strong>${esc(cap(d.action || "ask"))}</strong></span>
+            <span class="eyebrow mono num">malicious=${Math.round((d.malicious_prob || 0) * 100)}%</span>
           </div>
-          <div>${esc(d.reason || "")}</div>
+          <span>${esc(d.reason || "")}</span>
         </div>
       `;
       await loadModes();
       await loadOverview();
     } catch (e) {
-      out.innerHTML = `<div class="inspector-banner" role="alert">${esc(e.message)}</div>`;
-      showToast("Gate evaluation failed: " + e.message, "error");
+      out.innerHTML = `<div class="callout-danger" role="alert">${esc(e.message)}</div>`;
     } finally {
       btn.disabled = false;
-      btn.removeAttribute("aria-busy");
     }
   });
 
-  /* ── Tab 3: Agents, Integrity & Sensor Auto-Updater ── */
+  /* ── Tab 3: Agents, Integrity & Auto-Updater ── */
   async function loadAgents() {
     try {
       state.agents = await api("/api/agents");
       renderAgents();
     } catch (e) {
-      document.getElementById("agentGrid").innerHTML = `
-        <div class="col-24 state-error">
-          <div class="state-title">Failed to load agent coverage</div>
-          <div class="state-desc">${esc(e.message)}</div>
-          <button type="button" class="btn btn-sm btn-secondary" id="retryAgentsBtn">Retry</button>
-        </div>
-      `;
-      const rb = document.getElementById("retryAgentsBtn");
-      if (rb) rb.addEventListener("click", loadAgents);
+      document.getElementById("agentGrid").innerHTML = `<div class="col-24 state-error"><div class="state-title">Failed to load agents</div><div class="state-desc">${esc(e.message)}</div></div>`;
     }
   }
 
   function renderAgents() {
     const d = state.agents;
     if (!d) return;
-    document.getElementById("watchedCfgPill").textContent = `${(d.watched_configs || []).length} watched config file(s)`;
+    document.getElementById("watchedCfgText").textContent = `${(d.watched_configs || []).length} watched configs`;
     document.getElementById("agentGrid").innerHTML = (d.agents || []).map(a => `
-      <div class="agent-card agent-item ${a.installed ? "active" : ""}">
+      <div class="agent-cell agent-item">
         <div class="agent-name">
           <span>${esc(a.display_name)}</span>
-          <span class="badge ${a.installed ? "ok" : ""}">${a.installed ? "ACTIVE" : "READY"}</span>
+          <span class="status-inline ${a.installed ? "ok" : ""}">
+            <span class="dot ${a.installed ? "ok" : ""}" aria-hidden="true"></span>
+            <span>${a.installed ? "Active" : "Ready"}</span>
+          </span>
         </div>
         <div class="agent-meta num">${esc(a.category)} · ${a.session_count || 0} session(s)</div>
-        <div class="agent-meta muted">${esc((a.rules_patterns || []).slice(0, 2).join(", "))}</div>
+        <div class="agent-meta">${esc((a.rules_patterns || []).slice(0, 2).join(", "))}</div>
       </div>
     `).join("");
 
     const tEvs = d.tamper_events || [];
     document.getElementById("tamperList").innerHTML = tEvs.length ? `
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Tamper and blind-spot audit log">
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Tamper audit log">
         <table>
           <caption class="sr-only">Sensor and hook tamper audit log</caption>
-          <thead>
-            <tr>
-              <th scope="col">Kind</th>
-              <th scope="col">Target</th>
-              <th scope="col">Detail</th>
-            </tr>
-          </thead>
+          <thead><tr><th scope="col">Kind</th><th scope="col">Target</th><th scope="col">Detail</th></tr></thead>
           <tbody>
             ${tEvs.map(t => `<tr>
-              <td><span class="badge crit">${esc(t.kind)}</span></td>
-              <td class="mono break-all">${esc(t.target)}</td>
+              <td><span class="status-inline danger"><span class="dot danger" aria-hidden="true"></span>${esc(t.kind)}</span></td>
+              <td class="mono">${esc(t.target)}</td>
               <td>${esc(t.detail)}</td>
             </tr>`).join("")}
           </tbody>
         </table>
       </div>
-    ` : `<div class="state-empty"><div class="state-title">Zero tamper events recorded</div><div class="state-desc">All watched agent hook files and NDJSON inode offsets match their SHA-256 baselines.</div></div>`;
+    ` : `<div class="state-empty"><div class="state-title">No tamper events</div><div class="state-desc">All watched agent hook files and NDJSON offsets match their SHA-256 baselines.</div></div>`;
 
     const ign = d.ignore_paths || [];
     document.getElementById("privacySummary").innerHTML = `
       <div>
-        <div class="kv"><span class="kv-k">Mandatory secret redaction</span><span class="kv-v is-ok">Always On</span></div>
-        <div class="kv"><span class="kv-k">IgnorePaths excluded from wire</span><span class="kv-v">${ign.length ? esc(ign.join(", ")) : "None added yet"}</span></div>
-        <div class="kv"><span class="kv-k">ZDR Batch API Guard</span><span class="kv-v">${d.zdr_mode ? "ZDR On (Batch disabled)" : "Standard (Pre-redacted)"}</span></div>
+        <div class="kv"><span class="kv-k">Secret redaction</span><span class="kv-v">Always on</span></div>
+        <div class="kv"><span class="kv-k">IgnorePaths exclusions</span><span class="kv-v">${ign.length ? esc(ign.join(", ")) : "None"}</span></div>
+        <div class="kv"><span class="kv-k">ZDR batch guard</span><span class="kv-v">${d.zdr_mode ? "ZDR on" : "Pre-redacted"}</span></div>
       </div>
     `;
 
@@ -2523,40 +2122,25 @@
       <div class="table-wrap" tabindex="0" role="region" aria-label="Observed local baseline indicators">
         <table>
           <caption class="sr-only">Observed local novelty baseline indicators</caption>
-          <thead>
-            <tr>
-              <th scope="col">Type</th>
-              <th scope="col">Observed Indicator</th>
-              <th scope="col" class="num-col">Hits</th>
-            </tr>
-          </thead>
+          <thead><tr><th scope="col">Type</th><th scope="col">Indicator</th><th scope="col" class="num-col">Hits</th></tr></thead>
           <tbody>
-            ${inds.slice(0, 14).map(i => `<tr>
-              <td><span class="badge">${esc(i.type)}</span></td>
-              <td class="mono break-all">${esc(i.value)}</td>
+            ${inds.slice(0, 10).map(i => `<tr>
+              <td class="mono">${esc(i.type)}</td>
+              <td class="mono">${esc(i.value)}</td>
               <td class="num-col">${i.count}</td>
             </tr>`).join("")}
           </tbody>
         </table>
       </div>
-    ` : `<div class="state-empty"><div class="state-title">No local indicators recorded yet</div><div class="state-desc">Domains, MCP tools, and file targets observed during sessions appear here.</div></div>`;
+    ` : `<div class="state-empty"><div class="state-title">No baseline indicators yet</div><div class="state-desc">Domains, MCP tools, and file targets appear as sessions run.</div></div>`;
   }
 
-  /* ── Sensor & Toolchain Auto-Updater (Numbat + Gleaner) ── */
   async function loadUpdates() {
     try {
       state.updates = await api("/api/updates");
       renderUpdates();
     } catch (e) {
-      document.getElementById("updaterToolsGrid").innerHTML = `
-        <div class="col-24 state-error">
-          <div class="state-title">Failed to load toolchain updater status</div>
-          <div class="state-desc">${esc(e.message)}</div>
-          <button type="button" class="btn btn-sm btn-secondary" id="retryUpdatesBtn">Retry</button>
-        </div>
-      `;
-      const rb = document.getElementById("retryUpdatesBtn");
-      if (rb) rb.addEventListener("click", loadUpdates);
+      document.getElementById("updaterTableWrap").innerHTML = `<div class="state-error"><div class="state-title">Failed to load update status</div><div class="state-desc">${esc(e.message)}</div></div>`;
     }
   }
 
@@ -2564,206 +2148,182 @@
     const rep = state.updates;
     if (!rep) return;
 
-    const modePill = document.getElementById("updModePill");
-    modePill.textContent = "Mode: " + (rep.mode || "off");
-    modePill.className = "pill num " + (rep.mode === "auto" ? "calm" : (rep.mode === "check" ? "accent" : ""));
-    document.getElementById("updIntervalPill").textContent = rep.interval || "24h";
-
+    document.getElementById("updPolicyText").textContent = `mode: ${rep.mode || "off"} · ${rep.interval || "24h"}`;
     const applyAllBtn = document.getElementById("updApplyAllBtn");
     const avail = rep.updates_available || 0;
-    applyAllBtn.textContent = avail > 0 ? `Apply Updates (${avail})` : "All Up to Date";
+    applyAllBtn.textContent = avail > 0 ? `Apply Updates (${avail})` : "Up to Date";
     applyAllBtn.disabled = avail === 0;
     applyAllBtn.setAttribute("aria-disabled", String(avail === 0));
 
-    const statusBadgeFor = (st) => {
-      switch (st) {
-        case "up_to_date":
-          return { cls: "ok", cardCls: "is-ok", icon: ICONS.check, label: "UP TO DATE" };
-        case "update_available":
-          return { cls: "accent", cardCls: "has-update", icon: ICONS.arrowUp, label: "UPDATE AVAILABLE" };
-        case "not_installed":
-          return { cls: "warn", cardCls: "has-update", icon: ICONS.arrowUp, label: "NOT INSTALLED" };
-        case "error":
-          return { cls: "crit", cardCls: "is-err", icon: ICONS.alert, label: "CHECK ERROR" };
-        default:
-          return { cls: "", cardCls: "", icon: "", label: "NOT CHECKED" };
-      }
+    const tools = rep.tools || [];
+    const statusInfo = (st) => {
+      if (st === "up_to_date") return { tone: "ok", label: "Up to date" };
+      if (st === "update_available") return { tone: "info", label: "Update ready" };
+      if (st === "not_installed") return { tone: "warn", label: "Not installed" };
+      if (st === "error") return { tone: "danger", label: "Check error" };
+      return { tone: "", label: "Unchecked" };
     };
 
-    const tools = rep.tools || [];
-    document.getElementById("updaterToolsGrid").innerHTML = tools.length ? tools.map(t => {
-      const sb = statusBadgeFor(t.status);
-      const displayName = t.tool === "numbat" ? "Numbat Sensor CLI" : "Gleaner Batch CLI";
-      const canApply = t.update_available && !t.error;
-      const shaShort = shortSha(t.latest_sha256);
-      return `
-        <div class="updater-tool-card half ${sb.cardCls}">
-          <div class="row-between">
-            <div>
-              <h3 class="subsection-title">${esc(displayName)}</h3>
-              <div class="agent-meta muted">${esc(t.repo || "")}</div>
-            </div>
-            <span class="badge ${sb.cls}">${sb.icon}<span>${sb.label}</span></span>
-          </div>
-          <div>
-            <div class="kv"><span class="kv-k">Distribution channel</span><span class="kv-v">${esc(t.channel || "--")}</span></div>
-            <div class="kv"><span class="kv-k">Installed version</span><span class="kv-v">${esc(t.installed_version || "Not installed")}</span></div>
-            <div class="kv"><span class="kv-k">Latest verified</span><span class="kv-v">${esc(t.latest_version || "--")}</span></div>
-            <div class="kv">
-              <span class="kv-k">SHA-256 / pinned rev</span>
-              <span class="kv-v row-2">
-                <span title="${esc(t.latest_sha256 || "")}">${esc(shaShort)}</span>
-                ${t.latest_sha256 ? `<button type="button" class="btn btn-sm btn-ghost copy-sha-btn" data-sha="${esc(t.latest_sha256)}" aria-label="Copy full SHA for ${esc(t.tool)}">Copy</button>` : ""}
-              </span>
-            </div>
-            <div class="kv"><span class="kv-k">Last checked</span><span class="kv-v">${fmtTime(t.checked_at)}</span></div>
-          </div>
-          ${t.error ? `<div class="updater-callout error" role="alert">${esc(t.error)}</div>` : (t.notes ? `<div class="updater-callout">${esc(t.notes)}</div>` : "")}
-          <div class="row-between">
-            <span class="agent-meta muted">${esc(t.installed_path || ("Target: " + (rep.install_dir || "~/.nightjar/bin")))}</span>
-            <button type="button" class="btn btn-sm ${canApply ? "btn-primary" : "btn-secondary"} upd-one-btn" data-tool="${esc(t.tool)}" ${canApply ? "" : "disabled aria-disabled=\"true\""}>
-              ${t.installed ? ("Update " + esc(t.tool)) : ("Install " + esc(t.tool))}
-            </button>
-          </div>
-        </div>
-      `;
-    }).join("") : `<div class="col-24 state-empty"><div class="state-title">Auto-updater disabled</div><div class="state-desc">Start Nightjar with --auto-update=check or --auto-update=auto to track Numbat and Gleaner releases.</div></div>`;
-
-    document.querySelectorAll(".copy-sha-btn").forEach(btn => {
-      btn.addEventListener("click", async () => {
-        try {
-          if (navigator.clipboard) await navigator.clipboard.writeText(btn.dataset.sha);
-          showToast("Copied verified SHA (" + shortSha(btn.dataset.sha) + ") to clipboard.", "ok");
-        } catch (_) {
-          showToast("SHA: " + btn.dataset.sha, "ok");
-        }
-      });
-    });
-
-    document.querySelectorAll(".upd-one-btn").forEach(btn => {
-      btn.addEventListener("click", () => runUpdaterApply(btn.dataset.tool));
-    });
-
-    const hist = rep.history || [];
-    const histHtml = hist.length ? `
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Toolchain update audit history">
+    document.getElementById("updaterTableWrap").innerHTML = tools.length ? `
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Sensor and toolchain versions">
         <table>
-          <caption class="sr-only">Verified Numbat and Gleaner update audit history</caption>
+          <caption class="sr-only">Numbat and Gleaner installed and latest verified versions</caption>
           <thead>
             <tr>
-              <th scope="col">Time</th>
               <th scope="col">Tool</th>
-              <th scope="col">Version Transition</th>
+              <th scope="col">Version</th>
+              <th scope="col">Verified SHA</th>
               <th scope="col">Status</th>
-              <th scope="col">Verified SHA / Detail</th>
+              <th scope="col" class="num-col">Action</th>
             </tr>
           </thead>
           <tbody>
-            ${hist.map(h => {
-              const cls = h.status === "updated" ? "ok" : (h.status === "failed" ? "crit" : "accent");
+            ${tools.map(t => {
+              const si = statusInfo(t.status);
+              const name = t.tool === "numbat" ? "Numbat" : "Gleaner";
+              const canApply = t.update_available && !t.error;
+              const verText = t.update_available
+                ? `${esc(t.installed_version || "none")} → ${esc(t.latest_version || "--")}`
+                : esc(t.installed_version || t.latest_version || "--");
               return `<tr>
-                <td class="num-col">${fmtTime(h.created_at)}</td>
-                <td class="mono">${esc(h.tool)}</td>
-                <td class="mono num">${esc(h.from_version || "none")} → ${esc(h.to_version || "--")}</td>
-                <td><span class="badge ${cls}">${esc((h.status || "").toUpperCase())}</span></td>
                 <td>
-                  <div class="mono num">${esc(shortSha(h.sha256))}</div>
-                  <div class="cell-sub">${esc(h.message)}</div>
+                  <div><strong>${name}</strong> <span class="eyebrow mono">${esc(t.channel || "")}</span></div>
+                  <div class="cell-sub mono">${esc(t.repo || "")}${t.error ? " · " + esc(t.error) : ""}</div>
+                </td>
+                <td class="mono num">${verText}</td>
+                <td class="mono num">
+                  <span>${esc(shortSha(t.latest_sha256))}</span>
+                  ${t.latest_sha256 ? `<button type="button" class="btn btn-sm btn-ghost copy-sha-btn" data-sha="${esc(t.latest_sha256)}" aria-label="Copy SHA for ${esc(t.tool)}">Copy</button>` : ""}
+                </td>
+                <td><span class="status-inline ${si.tone}"><span class="dot ${si.tone}" aria-hidden="true"></span>${si.label}</span></td>
+                <td class="num-col">
+                  <button type="button" class="btn btn-sm ${canApply ? "btn-primary" : ""} upd-one-btn" data-tool="${esc(t.tool)}" ${canApply ? "" : "disabled aria-disabled=\"true\""}>
+                    ${t.installed ? "Update" : "Install"}
+                  </button>
                 </td>
               </tr>`;
             }).join("")}
           </tbody>
         </table>
       </div>
-    ` : `<div class="status-note">No update installs recorded in SQLite yet.</div>`;
+    ` : `<div class="state-empty"><div class="state-title">Auto-updater disabled</div><div class="state-desc">Start Nightjar with --auto-update=check or --auto-update=auto.</div></div>`;
+
+    document.querySelectorAll(".copy-sha-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try { if (navigator.clipboard) await navigator.clipboard.writeText(btn.dataset.sha); } catch (_) {}
+        showToast("Copied SHA " + shortSha(btn.dataset.sha), "ok");
+      });
+    });
+    document.querySelectorAll(".upd-one-btn").forEach(btn => {
+      btn.addEventListener("click", () => runUpdaterApply(btn.dataset.tool));
+    });
+
+    const hist = rep.history || [];
+    const histHtml = hist.length ? `
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Update audit history">
+        <table>
+          <caption class="sr-only">Verified Numbat and Gleaner update audit history</caption>
+          <thead>
+            <tr>
+              <th scope="col">Time</th>
+              <th scope="col">Tool</th>
+              <th scope="col">Transition</th>
+              <th scope="col">Status</th>
+              <th scope="col">Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${hist.map(h => {
+              const t = h.status === "updated" ? "ok" : (h.status === "failed" ? "danger" : "info");
+              return `<tr>
+                <td class="mono num">${fmtTime(h.created_at)}</td>
+                <td class="mono">${esc(h.tool)}</td>
+                <td class="mono num">${esc(h.from_version || "none")} → ${esc(h.to_version || "--")}</td>
+                <td><span class="status-inline ${t}"><span class="dot ${t}" aria-hidden="true"></span>${esc(cap(h.status))}</span></td>
+                <td><div class="mono num">${esc(shortSha(h.sha256))}</div><div class="cell-sub">${esc(h.message)}</div></td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : `<div class="status-note">No installs recorded yet.</div>`;
 
     document.getElementById("updaterFooter").innerHTML = `
-      <div class="row-between">
-        <div class="badges">
-          <span class="badge badge-wrap">dir: ${esc(rep.install_dir || "~/.nightjar/bin")}</span>
-          <span class="badge ${rep.refresh_numbat_hooks ? "ok" : ""}">hook refresh: ${rep.refresh_numbat_hooks ? "ON" : "OPT-IN"}</span>
-          <span class="badge num">checked: ${fmtTime(rep.checked_at)}</span>
-        </div>
+      <div class="meta-line mono num">
+        <span>dir: ${esc(rep.install_dir || "~/.nightjar/bin")}</span>
+        <span>·</span>
+        <span>checked: ${fmtTime(rep.checked_at)}</span>
       </div>
       <details class="disclosure" ${hist.length > 0 ? "open" : ""}>
-        <summary>Recent Update Audit History (<span class="num">${hist.length}</span>)</summary>
+        <summary>Update audit history (<span class="num">${hist.length}</span>)</summary>
         ${histHtml}
       </details>
     `;
   }
 
+  let updOpSeq = 0;
+
   async function runUpdaterCheck() {
-    const card = document.getElementById("updaterCard");
+    const seq = ++updOpSeq;
     const btn = document.getElementById("updCheckBtn");
     const msg = document.getElementById("updStatusMsg");
     btn.disabled = true;
-    card.setAttribute("aria-busy", "true");
     msg.className = "status-note";
-    msg.textContent = "Checking upstream Numbat and Gleaner release metadata...";
+    msg.textContent = "Checking upstream releases...";
     try {
       const res = await api("/api/updates/check", { method: "POST" });
+      if (seq !== updOpSeq) return;
       state.updates = res.report;
       renderUpdates();
       await loadOverview();
-      if (res.error) {
-        msg.className = "status-note error";
-        msg.textContent = "Check completed with warning: " + res.error;
-      } else {
-        const n = (res.report && res.report.updates_available) || 0;
-        msg.className = "status-note ok";
-        msg.textContent = n > 0 ? `${n} verified update(s) ready to install.` : "Numbat and Gleaner are both up to date.";
-      }
+      if (seq !== updOpSeq) return;
+      const n = (res.report && res.report.updates_available) || 0;
+      msg.className = "status-note ok";
+      msg.textContent = n > 0 ? `${n} verified update(s) ready.` : "All tools up to date.";
     } catch (e) {
+      if (seq !== updOpSeq) return;
       msg.className = "status-note error";
-      msg.textContent = "Update check failed: " + e.message;
-      showToast("Update check failed: " + e.message, "error");
+      msg.textContent = "Check failed: " + e.message;
     } finally {
       btn.disabled = false;
-      card.removeAttribute("aria-busy");
     }
   }
 
   async function runUpdaterApply(tool) {
-    const card = document.getElementById("updaterCard");
+    const seq = ++updOpSeq;
     const checkBtn = document.getElementById("updCheckBtn");
     const allBtn = document.getElementById("updApplyAllBtn");
     const msg = document.getElementById("updStatusMsg");
     const refreshHooks = document.getElementById("updRefreshHooks").checked;
-
     checkBtn.disabled = true;
     allBtn.disabled = true;
-    card.setAttribute("aria-busy", "true");
     msg.className = "status-note";
-    msg.textContent = `Downloading, verifying SHA-256 checksums, and smoke-testing ${tool === "all" ? "Numbat and Gleaner" : tool}...`;
+    msg.textContent = "Verifying SHA-256 and swapping binaries...";
     try {
       const res = await api("/api/updates/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tool: tool, refresh_hooks: refreshHooks })
+        body: JSON.stringify({ tool, refresh_hooks: refreshHooks })
       });
+      if (seq !== updOpSeq) return;
       if (res.summary && res.summary.report) {
         state.updates = res.summary.report;
         renderUpdates();
       }
       await loadOverview();
       await loadAgents();
-      if (res.error) {
-        msg.className = "status-note error";
-        msg.textContent = "Update finished with errors: " + res.error;
-        showToast("Update error: " + res.error, "error");
-      } else {
-        const applied = ((res.summary && res.summary.results) || []).filter(r => r.status === "updated").length;
-        msg.className = "status-note ok";
-        msg.textContent = applied > 0 ? `Verified SHA-256 and updated ${applied} tool(s) atomically.` : "Tools already up to date.";
-        showToast(msg.textContent, "ok");
-      }
+      if (seq !== updOpSeq) return;
+      const applied = ((res.summary && res.summary.results) || []).filter(r => r.status === "updated").length;
+      msg.className = "status-note ok";
+      msg.textContent = applied > 0 ? `Verified SHA-256 and updated ${applied} tool(s).` : "Tools already current.";
+      showToast(msg.textContent, "ok");
     } catch (e) {
+      if (seq !== updOpSeq) return;
       msg.className = "status-note error";
-      msg.textContent = "Update apply failed: " + e.message;
+      msg.textContent = "Update failed: " + e.message;
       showToast("Update failed: " + e.message, "error");
     } finally {
       checkBtn.disabled = false;
-      card.removeAttribute("aria-busy");
       renderUpdates();
     }
   }
@@ -2771,46 +2331,39 @@
   document.getElementById("updCheckBtn").addEventListener("click", runUpdaterCheck);
   document.getElementById("updApplyAllBtn").addEventListener("click", () => runUpdaterApply("all"));
 
-  /* ── Tab 4: Purple-Team Proof ── */
+  /* ── Tab 4: Verification (Purple-Team Proof) ── */
   async function loadPurple() {
     try {
       state.purple = await api("/api/purple");
       renderPurple();
     } catch (e) {
-      document.getElementById("purpleContent").innerHTML = `
-        <div class="state-error">
-          <div class="state-title">Failed to load purple-team scorecard</div>
-          <div class="state-desc">${esc(e.message)}</div>
-          <button type="button" class="btn btn-sm btn-secondary" id="retryPurpleBtn">Retry</button>
-        </div>
-      `;
-      const rb = document.getElementById("retryPurpleBtn");
-      if (rb) rb.addEventListener("click", loadPurple);
+      document.getElementById("purpleContent").innerHTML = `<div class="state-error"><div class="state-title">Failed to load verification</div><div class="state-desc">${esc(e.message)}</div></div>`;
     }
   }
 
   function renderPurple() {
     const el = document.getElementById("purpleContent");
     if (!state.purple || !state.purple.has_run) {
-      el.innerHTML = `<div class="state-empty"><div class="state-title">Ready for verification</div><div class="state-desc">Click "Run All 5 Suites Now" to verify redaction, severity floors, evasion resistance, and budget breakers offline in under a second.</div></div>`;
+      el.innerHTML = `<div class="state-empty"><div class="state-title">Ready to verify</div><div class="state-desc">Run all five offline purple-team suites in under a second.</div></div>`;
       return;
     }
     const sc = state.purple.scorecard;
     el.innerHTML = `
-      <div class="row-2">
-        <span class="pill ${sc.passed ? "calm" : "danger"}">${sc.passed ? "ALL 5 SUITES PASSED" : "FAILURES DETECTED"}</span>
-        <span class="alert-meta-time num">Last verified: ${fmtTime(sc.generated_at)}</span>
+      <div class="meta-line">
+        <span class="status-inline ${sc.passed ? "ok" : "danger"}"><span class="dot ${sc.passed ? "ok" : "danger"}" aria-hidden="true"></span>${sc.passed ? "All 5 suites passed" : "Failures detected"}</span>
+        <span>·</span>
+        <span class="mono num">Last run ${fmtTime(sc.generated_at)}</span>
       </div>
-      <div class="suite-list">
+      <div>
         ${(sc.suites || []).map(su => `
-          <div class="suite-card ${su.passed ? "" : "fail"}">
+          <div class="suite-row">
             <div>
               <div class="suite-name">${esc(su.name)}</div>
               <div class="suite-summary">${esc(su.summary)}</div>
             </div>
-            <div class="badges">
-              <span class="badge num">${su.duration_ms}ms</span>
-              <span class="badge ${su.passed ? "ok" : "crit"}">${su.passed ? "PASS" : "FAIL"}</span>
+            <div class="row-3">
+              <span class="eyebrow mono num">${su.duration_ms}ms</span>
+              <span class="status-inline ${su.passed ? "ok" : "danger"}"><span class="dot ${su.passed ? "ok" : "danger"}" aria-hidden="true"></span>${su.passed ? "Pass" : "Fail"}</span>
             </div>
           </div>
         `).join("")}
@@ -2821,23 +2374,21 @@
   document.getElementById("runPurpleBtn").addEventListener("click", async () => {
     const btn = document.getElementById("runPurpleBtn");
     btn.disabled = true;
-    btn.setAttribute("aria-busy", "true");
-    btn.textContent = "Running 5 Offline Suites...";
+    btn.textContent = "Running...";
     try {
       state.purple = await api("/api/purple/run", { method: "POST" });
       renderPurple();
       await loadOverview();
-      showToast("Offline 5-suite purple-team verification completed.", "ok");
+      showToast("All 5 offline suites verified.", "ok");
     } catch (e) {
-      showToast("Purple-team run failed: " + e.message, "error");
+      showToast("Verification failed: " + e.message, "error");
     } finally {
       btn.disabled = false;
-      btn.removeAttribute("aria-busy");
       btn.textContent = "Run All 5 Suites Now";
     }
   });
 
-  /* ── Data Loading & SSE Live Connection ── */
+  /* ── Data Loading & SSE ── */
   async function loadOverview() {
     state.overview = await api("/api/overview");
     renderOverview();
@@ -2857,57 +2408,45 @@
         if (stillThere) await selectAlert(stillThere.alert_id, false);
       }
       if (state.activeTab === "modes") await loadModes();
-      if (state.activeTab === "agents") {
-        await loadAgents();
-        await loadUpdates();
-      }
+      if (state.activeTab === "agents") { await loadAgents(); await loadUpdates(); }
       if (state.activeTab === "purple") await loadPurple();
     } catch (e) {
       showToast("Refresh error: " + e.message, "error");
     }
   }
 
-  function setSSEState(kind, text) {
-    const icon = document.getElementById("sseIcon");
-    const txt = document.getElementById("sseText");
+  function setSSEState(kind, label) {
+    const dot = document.getElementById("sseDot");
+    const lbl = document.getElementById("sseLabel");
+    const wrap = document.getElementById("sseStatus");
     const btn = document.getElementById("sseReconnectBtn");
-    icon.className = "sse-icon " + kind;
-    icon.innerHTML = kind === "connected" ? ICONS.sseConnected : (kind === "reconnecting" ? ICONS.sseReconnecting : ICONS.sseOffline);
-    txt.textContent = text;
+    dot.className = "dot " + (kind === "connected" ? "ok" : (kind === "reconnecting" ? "warn" : "danger"));
+    lbl.textContent = label;
+    wrap.title = label;
     btn.hidden = kind !== "offline";
   }
 
   function connectSSE() {
-    if (state.sse) {
-      try { state.sse.close(); } catch (_) {}
-    }
+    if (state.sse) { try { state.sse.close(); } catch (_) {} }
     const es = new EventSource("/api/events");
     state.sse = es;
-    es.onopen = () => {
-      state.sseRetries = 0;
-      setSSEState("connected", "Live SSE · Connected");
-    };
+    es.onopen = () => { state.sseRetries = 0; setSSEState("connected", "Live SSE connected"); };
     ["alert", "gate", "feedback", "tamper", "purple", "scenario", "updates"].forEach(ev => {
       es.addEventListener(ev, () => refreshCore());
     });
     es.onerror = () => {
       state.sseRetries += 1;
-      if (state.sseRetries >= 3) {
-        setSSEState("offline", "SSE · Offline");
-      } else {
-        setSSEState("reconnecting", "SSE · Reconnecting...");
-      }
+      setSSEState(state.sseRetries >= 3 ? "offline" : "reconnecting", state.sseRetries >= 3 ? "SSE offline" : "SSE reconnecting");
     };
   }
   document.getElementById("sseReconnectBtn").addEventListener("click", () => {
     state.sseRetries = 0;
-    setSSEState("reconnecting", "SSE · Reconnecting...");
     connectSSE();
   });
 
-  /* ── Safe Global Keyboard Shortcuts (Never Hijacks Cmd/Ctrl+R) ── */
   document.addEventListener("keydown", e => {
     if (e.key === "Escape") {
+      setSimOpen(false);
       closeMobileDrawer(true);
       return;
     }
@@ -2920,8 +2459,13 @@
     if (e.key === "r") refreshCore();
   });
 
-  syncStickyOffset();
-  refreshCore().then(connectSSE);
+  refreshCore().then(() => {
+    connectSSE();
+    loadModes();
+    loadAgents();
+    loadUpdates();
+    loadPurple();
+  });
 })();
 </script>
 </body>
