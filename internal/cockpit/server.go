@@ -74,11 +74,15 @@ type Config struct {
 }
 
 type sessionSurfaceSummary struct {
-	numbatRules   []string
-	trustedIntent string
-	badges        []string
-	ignoreGen     uint64
-	expiresAt     time.Time
+	numbatRules    []string
+	trustedIntent  string
+	badges         []string
+	sessionFirstTS time.Time
+	sessionLastTS  time.Time
+	firstFlaggedTS time.Time
+	eventCount     int
+	ignoreGen      uint64
+	expiresAt      time.Time
 }
 
 const sessionSurfaceCacheTTL = 60 * time.Second
@@ -495,19 +499,23 @@ func (s *Server) handleBrief(w http.ResponseWriter, r *http.Request) {
 // sanitized L2/L3 triage reports, threat-surface badges, and human feedback.
 type EnrichedAlert struct {
 	store.AlertRecord
-	Title           string                `json:"title"`
-	TitleSource     string                `json:"title_source"`
-	HuntIDs         []string              `json:"hunt_ids"`
-	NumbatRules     []string              `json:"numbat_rules,omitempty"`
-	Guardian        *decider.Response     `json:"guardian,omitempty"`
-	PrimaryTactic   string                `json:"primary_tactic,omitempty"`
-	MaliciousProb   float64               `json:"malicious_prob"`
-	L2Triage        *triage.Report        `json:"l2_triage,omitempty"`
-	L3Triage        *triage.Report        `json:"l3_triage,omitempty"`
-	ThreatBadges    []string              `json:"threat_badges"`
-	TrustedIntent   string                `json:"trusted_intent,omitempty"`
-	Feedback        []store.AlertFeedback `json:"feedback,omitempty"`
-	LatestFeedback  string                `json:"latest_feedback,omitempty"`
+	Title          string                `json:"title"`
+	TitleSource    string                `json:"title_source"`
+	OccurredAt     time.Time             `json:"occurred_at"`
+	SessionFirstTS *time.Time            `json:"session_first_ts,omitempty"`
+	SessionLastTS  *time.Time            `json:"session_last_ts,omitempty"`
+	EventCount     int                   `json:"event_count,omitempty"`
+	HuntIDs        []string              `json:"hunt_ids"`
+	NumbatRules    []string              `json:"numbat_rules,omitempty"`
+	Guardian       *decider.Response     `json:"guardian,omitempty"`
+	PrimaryTactic  string                `json:"primary_tactic,omitempty"`
+	MaliciousProb  float64               `json:"malicious_prob"`
+	L2Triage       *triage.Report        `json:"l2_triage,omitempty"`
+	L3Triage       *triage.Report        `json:"l3_triage,omitempty"`
+	ThreatBadges   []string              `json:"threat_badges"`
+	TrustedIntent  string                `json:"trusted_intent,omitempty"`
+	Feedback       []store.AlertFeedback `json:"feedback,omitempty"`
+	LatestFeedback string                `json:"latest_feedback,omitempty"`
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +529,11 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	alerts, err := s.cfg.Store.ListAlerts(ctx, limit)
+	fetchLimit := limit
+	if fetchLimit < 500 {
+		fetchLimit = 500
+	}
+	alerts, err := s.cfg.Store.ListAlerts(ctx, fetchLimit)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -536,6 +548,17 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	for _, a := range alerts {
 		ea := s.enrichAlert(ctx, a, fbByAlert[a.AlertID])
 		out = append(out, ea)
+	}
+	// Order alerts chronologically by when the activity actually occurred (newest first),
+	// not by when Nightjar scanned or re-triaged the SQLite row.
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].OccurredAt.Equal(out[j].OccurredAt) {
+			return out[i].OccurredAt.After(out[j].OccurredAt)
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"alerts": out,
@@ -562,8 +585,23 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 
 	evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, sessionTreeID, sessionKey)
 	if len(evs) > 0 {
+		summary.eventCount = len(evs)
 		ruleSeen := make(map[string]struct{})
 		for _, ev := range evs {
+			if !ev.TS.IsZero() {
+				if summary.sessionFirstTS.IsZero() || ev.TS.Before(summary.sessionFirstTS) {
+					summary.sessionFirstTS = ev.TS
+				}
+				if summary.sessionLastTS.IsZero() || ev.TS.After(summary.sessionLastTS) {
+					summary.sessionLastTS = ev.TS
+				}
+				isFlagged := strings.TrimSpace(ev.NumbatRuleID) != "" ||
+					strings.EqualFold(ev.Severity, "critical") ||
+					strings.EqualFold(ev.Severity, "high")
+				if isFlagged && (summary.firstFlaggedTS.IsZero() || ev.TS.Before(summary.firstFlaggedTS)) {
+					summary.firstFlaggedTS = ev.TS
+				}
+			}
 			if r := strings.TrimSpace(ev.NumbatRuleID); r != "" {
 				if _, dup := ruleSeen[r]; !dup {
 					ruleSeen[r] = struct{}{}
@@ -642,9 +680,24 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 		}
 	}
 
-	// Derive redacted threat-surface badges from the session tree safely (cached).
+	// Derive redacted threat-surface badges and true activity timestamps from the session tree (cached).
+	ea.OccurredAt = a.CreatedAt
 	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
 		surf := s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
+		ea.EventCount = surf.eventCount
+		if !surf.sessionFirstTS.IsZero() {
+			t := surf.sessionFirstTS
+			ea.SessionFirstTS = &t
+		}
+		if !surf.sessionLastTS.IsZero() {
+			t := surf.sessionLastTS
+			ea.SessionLastTS = &t
+		}
+		if !surf.firstFlaggedTS.IsZero() {
+			ea.OccurredAt = surf.firstFlaggedTS
+		} else if !surf.sessionLastTS.IsZero() {
+			ea.OccurredAt = surf.sessionLastTS
+		}
 		if len(surf.numbatRules) > 0 {
 			ea.NumbatRules = append([]string(nil), surf.numbatRules...)
 		}

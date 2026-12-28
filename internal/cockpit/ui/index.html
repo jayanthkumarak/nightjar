@@ -1369,11 +1369,49 @@
     return esc(s).replace(/\[REDACTED:[A-Z0-9_]+\]/g, m => `<span class="redacted-tok">${m}</span>`);
   }
 
-  function fmtTime(ts) {
+  function fmtTime(ts, withSeconds) {
     if (!ts) return "--";
     const d = new Date(ts);
     if (isNaN(d.getTime())) return esc(ts);
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const now = new Date();
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const timeOpts = withSeconds
+      ? { hour: "numeric", minute: "2-digit", second: "2-digit" }
+      : { hour: "numeric", minute: "2-digit" };
+    const tStr = d.toLocaleTimeString([], timeOpts);
+    if (sameDay(d, now)) return "Today, " + tStr;
+    if (sameDay(d, yest)) return "Yesterday, " + tStr;
+    const dateOpts = d.getFullYear() === now.getFullYear()
+      ? { month: "short", day: "numeric" }
+      : { month: "short", day: "numeric", year: "numeric" };
+    return d.toLocaleDateString([], dateOpts) + ", " + tStr;
+  }
+
+  function fmtFullDateTime(ts) {
+    if (!ts) return "--";
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return esc(ts);
+    return d.toLocaleString([], {
+      month: "short", day: "numeric", year: "numeric",
+      hour: "numeric", minute: "2-digit", timeZoneName: "short"
+    });
+  }
+
+  function fmtSessionWindow(firstTs, lastTs) {
+    if (!firstTs && !lastTs) return "";
+    const a = firstTs ? new Date(firstTs) : null;
+    const b = lastTs ? new Date(lastTs) : null;
+    if (!a || isNaN(a.getTime())) return b && !isNaN(b.getTime()) ? fmtFullDateTime(lastTs) : "";
+    if (!b || isNaN(b.getTime()) || a.getTime() === b.getTime()) return fmtFullDateTime(firstTs);
+    const sameDay = a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    if (sameDay) {
+      const dayStr = a.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+      const t1 = a.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const t2 = b.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+      return `${dayStr}, ${t1} – ${t2}`;
+    }
+    return `${fmtTime(firstTs)} – ${fmtTime(lastTs)}`;
   }
 
   function shortSha(s) {
@@ -1676,7 +1714,7 @@
                 <span>${esc(cap(a.severity || "info"))}</span>
                 <span class="muted-meta">· ${esc(a.agent || "agent")}</span>
               </span>
-              <span class="alert-time num">${esc(prob)} · ${fmtTime(a.updated_at)}</span>
+              <span class="alert-time num" title="Occurred: ${esc(fmtFullDateTime(a.occurred_at || a.created_at))} · Analyzed: ${esc(fmtFullDateTime(a.updated_at))}">${esc(prob)} · ${esc(fmtTime(a.occurred_at || a.created_at))}</span>
             </div>
             <div class="alert-reason">${esc(a.title || a.reason)}</div>
             <div class="alert-meta">${esc(tags.join(" · "))}</div>
@@ -1862,7 +1900,7 @@
                 <span class="meta-line mono">
                   <strong>${esc(ev.agent)}</strong> · ${esc(ev.kind)} ${ev.numbat_rule_id ? `· rule:${esc(ev.numbat_rule_id)}` : ""} · ${highlightRedacted(ev.target || "")}
                 </span>
-                <span class="alert-time num">${fmtTime(ev.ts)}</span>
+                <span class="alert-time num" title="${esc(fmtFullDateTime(ev.ts))}">${esc(fmtTime(ev.ts, true))}</span>
               </div>
               ${ev.text ? `<div class="tl-body">${highlightRedacted(ev.text)}</div>` : ""}
               ${ev.tool_input ? `<div class="tl-body">in: ${highlightRedacted(ev.tool_input)}</div>` : ""}
@@ -1889,6 +1927,12 @@
           <span class="mono">${esc(a.verdict)}</span>
         </div>
         <h3 class="inspector-headline">${esc(a.title || a.reason)}</h3>
+        <div class="meta-line num">
+          <span>Occurred: ${esc(fmtFullDateTime(a.occurred_at || a.created_at))}</span>
+          ${(a.session_first_ts || a.session_last_ts) ? `<span>·</span><span>Session: ${esc(fmtSessionWindow(a.session_first_ts, a.session_last_ts))}${a.event_count ? ` (${a.event_count} events)` : ""}</span>` : ""}
+          <span>·</span>
+          <span>Analyzed: ${esc(fmtTime(a.updated_at))}</span>
+        </div>
         ${(a.title && a.reason && a.title !== a.reason) ? `<div class="meta-line mono" style="max-height:3.2em; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;" title="${esc(a.reason)}">Raw trigger: ${esc(a.reason)}</div>` : ""}
         ${(Array.isArray(a.numbat_rules) && a.numbat_rules.length) ? `<div class="meta-line mono">Numbat rule: ${esc(a.numbat_rules.join(", "))}</div>` : ""}
         <div class="meta-line mono num">${esc(a.alert_id)} · ${esc(a.session_key)}${a.title_source ? ` · headline: ${esc(a.title_source)}` : ""}</div>

@@ -13,6 +13,7 @@ import (
 
 	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
@@ -264,4 +265,82 @@ func TestCockpitDeepTriageEndpointPassesGuardianAndL2ToL3(t *testing.T) {
 		t.Fatalf("expected persisted TriageL3JSON, got ok=%v err=%v l3=%s", ok, err, updated.TriageL3JSON)
 	}
 }
+
+func TestCockpitAlertsAttributeRealEventDatesAndSortChronologically(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	nov6 := time.Date(2026, 11, 6, 9, 15, 0, 0, time.UTC)
+	dec24 := time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+	scanNow := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+
+	_, err = st.AppendBatch(ctx, normalize.Batch{
+		Events: []normalize.AgentEvent{
+			{
+				DeviceID: "mac", SessionKey: "ses_old", SessionID: "old", SessionTreeID: "tree_old",
+				TS: nov6, ReceivedAt: scanNow, EventID: "e1", Agent: "pi", Kind: "command.exec",
+				Target: "curl install.sh", NumbatRuleID: "NB-01", Severity: "high", DedupeKey: "d1",
+			},
+			{
+				DeviceID: "mac", SessionKey: "ses_new", SessionID: "new", SessionTreeID: "tree_new",
+				TS: dec24, ReceivedAt: scanNow, EventID: "e2", Agent: "pi", Kind: "command.exec",
+				Target: "gh auth logout", NumbatRuleID: "NB-02", Severity: "critical", DedupeKey: "d2",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+
+	// Insert the OLDER session AFTER the newer session to prove sorting uses occurred_at, not created_at/updated_at.
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID: "alt_new", SessionKey: "ses_new", SessionTreeID: "tree_new", Agent: "pi",
+		Verdict: "confirmed_malicious", Severity: "critical", SeverityFloor: "critical",
+		CreatedAt: scanNow.Add(-2 * time.Minute), UpdatedAt: scanNow.Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertAlert new: %v", err)
+	}
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID: "alt_old", SessionKey: "ses_old", SessionTreeID: "tree_old", Agent: "pi",
+		Verdict: "confirmed_malicious", Severity: "high", SeverityFloor: "high",
+		CreatedAt: scanNow, UpdatedAt: scanNow,
+	}); err != nil {
+		t.Fatalf("UpsertAlert old: %v", err)
+	}
+
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/alerts")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Alerts []cockpit.EnrichedAlert `json:"alerts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/alerts: %v", err)
+	}
+	if len(body.Alerts) != 2 {
+		t.Fatalf("expected 2 alerts, got %d", len(body.Alerts))
+	}
+	if body.Alerts[0].AlertID != "alt_new" || !body.Alerts[0].OccurredAt.Equal(dec24) {
+		t.Fatalf("expected Dec 24 alert first with occurred_at=%v, got id=%s occurred_at=%v",
+			dec24, body.Alerts[0].AlertID, body.Alerts[0].OccurredAt)
+	}
+	if body.Alerts[1].AlertID != "alt_old" || !body.Alerts[1].OccurredAt.Equal(nov6) {
+		t.Fatalf("expected Nov 6 alert second with occurred_at=%v, got id=%s occurred_at=%v",
+			nov6, body.Alerts[1].AlertID, body.Alerts[1].OccurredAt)
+	}
+}
+
 
