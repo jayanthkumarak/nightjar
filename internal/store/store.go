@@ -116,6 +116,21 @@ type GateEvent struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+// ToolUpdateRecord persists one verified auto-update check or install event for
+// Numbat or Gleaner in the local audit ledger.
+type ToolUpdateRecord struct {
+	ID          int64     `json:"id"`
+	Tool        string    `json:"tool"`         // numbat | gleaner
+	FromVersion string    `json:"from_version"` // installed version/commit before update
+	ToVersion   string    `json:"to_version"`   // upstream target version/commit
+	SHA256      string    `json:"sha256"`       // verified archive/binary SHA-256 or pinned git commit
+	Channel     string    `json:"channel"`      // github_release | cargo_locked_commit
+	Status      string    `json:"status"`       // updated | up_to_date | available | failed | dry_run
+	InstallPath string    `json:"install_path"`
+	Message     string    `json:"message"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // IndicatorRecord exposes observed domains, MCP servers, and file targets from
 // the local novelty baseline table.
 type IndicatorRecord struct {
@@ -186,6 +201,9 @@ type Store interface {
 
 	RecordGateEvent(ctx context.Context, ev GateEvent) error
 	ListGateEvents(ctx context.Context, limit int) ([]GateEvent, error)
+
+	RecordToolUpdate(ctx context.Context, rec ToolUpdateRecord) error
+	ListToolUpdates(ctx context.Context, tool string, limit int) ([]ToolUpdateRecord, error)
 
 	ListIndicators(ctx context.Context, limit int) ([]IndicatorRecord, error)
 	CacheStats(ctx context.Context) (CacheSummary, error)

@@ -190,6 +190,38 @@ func TestFullEndToEndDemoPipelineAndCockpitAPI(t *testing.T) {
 	if followRes == nil || strings.TrimSpace(followRes["answer"].(string)) == "" {
 		t.Fatalf("expected ad-hoc /api/investigate answer, got %v", follow)
 	}
+
+	// 11. Verify Numbat + Gleaner SHA-256 verified auto-updater endpoints end-to-end.
+	updInitial := mustGetJSON(t, ts.URL+"/api/updates")
+	if avail, _ := updInitial["updates_available"].(float64); avail < 2 {
+		t.Fatalf("expected 2 initial demo updates available (numbat + gleaner), got %v", updInitial)
+	}
+	updApplied := mustPostJSON(t, ts.URL+"/api/updates/apply", map[string]any{
+		"tool":          "all",
+		"refresh_hooks": true,
+	})
+	sumMap, _ := updApplied["summary"].(map[string]any)
+	resList, _ := sumMap["results"].([]any)
+	if len(resList) != 2 {
+		t.Fatalf("expected 2 update apply results, got %v", updApplied)
+	}
+	for _, r := range resList {
+		rm := r.(map[string]any)
+		if rm["status"] != "updated" {
+			t.Fatalf("expected updated status for %v, got %v", rm["tool"], rm)
+		}
+		if len(rm["verified_sha256"].(string)) != 64 {
+			t.Fatalf("expected verified 64-char SHA-256 for %v, got %v", rm["tool"], rm["verified_sha256"])
+		}
+	}
+	updAfter := mustGetJSON(t, ts.URL+"/api/updates")
+	if avail, _ := updAfter["updates_available"].(float64); avail != 0 {
+		t.Fatalf("expected 0 updates available after verified install, got %v", updAfter)
+	}
+	hist, _ := updAfter["history"].([]any)
+	if len(hist) < 2 {
+		t.Fatalf("expected SQLite audit records for numbat and gleaner updates, got %d", len(hist))
+	}
 }
 
 func TestDemoWithPerplexityAgentTriageBackend(t *testing.T) {

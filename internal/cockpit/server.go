@@ -28,6 +28,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
+	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
 
 //go:embed ui/index.html
@@ -53,6 +54,7 @@ type Config struct {
 	Gate             GateEvaluator
 	AgentAPI         *agentapi.Client
 	AgentAPIMode     string // "live" | "demo-emulator" | "unconfigured"
+	Updater          *updater.Manager
 	Budget           decider.BudgetPolicy
 	IgnorePaths      []string
 	WatchedConfigs   []string
@@ -225,6 +227,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/gate/test", s.handleGateTest)
 	s.mux.HandleFunc("GET /api/purple", s.handlePurpleGet)
 	s.mux.HandleFunc("POST /api/purple/run", s.handlePurpleRun)
+	s.mux.HandleFunc("GET /api/updates", s.handleUpdatesGet)
+	s.mux.HandleFunc("POST /api/updates/check", s.handleUpdatesCheck)
+	s.mux.HandleFunc("POST /api/updates/apply", s.handleUpdatesApply)
 	s.mux.HandleFunc("POST /api/demo/scenario", s.handleDemoScenario)
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 }
@@ -266,11 +271,13 @@ type OverviewResponse struct {
 	OpenAlerts        int                  `json:"open_alerts"`
 	FeedbackCount     int                  `json:"feedback_count"`
 	GateEventsCount   int                  `json:"gate_events_count"`
-	PurplePassed       *bool `json:"purple_passed,omitempty"`
-	PurpleSuitesPass   int   `json:"purple_suites_pass"`
-	PurpleSuitesTotal  int   `json:"purple_suites_total"`
-	AgentAPIConfigured bool  `json:"agent_api_configured"`
+	PurplePassed       *bool  `json:"purple_passed,omitempty"`
+	PurpleSuitesPass   int    `json:"purple_suites_pass"`
+	PurpleSuitesTotal  int    `json:"purple_suites_total"`
+	AgentAPIConfigured bool   `json:"agent_api_configured"`
 	AgentAPIMode       string `json:"agent_api_mode"`
+	UpdatesAvailable   int    `json:"updates_available"`
+	AutoUpdateMode     string `json:"auto_update_mode"`
 }
 
 func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
@@ -367,6 +374,14 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 		GateEventsCount:    len(gates),
 		AgentAPIConfigured: s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
 		AgentAPIMode:       s.agentAPIMode(),
+	}
+
+	if s.cfg.Updater != nil {
+		urep := s.cfg.Updater.LastReport(ctx)
+		resp.UpdatesAvailable = urep.UpdatesAvailable
+		resp.AutoUpdateMode = urep.Mode
+	} else {
+		resp.AutoUpdateMode = updater.ModeOff
 	}
 
 	s.mu.RLock()
@@ -1124,6 +1139,81 @@ func (s *Server) handleInvestigate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":   s.agentAPIMode(),
 		"result": ans,
+	})
+}
+
+func (s *Server) handleUpdatesGet(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Updater == nil {
+		writeJSON(w, http.StatusOK, updater.Report{
+			Mode:    updater.ModeOff,
+			Tools:   []updater.ToolStatus{},
+			History: []store.ToolUpdateRecord{},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.cfg.Updater.LastReport(r.Context()))
+}
+
+func (s *Server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "toolchain auto-updater is disabled")
+		return
+	}
+	rep, err := s.cfg.Updater.Check(r.Context())
+	s.hub.Broadcast("updates", rep)
+	if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
+		s.hub.Broadcast("overview", ov)
+	}
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"report": rep,
+		"error":  errStr,
+	})
+}
+
+type updateApplyRequest struct {
+	Tool         string `json:"tool"`
+	RefreshHooks bool   `json:"refresh_hooks"`
+	DryRun       bool   `json:"dry_run"`
+	Force        bool   `json:"force"`
+}
+
+func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "toolchain auto-updater is disabled")
+		return
+	}
+	var body updateApplyRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body)
+	}
+	if strings.TrimSpace(body.Tool) == "" {
+		body.Tool = "all"
+	}
+	summary, err := s.cfg.Updater.Apply(r.Context(), updater.ApplyOptions{
+		Tool:         body.Tool,
+		RefreshHooks: body.RefreshHooks,
+		DryRun:       body.DryRun,
+		Force:        body.Force,
+	})
+	if err != nil && len(summary.Results) == 0 {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.Broadcast("updates", summary.Report)
+	if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
+		s.hub.Broadcast("overview", ov)
+	}
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": summary,
+		"error":   errStr,
 	})
 }
 

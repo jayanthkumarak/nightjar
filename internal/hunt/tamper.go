@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/store"
@@ -14,6 +15,7 @@ import (
 // TamperMonitor tracks SHA-256 hashes of local agent hook configs so silent
 // hook removal or modification raises an immediate tamper alert.
 type TamperMonitor struct {
+	mu       sync.Mutex
 	baseline map[string]string // path -> sha256 hex ("" if absent at baseline)
 }
 
@@ -40,7 +42,12 @@ func NewTamperMonitor(paths []string) (*TamperMonitor, error) {
 // Check compares each watched file against its baseline hash, recording any
 // drift or deletion in st and returning the newly detected TamperEvents.
 func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.TamperEvent, error) {
-	if m == nil || len(m.baseline) == 0 {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.baseline) == 0 {
 		return nil, nil
 	}
 	var detected []store.TamperEvent
@@ -87,6 +94,29 @@ func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.Tamp
 		}
 	}
 	return detected, nil
+}
+
+// Rebaseline re-snapshots the SHA-256 hashes of all watched files after an
+// authorized tool upgrade (such as `numbat hook install`) so legitimate hook
+// refreshes do not trigger false-positive tamper alerts.
+func (m *TamperMonitor) Rebaseline() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for p := range m.baseline {
+		h, err := hashFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				m.baseline[p] = ""
+				continue
+			}
+			return fmt.Errorf("rebaseline hash %s: %w", p, err)
+		}
+		m.baseline[p] = h
+	}
+	return nil
 }
 
 func hashFile(path string) (string, error) {

@@ -1,0 +1,1428 @@
+// Package updater keeps Nightjar's upstream sensor & collection toolchain
+// (Numbat and Gleaner) up to date with fail-closed cryptographic verification,
+// atomic binary replacement, rollback backup, TamperMonitor hook re-baselining,
+// and SQLite audit logging.
+//
+// Security invariants:
+//   - Never executes `curl | sh` or unverified remote scripts.
+//   - Every HTTP request and redirect hop is restricted to HTTPS (except explicit
+//     loopback test/demo mode) and a strict GitHub host allowlist.
+//   - GitHub Release archives must pass SHA-256 verification against the
+//     release's `checksums.txt` AND (when present) the GitHub asset `digest`.
+//   - Archive extraction rejects symlinks, hardlinks, absolute paths, and `..`
+//     path traversal, extracting only the single target executable.
+//   - Every new binary is smoke-tested with `--version` before atomically
+//     replacing the live binary; the previous binary is preserved as `.prev`.
+//   - Source installs for Gleaner (when no prebuilt release exists) pin an exact
+//     40-character hex commit SHA with `cargo install --locked`.
+package updater
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bufio"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/store"
+)
+
+const (
+	ToolNumbat  = "numbat"
+	ToolGleaner = "gleaner"
+
+	ModeOff   = "off"
+	ModeCheck = "check"
+	ModeAuto  = "auto"
+
+	ChannelGitHubRelease     = "github_release"
+	ChannelCargoLockedCommit = "cargo_locked_commit"
+
+	DefaultAPIBaseURL      = "https://api.github.com"
+	DefaultNumbatRepo      = "perplexityai/numbat"
+	DefaultGleanerRepo     = "perplexityai/gleaner"
+	DefaultCheckInterval   = 24 * time.Hour
+	DefaultMaxArchiveBytes = 50 << 20 // 50 MiB
+	maxChecksumsBytes      = 1 << 20  // 1 MiB
+	maxAPIResponseBytes    = 4 << 20  // 4 MiB
+)
+
+// DefaultAllowedHosts restricts all update downloads and redirect hops to
+// official GitHub API and immutable release asset hosts.
+var DefaultAllowedHosts = []string{
+	"api.github.com",
+	"github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"codeload.github.com",
+}
+
+// Policy configures how Nightjar checks for and installs Numbat + Gleaner updates.
+type Policy struct {
+	Mode                   string        // off | check (default) | auto
+	Interval               time.Duration // background check period (default 24h)
+	InstallDir             string        // explicit install dir; empty => update existing writable dir or ~/.nightjar/bin
+	RefreshNumbatHooks     bool          // rerun `numbat hook install` + rebaseline TamperMonitor after Numbat upgrade
+	APIBaseURL             string        // defaults to https://api.github.com
+	NumbatRepo             string        // defaults to perplexityai/numbat
+	GleanerRepo            string        // defaults to perplexityai/gleaner
+	AllowedDownloadHosts   []string      // defaults to DefaultAllowedHosts
+	AllowInsecureLocalhost bool          // test/demo only: permits http://127.0.0.1 and http://localhost
+	MaxArchiveBytes        int64         // defaults to 50 MiB
+	GOOS                   string        // defaults to runtime.GOOS
+	GOARCH                 string        // defaults to runtime.GOARCH
+	HTTPClient             *http.Client  // optional custom client
+	Store                  store.Store   // optional SQLite audit store
+	OnHooksRefreshed       func() error  // called after authorized Numbat hook refresh (e.g. TamperMonitor.Rebaseline)
+
+	// Injectable runners for deterministic testing.
+	CargoRunner   func(ctx context.Context, rev, installRoot string) (string, error)
+	HookRefresher func(ctx context.Context, numbatBin string) (string, error)
+}
+
+// NormalizePolicy fills safe defaults without mutating the caller's struct.
+func NormalizePolicy(p Policy) Policy {
+	switch strings.ToLower(strings.TrimSpace(p.Mode)) {
+	case ModeOff:
+		p.Mode = ModeOff
+	case ModeAuto:
+		p.Mode = ModeAuto
+	default:
+		p.Mode = ModeCheck
+	}
+	if p.Interval <= 0 {
+		p.Interval = DefaultCheckInterval
+	}
+	if p.APIBaseURL == "" {
+		p.APIBaseURL = DefaultAPIBaseURL
+	}
+	p.APIBaseURL = strings.TrimRight(p.APIBaseURL, "/")
+	if p.NumbatRepo == "" {
+		p.NumbatRepo = DefaultNumbatRepo
+	}
+	if p.GleanerRepo == "" {
+		p.GleanerRepo = DefaultGleanerRepo
+	}
+	if len(p.AllowedDownloadHosts) == 0 {
+		p.AllowedDownloadHosts = append([]string(nil), DefaultAllowedHosts...)
+	}
+	if p.MaxArchiveBytes <= 0 {
+		p.MaxArchiveBytes = DefaultMaxArchiveBytes
+	}
+	if p.GOOS == "" {
+		p.GOOS = runtime.GOOS
+	}
+	if p.GOARCH == "" {
+		p.GOARCH = runtime.GOARCH
+	}
+	return p
+}
+
+// ToolStatus captures the current local installation and latest verified
+// upstream release/commit for one toolchain component.
+type ToolStatus struct {
+	Tool             string    `json:"tool"`
+	Repo             string    `json:"repo"`
+	Channel          string    `json:"channel"` // github_release | cargo_locked_commit
+	Installed        bool      `json:"installed"`
+	InstalledPath    string    `json:"installed_path,omitempty"`
+	InstalledVersion string    `json:"installed_version,omitempty"`
+	LatestVersion    string    `json:"latest_version,omitempty"`
+	LatestSHA256     string    `json:"latest_sha256,omitempty"` // GitHub asset digest or pinned git commit
+	AssetName        string    `json:"asset_name,omitempty"`
+	DownloadURL      string    `json:"download_url,omitempty"`
+	ChecksumsURL     string    `json:"checksums_url,omitempty"`
+	ReleaseURL       string    `json:"release_url,omitempty"`
+	PublishedAt      time.Time `json:"published_at,omitempty"`
+	UpdateAvailable  bool      `json:"update_available"`
+	Status           string    `json:"status"` // up_to_date | update_available | not_installed | error
+	Notes            string    `json:"notes,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	CheckedAt        time.Time `json:"checked_at"`
+}
+
+// Report aggregates the latest check status across Numbat and Gleaner plus
+// policy metadata and recent SQLite audit history.
+type Report struct {
+	Mode               string                   `json:"mode"`
+	Interval           string                   `json:"interval"`
+	InstallDir         string                   `json:"install_dir"`
+	RefreshNumbatHooks bool                     `json:"refresh_numbat_hooks"`
+	CheckedAt          time.Time                `json:"checked_at"`
+	UpdatesAvailable   int                      `json:"updates_available"`
+	Tools              []ToolStatus             `json:"tools"`
+	History            []store.ToolUpdateRecord `json:"history"`
+}
+
+// ApplyOptions controls a manual or automatic update execution.
+type ApplyOptions struct {
+	Tool         string // all (default) | numbat | gleaner
+	RefreshHooks bool   // rerun numbat hook install after upgrading Numbat
+	DryRun       bool   // verify plan without writing binaries
+	Force        bool   // reinstall even if versions appear equal
+}
+
+// ApplyResult summarizes one tool's update execution.
+type ApplyResult struct {
+	Tool           string `json:"tool"`
+	FromVersion    string `json:"from_version"`
+	ToVersion      string `json:"to_version"`
+	Channel        string `json:"channel"`
+	Status         string `json:"status"` // updated | up_to_date | dry_run | failed
+	InstallPath    string `json:"install_path,omitempty"`
+	BackupPath     string `json:"backup_path,omitempty"`
+	VerifiedSHA256 string `json:"verified_sha256,omitempty"`
+	HooksRefreshed bool   `json:"hooks_refreshed,omitempty"`
+	Message        string `json:"message"`
+}
+
+// ApplySummary wraps results across one or more tools.
+type ApplySummary struct {
+	AppliedAt time.Time     `json:"applied_at"`
+	Results   []ApplyResult `json:"results"`
+	Report    Report        `json:"report"`
+}
+
+// Manager coordinates checks, verified installations, and periodic background
+// auto-update loops.
+type Manager struct {
+	policy  Policy
+	client  *http.Client
+	mu      sync.RWMutex
+	applyMu sync.Mutex
+	last    Report
+}
+
+// NewManager constructs an auto-updater Manager with strict host-allowlisted
+// HTTP transport.
+func NewManager(p Policy) *Manager {
+	p = NormalizePolicy(p)
+	m := &Manager{policy: p}
+	if p.HTTPClient != nil {
+		m.client = p.HTTPClient
+	} else {
+		m.client = &http.Client{
+			Timeout: 60 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 6 {
+					return errors.New("too many redirects")
+				}
+				return m.validateURL(req.URL.String())
+			},
+		}
+	}
+	return m
+}
+
+// Policy returns the normalized policy snapshot.
+func (m *Manager) Policy() Policy {
+	return m.policy
+}
+
+// DefaultInstallDir returns the effective default directory where Nightjar
+// installs managed sensor binaries.
+func (m *Manager) DefaultInstallDir() string {
+	if m.policy.InstallDir != "" {
+		return m.policy.InstallDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".", ".nightjar", "bin")
+	}
+	return filepath.Join(home, ".nightjar", "bin")
+}
+
+// LastReport returns the most recent check report plus fresh SQLite history.
+func (m *Manager) LastReport(ctx context.Context) Report {
+	m.mu.RLock()
+	rep := m.last
+	m.mu.RUnlock()
+
+	rep.Mode = m.policy.Mode
+	rep.Interval = m.policy.Interval.String()
+	rep.InstallDir = m.DefaultInstallDir()
+	rep.RefreshNumbatHooks = m.policy.RefreshNumbatHooks
+
+	// If no check has been executed yet, populate local installed tool snapshots
+	// so the Cockpit immediately shows installed versions without blocking on GitHub.
+	if len(rep.Tools) == 0 {
+		now := time.Now().UTC()
+		rep.Tools = []ToolStatus{
+			m.inspectLocal(ctx, ToolNumbat, m.policy.NumbatRepo, now),
+			m.inspectLocal(ctx, ToolGleaner, m.policy.GleanerRepo, now),
+		}
+	}
+	rep.History = m.loadHistory(ctx, 20)
+	return rep
+}
+
+// Check queries upstream GitHub metadata for Numbat and Gleaner and compares
+// against local installed versions.
+func (m *Manager) Check(ctx context.Context) (Report, error) {
+	now := time.Now().UTC()
+	numbatStatus := m.checkNumbat(ctx, now)
+	gleanerStatus := m.checkGleaner(ctx, now)
+
+	tools := []ToolStatus{numbatStatus, gleanerStatus}
+	avail := 0
+	var firstErr error
+	for _, t := range tools {
+		if t.UpdateAvailable {
+			avail++
+		}
+		if t.Error != "" && firstErr == nil {
+			firstErr = fmt.Errorf("%s: %s", t.Tool, t.Error)
+		}
+	}
+
+	rep := Report{
+		Mode:               m.policy.Mode,
+		Interval:           m.policy.Interval.String(),
+		InstallDir:         m.DefaultInstallDir(),
+		RefreshNumbatHooks: m.policy.RefreshNumbatHooks,
+		CheckedAt:          now,
+		UpdatesAvailable:   avail,
+		Tools:              tools,
+		History:            m.loadHistory(ctx, 20),
+	}
+
+	m.mu.Lock()
+	m.last = rep
+	m.mu.Unlock()
+
+	return rep, firstErr
+}
+
+// Apply checks upstream metadata and installs verified updates for the selected
+// tool(s). All installations are serialized by applyMu.
+func (m *Manager) Apply(ctx context.Context, opts ApplyOptions) (ApplySummary, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	filter := strings.ToLower(strings.TrimSpace(opts.Tool))
+	if filter == "" {
+		filter = "all"
+	}
+	if filter != "all" && filter != ToolNumbat && filter != ToolGleaner {
+		return ApplySummary{}, fmt.Errorf("unknown tool %q (expected all, numbat, or gleaner)", opts.Tool)
+	}
+
+	// Always run a fresh upstream check so we verify current checksums/SHAs.
+	rep, _ := m.Check(ctx)
+
+	var results []ApplyResult
+	var firstErr error
+	for _, st := range rep.Tools {
+		if filter != "all" && st.Tool != filter {
+			continue
+		}
+		res := m.applyOne(ctx, st, opts)
+		results = append(results, res)
+		if res.Status == "failed" && firstErr == nil {
+			firstErr = fmt.Errorf("%s update failed: %s", res.Tool, res.Message)
+		}
+	}
+
+	// Refresh cached report after installs so installed versions reflect the new binaries.
+	updatedRep, _ := m.Check(ctx)
+	return ApplySummary{
+		AppliedAt: time.Now().UTC(),
+		Results:   results,
+		Report:    updatedRep,
+	}, firstErr
+}
+
+// StartLoop runs periodic background checks (and automatic verified updates
+// when Policy.Mode == "auto") until ctx is canceled.
+func (m *Manager) StartLoop(ctx context.Context, onReport func(Report)) {
+	if m.policy.Mode == ModeOff {
+		return
+	}
+	runCycle := func() {
+		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		rep, _ := m.Check(checkCtx)
+		if m.policy.Mode == ModeAuto && rep.UpdatesAvailable > 0 {
+			applyCtx, applyCancel := context.WithTimeout(ctx, 5*time.Minute)
+			summary, _ := m.Apply(applyCtx, ApplyOptions{
+				Tool:         "all",
+				RefreshHooks: m.policy.RefreshNumbatHooks,
+			})
+			applyCancel()
+			rep = summary.Report
+		}
+		if onReport != nil {
+			onReport(rep)
+		}
+	}
+
+	go func() {
+		// Short initial delay so daemon startup logs settle before checking.
+		initial := 2 * time.Second
+		if m.policy.Interval < initial {
+			initial = m.policy.Interval
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(initial):
+		}
+		runCycle()
+
+		ticker := time.NewTicker(m.policy.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runCycle()
+			}
+		}
+	}()
+}
+
+func (m *Manager) inspectLocal(ctx context.Context, tool, repo string, now time.Time) ToolStatus {
+	binPath, ver := m.detectInstalled(ctx, tool)
+	st := ToolStatus{
+		Tool:             tool,
+		Repo:             repo,
+		Installed:        binPath != "",
+		InstalledPath:    binPath,
+		InstalledVersion: ver,
+		Status:           "not_checked",
+		CheckedAt:        now,
+	}
+	if tool == ToolNumbat {
+		st.Channel = ChannelGitHubRelease
+	} else {
+		st.Channel = ChannelCargoLockedCommit
+	}
+	if !st.Installed {
+		st.Status = "not_installed"
+	}
+	return st
+}
+
+func (m *Manager) checkNumbat(ctx context.Context, now time.Time) ToolStatus {
+	binPath, installedVer := m.detectInstalled(ctx, ToolNumbat)
+	st := ToolStatus{
+		Tool:             ToolNumbat,
+		Repo:             m.policy.NumbatRepo,
+		Channel:          ChannelGitHubRelease,
+		Installed:        binPath != "",
+		InstalledPath:    binPath,
+		InstalledVersion: installedVer,
+		CheckedAt:        now,
+	}
+
+	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.policy.APIBaseURL, m.policy.NumbatRepo)
+	rel, statusCode, err := m.fetchGitHubRelease(ctx, relURL)
+	if err != nil {
+		st.Status = "error"
+		st.Error = fmt.Sprintf("fetch latest release: %v", err)
+		return st
+	}
+	if statusCode != http.StatusOK {
+		st.Status = "error"
+		st.Error = fmt.Sprintf("GitHub releases API returned HTTP %d", statusCode)
+		return st
+	}
+
+	st.LatestVersion = strings.TrimSpace(rel.TagName)
+	st.ReleaseURL = rel.HTMLURL
+	st.PublishedAt = rel.PublishedAt
+
+	asset, checksums, err := matchReleaseAssets(ToolNumbat, rel.TagName, m.policy.GOOS, m.policy.GOARCH, rel.Assets)
+	if err != nil {
+		st.Status = "error"
+		st.Error = err.Error()
+		return st
+	}
+	st.AssetName = asset.Name
+	st.DownloadURL = asset.BrowserDownloadURL
+	st.ChecksumsURL = checksums.BrowserDownloadURL
+	st.LatestSHA256 = parseDigestSHA256(asset.Digest)
+	st.Notes = "Official immutable GitHub Release verified via checksums.txt SHA-256. Refresh agent hooks with `numbat hook install` (or --refresh-hooks) after upgrade."
+
+	if !st.Installed {
+		st.Status = "not_installed"
+		st.UpdateAvailable = true
+		return st
+	}
+	if versionsEqual(st.InstalledVersion, st.LatestVersion) {
+		st.Status = "up_to_date"
+		st.UpdateAvailable = false
+	} else {
+		st.Status = "update_available"
+		st.UpdateAvailable = true
+	}
+	return st
+}
+
+func (m *Manager) checkGleaner(ctx context.Context, now time.Time) ToolStatus {
+	binPath, installedVer := m.detectInstalled(ctx, ToolGleaner)
+	st := ToolStatus{
+		Tool:             ToolGleaner,
+		Repo:             m.policy.GleanerRepo,
+		Channel:          ChannelCargoLockedCommit,
+		Installed:        binPath != "",
+		InstalledPath:    binPath,
+		InstalledVersion: installedVer,
+		CheckedAt:        now,
+	}
+
+	// Prefer prebuilt SHA-256-verified GitHub Releases automatically as soon as
+	// upstream Gleaner publishes them (or in sandboxed demo/test emulators).
+	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.policy.APIBaseURL, m.policy.GleanerRepo)
+	rel, statusCode, err := m.fetchGitHubRelease(ctx, relURL)
+	if err == nil && statusCode == http.StatusOK {
+		if asset, checksums, matchErr := matchReleaseAssets(ToolGleaner, rel.TagName, m.policy.GOOS, m.policy.GOARCH, rel.Assets); matchErr == nil {
+			st.Channel = ChannelGitHubRelease
+			st.LatestVersion = strings.TrimSpace(rel.TagName)
+			st.ReleaseURL = rel.HTMLURL
+			st.PublishedAt = rel.PublishedAt
+			st.AssetName = asset.Name
+			st.DownloadURL = asset.BrowserDownloadURL
+			st.ChecksumsURL = checksums.BrowserDownloadURL
+			st.LatestSHA256 = parseDigestSHA256(asset.Digest)
+			st.Notes = "Prebuilt GitHub Release verified via checksums.txt SHA-256."
+			if !st.Installed {
+				st.Status = "not_installed"
+				st.UpdateAvailable = true
+			} else if versionsEqual(st.InstalledVersion, st.LatestVersion) {
+				st.Status = "up_to_date"
+				st.UpdateAvailable = false
+			} else {
+				st.Status = "update_available"
+				st.UpdateAvailable = true
+			}
+			return st
+		}
+	}
+
+	// Fallback: Gleaner currently ships as a Rust CLI on `main` with no prebuilt
+	// release artifacts. Query latest `main` commit and pin exact 40-char SHA.
+	commitURL := fmt.Sprintf("%s/repos/%s/commits/main", m.policy.APIBaseURL, m.policy.GleanerRepo)
+	commit, cStatus, cErr := m.fetchGitHubCommit(ctx, commitURL)
+	if cErr != nil {
+		st.Status = "error"
+		st.Error = fmt.Sprintf("fetch latest commit: %v", cErr)
+		return st
+	}
+	if cStatus != http.StatusOK {
+		st.Status = "error"
+		st.Error = fmt.Sprintf("GitHub commits API returned HTTP %d", cStatus)
+		return st
+	}
+	sha := strings.TrimSpace(commit.SHA)
+	if !isHexSHA40(sha) {
+		st.Status = "error"
+		st.Error = fmt.Sprintf("invalid upstream commit SHA %q", sha)
+		return st
+	}
+
+	shortSHA := sha[:12]
+	st.LatestVersion = shortSHA
+	st.LatestSHA256 = sha
+	st.ReleaseURL = commit.HTMLURL
+	st.PublishedAt = commit.Commit.Committer.Date
+	firstLine := strings.TrimSpace(strings.Split(commit.Commit.Message, "\n")[0])
+	if firstLine != "" {
+		st.Notes = fmt.Sprintf("Pinned Rust commit (%s): %s. Installed via `cargo install --locked --rev %s`.", shortSHA, firstLine, shortSHA)
+	} else {
+		st.Notes = fmt.Sprintf("Pinned Rust commit %s installed via `cargo install --locked`.", shortSHA)
+	}
+
+	// Check sidecar or SQLite audit ledger for previously pinned commit SHA.
+	installedRev := m.detectInstalledCommit(ctx, ToolGleaner, binPath)
+	if installedRev != "" {
+		if len(installedRev) >= 12 {
+			st.InstalledVersion = installedRev[:12]
+		} else {
+			st.InstalledVersion = installedRev
+		}
+	}
+
+	if !st.Installed {
+		st.Status = "not_installed"
+		st.UpdateAvailable = true
+		return st
+	}
+	if installedRev != "" && strings.EqualFold(installedRev, sha) {
+		st.Status = "up_to_date"
+		st.UpdateAvailable = false
+	} else {
+		st.Status = "update_available"
+		st.UpdateAvailable = true
+	}
+	return st
+}
+
+func (m *Manager) applyOne(ctx context.Context, st ToolStatus, opts ApplyOptions) ApplyResult {
+	res := ApplyResult{
+		Tool:        st.Tool,
+		FromVersion: st.InstalledVersion,
+		ToVersion:   st.LatestVersion,
+		Channel:     st.Channel,
+	}
+
+	if st.Error != "" {
+		res.Status = "failed"
+		res.Message = st.Error
+		m.recordAudit(ctx, res)
+		return res
+	}
+	if !st.UpdateAvailable && !opts.Force {
+		res.Status = "up_to_date"
+		res.InstallPath = st.InstalledPath
+		res.Message = fmt.Sprintf("%s %s is already up to date", st.Tool, st.InstalledVersion)
+		return res
+	}
+
+	targetDir := m.resolveTargetDir(st.InstalledPath)
+	destBin := filepath.Join(targetDir, executableName(st.Tool, m.policy.GOOS))
+	res.InstallPath = destBin
+
+	if opts.DryRun {
+		res.Status = "dry_run"
+		res.VerifiedSHA256 = st.LatestSHA256
+		res.Message = fmt.Sprintf("would update %s (%s -> %s) into %s via %s", st.Tool, emptyDash(st.InstalledVersion), st.LatestVersion, destBin, st.Channel)
+		m.recordAudit(ctx, res)
+		return res
+	}
+
+	switch st.Channel {
+	case ChannelGitHubRelease:
+		if err := m.applyGitHubRelease(ctx, st, targetDir, destBin, opts, &res); err != nil {
+			res.Status = "failed"
+			res.Message = err.Error()
+			m.recordAudit(ctx, res)
+			return res
+		}
+	case ChannelCargoLockedCommit:
+		if err := m.applyCargoPinnedCommit(ctx, st, targetDir, destBin, &res); err != nil {
+			res.Status = "failed"
+			res.Message = err.Error()
+			m.recordAudit(ctx, res)
+			return res
+		}
+	default:
+		res.Status = "failed"
+		res.Message = fmt.Sprintf("unsupported update channel %q", st.Channel)
+		m.recordAudit(ctx, res)
+		return res
+	}
+
+	res.Status = "updated"
+	m.recordAudit(ctx, res)
+	return res
+}
+
+func (m *Manager) applyGitHubRelease(ctx context.Context, st ToolStatus, targetDir, destBin string, opts ApplyOptions, res *ApplyResult) error {
+	if st.DownloadURL == "" || st.ChecksumsURL == "" {
+		return errors.New("refusing unverified download: missing asset or checksums.txt URL")
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fmt.Errorf("create install dir %s: %w", targetDir, err)
+	}
+
+	// 1. Download & parse checksums.txt (fail-closed).
+	checksumsBody, err := m.downloadBytes(ctx, st.ChecksumsURL, maxChecksumsBytes)
+	if err != nil {
+		return fmt.Errorf("download checksums.txt: %w", err)
+	}
+	expectedSHA, err := lookupChecksum(checksumsBody, st.AssetName)
+	if err != nil {
+		return fmt.Errorf("checksum verification failed: %w", err)
+	}
+	// Cross-check against GitHub API immutable asset digest when present.
+	if st.LatestSHA256 != "" && !strings.EqualFold(expectedSHA, st.LatestSHA256) {
+		return fmt.Errorf("checksum mismatch between checksums.txt (%s) and GitHub asset digest (%s)", expectedSHA, st.LatestSHA256)
+	}
+
+	// 2. Download archive to temp file while computing streaming SHA-256.
+	archiveTmp, err := os.CreateTemp(targetDir, fmt.Sprintf(".%s-archive-*.tmp", st.Tool))
+	if err != nil {
+		return fmt.Errorf("create archive temp file: %w", err)
+	}
+	archivePath := archiveTmp.Name()
+	defer os.Remove(archivePath)
+
+	actualSHA, err := m.downloadToFileVerified(ctx, st.DownloadURL, archiveTmp, m.policy.MaxArchiveBytes)
+	closeErr := archiveTmp.Close()
+	if err != nil {
+		return fmt.Errorf("download release archive: %w", err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close archive temp file: %w", closeErr)
+	}
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		return fmt.Errorf("SHA-256 mismatch for %s: got %s, expected %s", st.AssetName, actualSHA, expectedSHA)
+	}
+	res.VerifiedSHA256 = actualSHA
+
+	// 3. Extract ONLY the expected binary into a staging file inside targetDir.
+	binName := executableName(st.Tool, m.policy.GOOS)
+	stagedPath := filepath.Join(targetDir, fmt.Sprintf(".%s.new.%d.tmp", st.Tool, time.Now().UnixNano()))
+	defer os.Remove(stagedPath)
+
+	switch {
+	case strings.HasSuffix(strings.ToLower(st.AssetName), ".tar.gz"), strings.HasSuffix(strings.ToLower(st.AssetName), ".tgz"):
+		if err := extractBinaryFromTarGz(archivePath, binName, stagedPath, m.policy.MaxArchiveBytes); err != nil {
+			return fmt.Errorf("extract %s from tar.gz: %w", binName, err)
+		}
+	case strings.HasSuffix(strings.ToLower(st.AssetName), ".zip"):
+		if err := extractBinaryFromZip(archivePath, binName, stagedPath, m.policy.MaxArchiveBytes); err != nil {
+			return fmt.Errorf("extract %s from zip: %w", binName, err)
+		}
+	default:
+		return fmt.Errorf("unsupported archive format %q", st.AssetName)
+	}
+
+	if err := os.Chmod(stagedPath, 0o755); err != nil {
+		return fmt.Errorf("chmod staged binary: %w", err)
+	}
+
+	// 4. Smoke-test staged binary BEFORE replacing the active executable.
+	smokeOut, err := runVersionCheck(ctx, stagedPath)
+	if err != nil {
+		return fmt.Errorf("staged binary failed `--version` smoke test: %w (%s)", err, smokeOut)
+	}
+
+	// 5. Back up existing binary (if any) and atomically swap.
+	backupPath := destBin + ".prev"
+	hadPrev := false
+	if _, statErr := os.Stat(destBin); statErr == nil {
+		if err := copyFileAtomic(destBin, backupPath, 0o755); err != nil {
+			return fmt.Errorf("backup previous binary: %w", err)
+		}
+		hadPrev = true
+		res.BackupPath = backupPath
+	}
+
+	if err := os.Rename(stagedPath, destBin); err != nil {
+		return fmt.Errorf("atomic swap into %s: %w", destBin, err)
+	}
+
+	// 6. Post-swap verification with automatic rollback if broken.
+	if postOut, postErr := runVersionCheck(ctx, destBin); postErr != nil {
+		if hadPrev {
+			_ = os.Rename(backupPath, destBin)
+		}
+		return fmt.Errorf("post-swap verification failed (rolled back): %w (%s)", postErr, postOut)
+	}
+
+	msg := fmt.Sprintf("installed %s %s (SHA-256 %s verified)", st.Tool, st.LatestVersion, shortHex(actualSHA))
+
+	// 7. Optional Numbat hook refresh + TamperMonitor re-baselining.
+	if st.Tool == ToolNumbat && (opts.RefreshHooks || m.policy.RefreshNumbatHooks) {
+		hookMsg, hookErr := m.refreshNumbatHooks(ctx, destBin)
+		if hookErr != nil {
+			msg += fmt.Sprintf("; hook refresh warning: %v", hookErr)
+		} else {
+			res.HooksRefreshed = true
+			if m.policy.OnHooksRefreshed != nil {
+				if rbErr := m.policy.OnHooksRefreshed(); rbErr != nil {
+					msg += fmt.Sprintf("; hooks refreshed (%s), tamper rebaseline warning: %v", hookMsg, rbErr)
+				} else {
+					msg += fmt.Sprintf("; hooks refreshed and TamperMonitor rebaselined (%s)", hookMsg)
+				}
+			} else {
+				msg += fmt.Sprintf("; hooks refreshed (%s)", hookMsg)
+			}
+		}
+	}
+
+	res.Message = msg
+	return nil
+}
+
+func (m *Manager) applyCargoPinnedCommit(ctx context.Context, st ToolStatus, targetDir, destBin string, res *ApplyResult) error {
+	sha := strings.TrimSpace(st.LatestSHA256)
+	if !isHexSHA40(sha) {
+		return fmt.Errorf("refusing unpinned source install: invalid commit SHA %q", sha)
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fmt.Errorf("create install dir %s: %w", targetDir, err)
+	}
+
+	// `cargo install --root <root>` places executables into `<root>/bin/<tool>`.
+	installRoot := filepath.Dir(targetDir)
+	if filepath.Base(targetDir) != "bin" {
+		installRoot = targetDir
+		destBin = filepath.Join(targetDir, "bin", executableName(st.Tool, m.policy.GOOS))
+		res.InstallPath = destBin
+	}
+
+	if m.policy.CargoRunner != nil {
+		if _, err := m.policy.CargoRunner(ctx, sha, installRoot); err != nil {
+			return fmt.Errorf("cargo install pinned commit %s: %w", sha[:12], err)
+		}
+	} else {
+		cargoPath, err := exec.LookPath("cargo")
+		if err != nil {
+			return errors.New("cargo not found on PATH; install Rust (https://rustup.rs) to build Gleaner from its pinned commit, or wait for prebuilt Gleaner GitHub Releases")
+		}
+		repoURL := fmt.Sprintf("https://github.com/%s", m.policy.GleanerRepo)
+		cmd := exec.CommandContext(ctx, cargoPath,
+			"install", "--locked", "--force",
+			"--git", repoURL,
+			"--rev", sha,
+			"--root", installRoot,
+			"gleaner",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("cargo install --locked --rev %s failed: %w (%s)", sha[:12], err, truncateOutput(string(out), 320))
+		}
+	}
+
+	if _, err := os.Stat(destBin); err != nil {
+		return fmt.Errorf("expected binary %s after cargo install: %w", destBin, err)
+	}
+	if smokeOut, err := runVersionCheck(ctx, destBin); err != nil {
+		return fmt.Errorf("installed gleaner failed `--version` check: %w (%s)", err, smokeOut)
+	}
+
+	// Persist pinned commit sidecar so subsequent checks know exact commit installed.
+	sidecar := filepath.Join(filepath.Dir(destBin), ".gleaner.rev")
+	_ = os.WriteFile(sidecar, []byte(sha+"\n"), 0o600)
+
+	res.VerifiedSHA256 = sha
+	res.Message = fmt.Sprintf("installed gleaner pinned commit %s via cargo --locked", sha[:12])
+	return nil
+}
+
+func (m *Manager) refreshNumbatHooks(ctx context.Context, numbatBin string) (string, error) {
+	if m.policy.HookRefresher != nil {
+		return m.policy.HookRefresher(ctx, numbatBin)
+	}
+	cmd := exec.CommandContext(ctx, numbatBin, "hook", "install")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("numbat hook install: %w (%s)", err, truncateOutput(string(out), 240))
+	}
+	summary := strings.TrimSpace(string(out))
+	if summary == "" {
+		summary = "ok"
+	}
+	return truncateOutput(summary, 120), nil
+}
+
+func (m *Manager) detectInstalled(ctx context.Context, tool string) (string, string) {
+	binName := executableName(tool, m.policy.GOOS)
+
+	// 1. Explicit install dir always takes priority (ensures sandbox/demo isolation).
+	if m.policy.InstallDir != "" {
+		p := filepath.Join(m.policy.InstallDir, binName)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			out, _ := runVersionCheck(ctx, p)
+			return p, parseVersionOutput(tool, out)
+		}
+		return "", ""
+	}
+
+	// 2. Managed ~/.nightjar/bin takes priority over global PATH.
+	managed := filepath.Join(m.DefaultInstallDir(), binName)
+	if info, err := os.Stat(managed); err == nil && !info.IsDir() {
+		out, _ := runVersionCheck(ctx, managed)
+		return managed, parseVersionOutput(tool, out)
+	}
+
+	// 3. Fall back to system PATH.
+	if p, err := exec.LookPath(binName); err == nil {
+		out, _ := runVersionCheck(ctx, p)
+		return p, parseVersionOutput(tool, out)
+	}
+	return "", ""
+}
+
+func (m *Manager) detectInstalledCommit(ctx context.Context, tool, binPath string) string {
+	if binPath != "" {
+		sidecar := filepath.Join(filepath.Dir(binPath), fmt.Sprintf(".%s.rev", tool))
+		if raw, err := os.ReadFile(sidecar); err == nil {
+			rev := strings.TrimSpace(string(raw))
+			if isHexSHA40(rev) {
+				return rev
+			}
+		}
+	}
+	if m.policy.Store != nil {
+		recs, err := m.policy.Store.ListToolUpdates(ctx, tool, 10)
+		if err == nil {
+			for _, r := range recs {
+				if r.Status == "updated" && isHexSHA40(r.SHA256) {
+					return r.SHA256
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (m *Manager) resolveTargetDir(existingPath string) string {
+	if m.policy.InstallDir != "" {
+		return m.policy.InstallDir
+	}
+	if existingPath != "" {
+		dir := filepath.Dir(existingPath)
+		if isDirWritable(dir) {
+			return dir
+		}
+	}
+	return m.DefaultInstallDir()
+}
+
+func (m *Manager) recordAudit(ctx context.Context, res ApplyResult) {
+	if m.policy.Store == nil {
+		return
+	}
+	_ = m.policy.Store.RecordToolUpdate(ctx, store.ToolUpdateRecord{
+		Tool:        res.Tool,
+		FromVersion: res.FromVersion,
+		ToVersion:   res.ToVersion,
+		SHA256:      res.VerifiedSHA256,
+		Channel:     res.Channel,
+		Status:      res.Status,
+		InstallPath: res.InstallPath,
+		Message:     res.Message,
+		CreatedAt:   time.Now().UTC(),
+	})
+}
+
+func (m *Manager) loadHistory(ctx context.Context, limit int) []store.ToolUpdateRecord {
+	if m.policy.Store == nil {
+		return []store.ToolUpdateRecord{}
+	}
+	recs, err := m.policy.Store.ListToolUpdates(ctx, "", limit)
+	if err != nil || recs == nil {
+		return []store.ToolUpdateRecord{}
+	}
+	return recs
+}
+
+// --- GitHub API & allowlisted HTTP helpers ---
+
+type githubRelease struct {
+	TagName     string        `json:"tag_name"`
+	HTMLURL     string        `json:"html_url"`
+	Body        string        `json:"body"`
+	PublishedAt time.Time     `json:"published_at"`
+	Assets      []githubAsset `json:"assets"`
+}
+
+type githubAsset struct {
+	Name               string `json:"name"`
+	Digest             string `json:"digest"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type githubCommit struct {
+	SHA     string `json:"sha"`
+	HTMLURL string `json:"html_url"`
+	Commit  struct {
+		Message   string `json:"message"`
+		Committer struct {
+			Date time.Time `json:"date"`
+		} `json:"committer"`
+	} `json:"commit"`
+}
+
+func (m *Manager) fetchGitHubRelease(ctx context.Context, rawURL string) (githubRelease, int, error) {
+	var rel githubRelease
+	body, status, err := m.doGitHubGET(ctx, rawURL, maxAPIResponseBytes)
+	if err != nil || status != http.StatusOK {
+		return rel, status, err
+	}
+	if err := json.Unmarshal(body, &rel); err != nil {
+		return rel, status, fmt.Errorf("decode release JSON: %w", err)
+	}
+	return rel, status, nil
+}
+
+func (m *Manager) fetchGitHubCommit(ctx context.Context, rawURL string) (githubCommit, int, error) {
+	var c githubCommit
+	body, status, err := m.doGitHubGET(ctx, rawURL, maxAPIResponseBytes)
+	if err != nil || status != http.StatusOK {
+		return c, status, err
+	}
+	if err := json.Unmarshal(body, &c); err != nil {
+		return c, status, fmt.Errorf("decode commit JSON: %w", err)
+	}
+	return c, status, nil
+}
+
+func (m *Manager) doGitHubGET(ctx context.Context, rawURL string, maxBytes int64) ([]byte, int, error) {
+	if err := m.validateURL(rawURL); err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "nightjar-updater")
+	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" && !isLoopbackURL(rawURL) {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, resp.StatusCode, fmt.Errorf("response exceeded %d bytes", maxBytes)
+	}
+	return b, resp.StatusCode, nil
+}
+
+func (m *Manager) downloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	if err := m.validateURL(rawURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "nightjar-updater")
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("download exceeded %d byte limit", maxBytes)
+	}
+	return b, nil
+}
+
+func (m *Manager) downloadToFileVerified(ctx context.Context, rawURL string, dst io.Writer, maxBytes int64) (string, error) {
+	if err := m.validateURL(rawURL); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "nightjar-updater")
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n > maxBytes {
+		return "", fmt.Errorf("archive exceeded max allowed size of %d bytes", maxBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (m *Manager) validateURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return errors.New("URL missing host")
+	}
+	if m.policy.AllowInsecureLocalhost && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("disallowed URL scheme %q", u.Scheme)
+		}
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("refusing non-HTTPS URL scheme %q for host %s", u.Scheme, host)
+	}
+	for _, allowed := range m.policy.AllowedDownloadHosts {
+		if strings.EqualFold(host, allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing download from non-allowlisted host %q", host)
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// --- Asset matching, checksums & safe extraction ---
+
+func matchReleaseAssets(tool, tag, goos, goarch string, assets []githubAsset) (githubAsset, githubAsset, error) {
+	ver := strings.TrimPrefix(strings.TrimSpace(tag), "v")
+	ext := ".tar.gz"
+	if goos == "windows" {
+		ext = ".zip"
+	}
+	exactName := fmt.Sprintf("%s_%s_%s_%s%s", tool, ver, goos, goarch, ext)
+	altSuffix := fmt.Sprintf("_%s_%s%s", goos, goarch, ext)
+
+	var (
+		matched   githubAsset
+		checksums githubAsset
+		foundBin  bool
+		foundCS   bool
+	)
+	for _, a := range assets {
+		if strings.EqualFold(a.Name, "checksums.txt") {
+			checksums = a
+			foundCS = true
+			continue
+		}
+		if a.Name == exactName {
+			matched = a
+			foundBin = true
+		} else if !foundBin && strings.HasPrefix(a.Name, tool+"_") && strings.HasSuffix(a.Name, altSuffix) {
+			matched = a
+			foundBin = true
+		}
+	}
+	if !foundBin {
+		return githubAsset{}, githubAsset{}, fmt.Errorf("no %s release asset found for %s/%s (expected %s)", tool, goos, goarch, exactName)
+	}
+	if !foundCS {
+		return githubAsset{}, githubAsset{}, fmt.Errorf("release %s is missing checksums.txt (refusing unverified install)", tag)
+	}
+	return matched, checksums, nil
+}
+
+func lookupChecksum(checksumsData []byte, assetName string) (string, error) {
+	sc := bufio.NewScanner(strings.NewReader(string(checksumsData)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		name := strings.TrimPrefix(fields[1], "*")
+		if name == assetName {
+			if !isHexSHA256(hash) {
+				return "", fmt.Errorf("malformed SHA-256 entry for %s", assetName)
+			}
+			return hash, nil
+		}
+	}
+	return "", fmt.Errorf("asset %q not listed in checksums.txt", assetName)
+}
+
+func parseDigestSHA256(digest string) string {
+	d := strings.TrimSpace(strings.ToLower(digest))
+	if !strings.HasPrefix(d, "sha256:") {
+		return ""
+	}
+	hexPart := strings.TrimPrefix(d, "sha256:")
+	if !isHexSHA256(hexPart) {
+		return ""
+	}
+	return hexPart
+}
+
+func extractBinaryFromTarGz(archivePath, targetBinName, outPath string, maxBytes int64) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("open gzip: %w", err)
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read tar entry: %w", err)
+		}
+		clean, err := sanitizeArchiveMember(hdr.Name)
+		if err != nil {
+			return err
+		}
+		if path.Base(clean) != targetBinName {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			return fmt.Errorf("refusing non-regular tar entry for %s (type %d)", targetBinName, hdr.Typeflag)
+		}
+		return writeLimitedFile(tr, outPath, maxBytes)
+	}
+	return fmt.Errorf("binary %q not found inside tar.gz archive", targetBinName)
+}
+
+func extractBinaryFromZip(archivePath, targetBinName, outPath string, maxBytes int64) error {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return fmt.Errorf("open zip: %w", err)
+	}
+	defer zr.Close()
+
+	for _, zf := range zr.File {
+		clean, err := sanitizeArchiveMember(zf.Name)
+		if err != nil {
+			return err
+		}
+		if path.Base(clean) != targetBinName {
+			continue
+		}
+		if zf.FileInfo().IsDir() || zf.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing directory or symlink entry for %s in zip", targetBinName)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		wErr := writeLimitedFile(rc, outPath, maxBytes)
+		_ = rc.Close()
+		return wErr
+	}
+	return fmt.Errorf("binary %q not found inside zip archive", targetBinName)
+}
+
+func sanitizeArchiveMember(name string) (string, error) {
+	if strings.ContainsRune(name, '\x00') {
+		return "", errors.New("refusing archive entry containing NUL byte")
+	}
+	unixName := strings.ReplaceAll(name, "\\", "/")
+	if strings.HasPrefix(unixName, "/") {
+		return "", fmt.Errorf("refusing absolute path in archive: %q", name)
+	}
+	for _, seg := range strings.Split(unixName, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("refusing path traversal in archive: %q", name)
+		}
+	}
+	clean := path.Clean(unixName)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("refusing unsafe archive path: %q", name)
+	}
+	return clean, nil
+}
+
+func writeLimitedFile(r io.Reader, outPath string, maxBytes int64) error {
+	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(r, maxBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(outPath)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(outPath)
+		return closeErr
+	}
+	if n > maxBytes {
+		_ = os.Remove(outPath)
+		return fmt.Errorf("extracted binary exceeded max size %d bytes", maxBytes)
+	}
+	return nil
+}
+
+func copyFileAtomic(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func runVersionCheck(ctx context.Context, binPath string) (string, error) {
+	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(vCtx, binPath, "--version")
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// parseVersionOutput extracts a normalized version token (e.g. `v0.3.0`) from
+// outputs such as `numbat 0.3.0`, `numbat version v0.3.0`, or `gleaner 0.1.0`.
+func parseVersionOutput(tool, raw string) string {
+	line := strings.TrimSpace(strings.Split(raw, "\n")[0])
+	if line == "" {
+		return ""
+	}
+	for _, tok := range strings.Fields(line) {
+		trimmed := strings.Trim(tok, ",()")
+		if strings.EqualFold(trimmed, tool) || strings.EqualFold(trimmed, "version") {
+			continue
+		}
+		if looksLikeVersion(trimmed) {
+			if !strings.HasPrefix(trimmed, "v") && trimmed[0] >= '0' && trimmed[0] <= '9' {
+				return "v" + trimmed
+			}
+			return trimmed
+		}
+	}
+	return line
+}
+
+func looksLikeVersion(tok string) bool {
+	s := strings.TrimPrefix(tok, "v")
+	if len(s) < 3 || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	return strings.Contains(s, ".")
+}
+
+func versionsEqual(a, b string) bool {
+	na := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a)), "v")
+	nb := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(b)), "v")
+	return na != "" && na == nb
+}
+
+func executableName(tool, goos string) string {
+	if goos == "windows" {
+		return tool + ".exe"
+	}
+	return tool
+}
+
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".nightjar-writable-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func isHexSHA40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func shortHex(s string) string {
+	if len(s) <= 12 {
+		return s
+	}
+	return s[:12]
+}
+
+func emptyDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "none"
+	}
+	return s
+}
+
+func truncateOutput(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+// ParseMode validates a user-supplied `--auto-update` mode string.
+func ParseMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", ModeCheck:
+		return ModeCheck, nil
+	case ModeAuto:
+		return ModeAuto, nil
+	case ModeOff:
+		return ModeOff, nil
+	default:
+		return "", fmt.Errorf("invalid auto-update mode %q (expected check, auto, or off)", raw)
+	}
+}
+
+// ParseInterval parses an update check duration like "24h" or "30m".
+func ParseInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultCheckInterval, nil
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid update interval %q", raw)
+	}
+	return d, nil
+}

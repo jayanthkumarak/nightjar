@@ -13,7 +13,8 @@ Thin, local-first AI agent security orchestrator. One static Go binary, embedded
    - **Mode 3 (Liberal Multi-Lens Live + `nightjar audit`)**: Liberally scores every active session by default using fixed, versioned branched-attention lenses (`baseline_agent_v1`, `mcp_skills_persistence_v1`, `supply_chain_diff_v1`, `credential_cloud_egress_v1`), plus pre-redacted overnight `gleaner --batch` sweeps.
    - **Mode 4 (`nightjar tune`)**: Thin Gleaner adapter for detector comparison and `canary: "open-prs"` Numbat YAML rule replay.
 5. **Perplexity Agent API Web-Grounded Investigation (`POST /v1/agent`)**: Complements Guardian Decisions using the same `PERPLEXITY_API_KEY` — run `nightjar investigate` from CLI, trigger live web-grounded CVE/IOC/advisory checks directly inside any Cockpit alert (with multi-turn `previous_response_id` follow-ups and verified `search_results` citations), or swap L2/L3 triage to `--triage perplexity-agent` in Prong 2 / Muse-free environments.
-6. **Authoritative Verdict Floor & Swappable Prong 2 Seams**: Deterministic severity floors that downstream LLMs cannot downgrade, automatic L1/L2 disagreement escalation, and clean Go interfaces (`IngestSource`, `store.Store`, `decider.Client`, `triage.Runner`, `sink.AlertSink`) so Prong 2 client deployments can replace Triage and Cockpit modules without touching core invariants.
+6. **Verified Numbat + Gleaner Auto-Updater (`nightjar update`)**: Keeps Numbat and Gleaner up to date via HTTPS host-allowlisted downloads, dual SHA-256 verification (`checksums.txt` + GitHub immutable asset `digest`), safe symlink/traversal-free extraction, pre-swap `--version` smoke-testing, `.prev` rollback backups, pinned 40-char commit `cargo install --locked` for Gleaner (automatically switching to prebuilt releases when published), optional `numbat hook install` + `TamperMonitor.Rebaseline()`, background `--auto-update=check|auto|off` scheduling, and SQLite audit logging.
+7. **Authoritative Verdict Floor & Swappable Prong 2 Seams**: Deterministic severity floors that downstream LLMs cannot downgrade, automatic L1/L2 disagreement escalation, and clean Go interfaces (`IngestSource`, `store.Store`, `decider.Client`, `triage.Runner`, `sink.AlertSink`) so Prong 2 client deployments can replace Triage and Cockpit modules without touching core invariants.
 
 ## Quickstart
 
@@ -62,6 +63,7 @@ To install the native Tern 1.0.5 Luau plugin (quiet status footer + `nightjar` c
 - `nightjar doctor` — Audit local environment health (Numbat, custom rules, `PERPLEXITY_API_KEY`, Decider for Mac, Muse, OMP, Gleaner, Tern, and 12-agent configs).
 - `nightjar show` — Print a ~20-token posture brief + Cockpit URL for AI agents and Tern.
 - `nightjar investigate` — Web-grounded security investigation via Perplexity Agent API (`POST /v1/agent`) with `--effort`, `--model`, `--alert-id`, `--prev-id`, `--zdr`, and `--json`.
+- `nightjar update` — Check (`--check`) or install SHA-256-verified Numbat and Gleaner updates (`--tool all|numbat|gleaner`, `--refresh-hooks`, `--install-dir`, `--dry-run`, `--json`). Also runs periodically inside `nightjar up` / `nightjar watch` via `--auto-update=check|auto|off` and `--update-interval=24h`.
 - `nightjar watch` — Tail Numbat telemetry with liberal all-session 8k Guardian scoring and auto-discovered multi-agent tamper monitoring (`--cockpit` optional).
 - `nightjar scan <path>` — One-shot scan of an NDJSON file or directory.
 - `nightjar gate` — Guardian Mode 1 synchronous pre-read / pre-action hook gate.

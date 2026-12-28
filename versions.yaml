@@ -4,7 +4,7 @@
 # CI must fail if any service uses a different value (from T0.2).
 
 numbat: v0.3.0       # pinned in T1.2; CI acceptance uses Linux amd64 asset
-gleaner: null       # pin the commit in T2.2, after reading upstream
+gleaner: d8acdce8ea480ce3066ddd59e9630e3c44960227 # pinned upstream main commit (perplexityai/gleaner)
 guardian:
   model: guardian-1-decider   # spec, Component grounding (confirm before Phase 1)
   tokenizer: null   # pin file + SHA-256 in T2.2

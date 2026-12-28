@@ -8,13 +8,19 @@
 package demo
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +36,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
+	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
 
 // Options configures a runnable Nightjar whole-system demo instance.
@@ -54,9 +61,11 @@ type Instance struct {
 	Store       *store.SQLiteStore
 	Pipeline    *engine.Pipeline
 	Cockpit     *cockpit.Server
+	Updater     *updater.Manager
 
 	mockGuardian *httptest.Server
 	mockAgentAPI *httptest.Server
+	mockUpdater  *httptest.Server
 	mu           sync.Mutex
 	seq          atomic.Int64
 	cleanupDir   bool
@@ -106,6 +115,7 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		filepath.Join(homeDir, ".omp"),
 		filepath.Join(homeDir, ".muse"),
 		filepath.Join(homeDir, ".hermes"),
+		filepath.Join(dir, "bin"),
 		filepath.Dir(ndjsonPath),
 		projectDir,
 	} {
@@ -211,14 +221,41 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		}
 	}
 
+	binDir := filepath.Join(dir, "bin")
+	if runtime.GOOS != "windows" {
+		_ = os.WriteFile(filepath.Join(binDir, "numbat"), []byte("#!/bin/sh\necho \"numbat 0.2.9\"\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(binDir, "gleaner"), []byte("#!/bin/sh\necho \"gleaner 0.1.0\"\n"), 0o755)
+	}
+	mockUpdSrv := newDemoUpdaterServer()
+	updMgr := updater.NewManager(updater.Policy{
+		Mode:                   updater.ModeCheck,
+		Interval:               24 * time.Hour,
+		InstallDir:             binDir,
+		RefreshNumbatHooks:     true,
+		APIBaseURL:             mockUpdSrv.URL,
+		AllowInsecureLocalhost: true,
+		Store:                  st,
+		OnHooksRefreshed:       tm.Rebaseline,
+		HookRefresher: func(ctx context.Context, numbatBin string) (string, error) {
+			updatedCfg := `{"hooks":{"PreToolUse":"numbat hook claude-code"},"numbat_schema":"0.5.0"}`
+			if err := os.WriteFile(claudeCfg, []byte(updatedCfg), 0o600); err != nil {
+				return "", err
+			}
+			return "refreshed Claude Code hook to schema 0.5.0", nil
+		},
+	})
+	_, _ = updMgr.Check(ctx)
+
 	inst := &Instance{
 		SandboxDir:   dir,
 		NDJSONPath:   ndjsonPath,
 		DBPath:       dbPath,
 		WatchedCfgs:  watched,
 		Store:        st,
+		Updater:      updMgr,
 		mockGuardian: mockSrv,
 		mockAgentAPI: mockAgentSrv,
+		mockUpdater:  mockUpdSrv,
 		cleanupDir:   cleanup,
 	}
 
@@ -227,6 +264,7 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		Gate:             dc,
 		AgentAPI:         agentCli,
 		AgentAPIMode:     agentMode,
+		Updater:          updMgr,
 		Budget:           budget,
 		IgnorePaths:      []string{"/private/taxes", filepath.Join(homeDir, "Vault")},
 		WatchedConfigs:   watched,
@@ -285,6 +323,9 @@ func (d *Instance) Close() {
 	}
 	if d.mockAgentAPI != nil {
 		d.mockAgentAPI.Close()
+	}
+	if d.mockUpdater != nil {
+		d.mockUpdater.Close()
 	}
 	if d.Store != nil {
 		_ = d.Store.Close()
@@ -939,4 +980,75 @@ func newDemoAgentAPIServer() *httptest.Server {
 			},
 		})
 	}))
+}
+
+func buildDemoTarGz(binName, script string) ([]byte, string) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{
+		Name: binName,
+		Mode: 0o755,
+		Size: int64(len(script)),
+	})
+	_, _ = tw.Write([]byte(script))
+	_ = tw.Close()
+	_ = gz.Close()
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+// newDemoUpdaterServer runs a loopback GitHub Releases emulator serving real
+// SHA-256-checksummed .tar.gz archives for Numbat v0.3.0 and Gleaner v0.2.0-demo
+// so clicking Check / Update in `nightjar demo` exercises the full verification,
+// extraction, smoke-test, atomic-swap, and SQLite audit pipeline offline.
+func newDemoUpdaterServer() *httptest.Server {
+	numbatAsset := fmt.Sprintf("numbat_0.3.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	numbatTar, numbatSHA := buildDemoTarGz("numbat", "#!/bin/sh\necho \"numbat 0.3.0\"\n")
+
+	gleanerAsset := fmt.Sprintf("gleaner_0.2.0-demo_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	gleanerTar, gleanerSHA := buildDemoTarGz("gleaner", "#!/bin/sh\necho \"gleaner 0.2.0-demo\"\n")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/perplexityai/numbat/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v0.3.0",
+				"html_url":     "https://github.com/perplexityai/numbat/releases/tag/v0.3.0",
+				"published_at": "2026-10-19T22:55:27Z",
+				"assets": []map[string]any{
+					{"name": numbatAsset, "digest": "sha256:" + numbatSHA, "browser_download_url": srv.URL + "/dl/" + numbatAsset},
+					{"name": "checksums.txt", "browser_download_url": srv.URL + "/dl/numbat-checksums.txt"},
+				},
+			})
+		case "/dl/" + numbatAsset:
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(numbatTar)
+		case "/dl/numbat-checksums.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = fmt.Fprintf(w, "%s  %s\n", numbatSHA, numbatAsset)
+		case "/repos/perplexityai/gleaner/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v0.2.0-demo",
+				"html_url":     "https://github.com/perplexityai/gleaner",
+				"published_at": "2026-12-16T22:32:57Z",
+				"assets": []map[string]any{
+					{"name": gleanerAsset, "digest": "sha256:" + gleanerSHA, "browser_download_url": srv.URL + "/dl/" + gleanerAsset},
+					{"name": "checksums.txt", "browser_download_url": srv.URL + "/dl/gleaner-checksums.txt"},
+				},
+			})
+		case "/dl/" + gleanerAsset:
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(gleanerTar)
+		case "/dl/gleaner-checksums.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = fmt.Fprintf(w, "%s  %s\n", gleanerSHA, gleanerAsset)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	return srv
 }

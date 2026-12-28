@@ -168,6 +168,20 @@ CREATE TABLE IF NOT EXISTS gate_events (
 	created_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gate_created ON gate_events(id DESC);
+
+CREATE TABLE IF NOT EXISTS tool_updates (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	tool         TEXT NOT NULL,
+	from_version TEXT NOT NULL DEFAULT '',
+	to_version   TEXT NOT NULL DEFAULT '',
+	sha256       TEXT NOT NULL DEFAULT '',
+	channel      TEXT NOT NULL DEFAULT '',
+	status       TEXT NOT NULL,
+	install_path TEXT NOT NULL DEFAULT '',
+	message      TEXT NOT NULL DEFAULT '',
+	created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_updates_tool ON tool_updates(tool, id DESC);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -766,6 +780,51 @@ func (s *SQLiteStore) ListGateEvents(ctx context.Context, limit int) ([]GateEven
 		ev.WebGrounded = wg != 0
 		ev.CreatedAt = parseTS(created)
 		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RecordToolUpdate(ctx context.Context, rec ToolUpdateRecord) error {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO tool_updates (tool, from_version, to_version, sha256, channel, status, install_path, message, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		rec.Tool, rec.FromVersion, rec.ToVersion, rec.SHA256, rec.Channel, rec.Status, rec.InstallPath, rec.Message, fmtTS(rec.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) ListToolUpdates(ctx context.Context, tool string, limit int) ([]ToolUpdateRecord, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if tool != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, tool, from_version, to_version, sha256, channel, status, install_path, message, created_at
+			FROM tool_updates WHERE tool = ? ORDER BY id DESC LIMIT ?`, tool, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, tool, from_version, to_version, sha256, channel, status, install_path, message, created_at
+			FROM tool_updates ORDER BY id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ToolUpdateRecord
+	for rows.Next() {
+		var r ToolUpdateRecord
+		var created string
+		if err := rows.Scan(&r.ID, &r.Tool, &r.FromVersion, &r.ToVersion, &r.SHA256, &r.Channel, &r.Status, &r.InstallPath, &r.Message, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = parseTS(created)
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

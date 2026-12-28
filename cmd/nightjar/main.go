@@ -42,6 +42,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
+	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
 
 func main() {
@@ -65,6 +66,8 @@ func main() {
 		err = cmdShow(args)
 	case "investigate":
 		err = cmdInvestigate(args)
+	case "update":
+		err = cmdUpdate(args)
 	case "watch":
 		err = cmdWatch(args)
 	case "scan":
@@ -109,6 +112,7 @@ Usage:
   nightjar doctor  [--repo DIR]          Verify Numbat, PERPLEXITY_API_KEY, Muse, Gleaner, Tern, and 12-agent coverage
   nightjar show    [--addr HOST:PORT]    Print a ~20-token posture summary + Cockpit URL (for OMP, Muse, Tern, Claude)
   nightjar investigate [flags] [query]   Web-grounded threat check via Perplexity Agent API (POST /v1/agent)
+  nightjar update  [flags]               Check or install SHA-256-verified Numbat & Gleaner updates
   nightjar watch   [flags]               Tail ~/.numbat/records.ndjson with liberal all-session Guardian scoring
   nightjar scan    [flags] <path>        Scan a Numbat NDJSON file or directory
   nightjar gate    [flags]               Guardian Mode 1 synchronous pre-read / pre-action hook gate
@@ -216,7 +220,19 @@ func cmdWatch(args []string) error {
 	cockpitAddr := fs.String("cockpit-addr", "127.0.0.1:7744", "Loopback address for the embedded Cockpit server")
 	openBrowser := fs.Bool("open", false, "Automatically open the Cockpit URL in the default browser")
 	repoRoot := fs.String("repo", ".", "Repository root (for custom Numbat YAML rules & purple-team harness)")
+	autoUpdateMode := fs.String("auto-update", defaultAutoUpdateMode(), "Toolchain auto-update policy for Numbat+Gleaner: check | auto | off")
+	updateInterval := fs.String("update-interval", "24h", "Background Numbat+Gleaner update check interval (e.g. 24h, 6h)")
+	updateInstallDir := fs.String("install-dir", "", "Optional directory for managed Numbat+Gleaner binaries (defaults to writable existing dir or ~/.nightjar/bin)")
+	refreshHooks := fs.Bool("refresh-hooks", false, "Automatically run `numbat hook install` and re-baseline TamperMonitor after upgrading Numbat")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	parsedUpdMode, err := updater.ParseMode(*autoUpdateMode)
+	if err != nil {
+		return err
+	}
+	parsedUpdInterval, err := updater.ParseInterval(*updateInterval)
+	if err != nil {
 		return err
 	}
 
@@ -272,12 +288,27 @@ func cmdWatch(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var onHooksRefreshed func() error
+	if tm != nil {
+		onHooksRefreshed = tm.Rebaseline
+	}
+	updMgr := updater.NewManager(updater.Policy{
+		Mode:               parsedUpdMode,
+		Interval:           parsedUpdInterval,
+		InstallDir:         *updateInstallDir,
+		RefreshNumbatHooks: *refreshHooks,
+		Store:              st,
+		OnHooksRefreshed:   onHooksRefreshed,
+	})
+
+	var ckServer *cockpit.Server
 	if *enableCockpit {
 		home, _ := os.UserHomeDir()
 		ck, err := cockpit.New(cockpit.Config{
 			Store:            st,
 			Gate:             gateCli,
 			AgentAPI:         agentCli,
+			Updater:          updMgr,
 			Budget:           decider.BudgetPolicy{MaxCallsPerHour: *maxHr, MaxCallsPerDay: *maxDay, MaxUSDPerDay: *maxUSD, PricePer1MInput: decider.DefaultPricePer1MInput},
 			IgnorePaths:      splitCSV(*ignoreCSV),
 			WatchedConfigs:   cfgs,
@@ -290,6 +321,7 @@ func cmdWatch(args []string) error {
 		if err != nil {
 			return err
 		}
+		ckServer = ck
 		sinks = append(sinks, ck.AlertSink())
 		go func() {
 			if err := ck.ListenAndServe(ctx, *cockpitAddr); err != nil {
@@ -301,6 +333,16 @@ func cmdWatch(args []string) error {
 			openLocalURL("http://" + *cockpitAddr)
 		}
 	}
+
+	updMgr.StartLoop(ctx, func(rep updater.Report) {
+		if ckServer != nil {
+			ckServer.Broadcast("updates", rep)
+		}
+		if rep.UpdatesAvailable > 0 {
+			fmt.Printf("[%s] toolchain auto-update (%s): %d update(s) available — run `nightjar update` or click Update in Cockpit\n",
+				time.Now().Format(time.Kitchen), rep.Mode, rep.UpdatesAvailable)
+		}
+	})
 
 	ms := &sink.MultiSink{Sinks: sinks}
 
@@ -319,8 +361,8 @@ func cmdWatch(args []string) error {
 		return err
 	}
 
-	fmt.Printf("nightjar watching %s (db=%s, decider=%v, score_all=%v, tamper_files=%d, triage=%s)\n",
-		*filePath, *dbPath, dec != nil, !*flaggedOnly, len(cfgs), *triageMode)
+	fmt.Printf("nightjar watching %s (db=%s, decider=%v, score_all=%v, tamper_files=%d, triage=%s, auto_update=%s)\n",
+		*filePath, *dbPath, dec != nil, !*flaggedOnly, len(cfgs), *triageMode, parsedUpdMode)
 	err = pipe.Watch(ctx, time.Duration(*pollMS)*time.Millisecond, func(rs engine.RunStats, pollErr error) {
 		if pollErr != nil {
 			fmt.Fprintf(os.Stderr, "[%s] poll error: %v\n", time.Now().Format(time.Kitchen), pollErr)
@@ -829,7 +871,17 @@ func cmdCockpit(args []string) error {
 	repo := fs.String("repo", ".", "Repository root")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated IgnorePaths")
 	noOpen := fs.Bool("no-open", false, "Do not open browser automatically")
+	autoUpdateMode := fs.String("auto-update", defaultAutoUpdateMode(), "Toolchain auto-update policy for Numbat+Gleaner: check | auto | off")
+	updateInterval := fs.String("update-interval", "24h", "Background Numbat+Gleaner update check interval")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	parsedUpdMode, err := updater.ParseMode(*autoUpdateMode)
+	if err != nil {
+		return err
+	}
+	parsedUpdInterval, err := updater.ParseInterval(*updateInterval)
+	if err != nil {
 		return err
 	}
 
@@ -853,11 +905,17 @@ func cmdCockpit(args []string) error {
 		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	updMgr := updater.NewManager(updater.Policy{
+		Mode:     parsedUpdMode,
+		Interval: parsedUpdInterval,
+		Store:    st,
+	})
 
 	ck, err := cockpit.New(cockpit.Config{
 		Store:            st,
 		Gate:             gateCli,
 		AgentAPI:         agentCli,
+		Updater:          updMgr,
 		Budget:           decider.DefaultBudgetPolicy(),
 		IgnorePaths:      splitCSV(*ignoreCSV),
 		WatchedConfigs:   cfgs,
@@ -872,6 +930,9 @@ func cmdCockpit(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	updMgr.StartLoop(ctx, func(rep updater.Report) {
+		ck.Broadcast("updates", rep)
+	})
 
 	url := "http://" + *addr
 	fmt.Printf("Nightjar Cockpit serving %s at %s\n", *dbPath, url)
@@ -894,10 +955,14 @@ func cmdDoctor(args []string) error {
 	numbatFile, dbPath, _ := defaultPaths()
 
 	checkBin := func(name string) string {
+		managed := filepath.Join(home, ".nightjar", "bin", name)
+		if fi, err := os.Stat(managed); err == nil && !fi.IsDir() {
+			return "OK (" + managed + " · managed by nightjar update)"
+		}
 		if p, err := exec.LookPath(name); err == nil {
 			return "OK (" + p + ")"
 		}
-		return "not found on PATH (optional)"
+		return "not found on PATH (run `nightjar update` or install manually)"
 	}
 
 	fmt.Println("Nightjar System Doctor")
@@ -930,6 +995,7 @@ func cmdDoctor(args []string) error {
 	fmt.Printf("  Muse Triage CLI     : %s\n", checkBin("muse"))
 	fmt.Printf("  OMP CLI             : %s\n", checkBin("omp"))
 	fmt.Printf("  Gleaner Batch CLI   : %s\n", checkBin("gleaner"))
+	fmt.Printf("  Toolchain Updater   : mode=%s (run `nightjar update --check` or `nightjar update --refresh-hooks`)\n", defaultAutoUpdateMode())
 	fmt.Printf("  Tern Desktop App    : %s\n", checkBin("tern"))
 	if fi, err := os.Stat(dbPath); err == nil {
 		fmt.Printf("  Local SQLite Store  : OK (%s, %.2f MB)\n", dbPath, float64(fi.Size())/(1024*1024))
@@ -946,9 +1012,107 @@ func cmdDoctor(args []string) error {
 	fmt.Println("\nQuickstart:")
 	fmt.Println("  1. Instant isolated demo : nightjar demo")
 	fmt.Println("  2. Live Mac protection   : export PERPLEXITY_API_KEY=... && nightjar up")
-	fmt.Println("  3. Web-grounded check    : nightjar investigate --effort fast \"Summarize OWASP ASI01 agent goal hijack\"")
-	fmt.Println("  4. Offline self-test     : nightjar purple")
+	fmt.Println("  3. Update Numbat+Gleaner : nightjar update --check   (or `nightjar update --refresh-hooks`)")
+	fmt.Println("  4. Web-grounded check    : nightjar investigate --effort fast \"Summarize OWASP ASI01 agent goal hijack\"")
+	fmt.Println("  5. Offline self-test     : nightjar purple")
 	return nil
+}
+
+func defaultAutoUpdateMode() string {
+	if v := strings.TrimSpace(os.Getenv("NIGHTJAR_AUTO_UPDATE")); v != "" {
+		return v
+	}
+	return updater.ModeCheck
+}
+
+// cmdUpdate checks or installs cryptographically verified Numbat and Gleaner
+// updates with SHA-256 verification, atomic swap, and SQLite audit logging.
+func cmdUpdate(args []string) error {
+	_, defDB, _ := defaultPaths()
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "Check upstream Numbat and Gleaner versions without installing")
+	tool := fs.String("tool", "all", "Tool to update: all | numbat | gleaner")
+	installDir := fs.String("install-dir", "", "Target binary directory (defaults to existing writable dir or ~/.nightjar/bin)")
+	refreshHooks := fs.Bool("refresh-hooks", false, "Run `numbat hook install` after upgrading Numbat")
+	dryRun := fs.Bool("dry-run", false, "Verify plan without writing binaries")
+	force := fs.Bool("force", false, "Reinstall even if installed version matches latest")
+	dbPath := fs.String("db", defDB, "SQLite WAL database path for update audit history")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var st *store.SQLiteStore
+	if opened, err := store.OpenSQLite(*dbPath); err == nil {
+		st = opened
+		defer st.Close()
+	}
+
+	mgr := updater.NewManager(updater.Policy{
+		Mode:               updater.ModeCheck,
+		InstallDir:         *installDir,
+		RefreshNumbatHooks: *refreshHooks,
+		Store:              st,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	if *checkOnly {
+		rep, err := mgr.Check(ctx)
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+			return err
+		}
+		fmt.Printf("Nightjar Toolchain Update Check (install_dir=%s)\n", rep.InstallDir)
+		for _, t := range rep.Tools {
+			inst := t.InstalledVersion
+			if inst == "" {
+				inst = "not installed"
+			}
+			lat := t.LatestVersion
+			if lat == "" {
+				lat = "unknown"
+			}
+			fmt.Printf("  - %-8s installed=%-14s latest=%-14s channel=%-20s status=%s\n",
+				t.Tool, inst, lat, t.Channel, t.Status)
+			if t.Error != "" {
+				fmt.Printf("      error: %s\n", t.Error)
+			} else if t.Notes != "" {
+				fmt.Printf("      note : %s\n", t.Notes)
+			}
+		}
+		if rep.UpdatesAvailable > 0 {
+			fmt.Printf("\n%d update(s) available. Run `nightjar update --refresh-hooks` to install verified binaries.\n", rep.UpdatesAvailable)
+		} else if err == nil {
+			fmt.Println("\nAll managed sensor binaries are up to date.")
+		}
+		return err
+	}
+
+	summary, err := mgr.Apply(ctx, updater.ApplyOptions{
+		Tool:         *tool,
+		RefreshHooks: *refreshHooks,
+		DryRun:       *dryRun,
+		Force:        *force,
+	})
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(summary)
+		return err
+	}
+	fmt.Printf("Nightjar Toolchain Update Results (%s)\n", summary.AppliedAt.Format(time.RFC3339))
+	for _, r := range summary.Results {
+		fmt.Printf("  - %-8s %-10s %s -> %s | %s\n",
+			r.Tool, strings.ToUpper(r.Status), r.FromVersion, r.ToVersion, r.Message)
+		if r.InstallPath != "" {
+			fmt.Printf("      path: %s\n", r.InstallPath)
+		}
+	}
+	return err
 }
 
 func localDeciderReachable() bool {
