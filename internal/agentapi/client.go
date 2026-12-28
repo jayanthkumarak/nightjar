@@ -12,6 +12,8 @@ package agentapi
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -330,7 +332,22 @@ func NewClient(cfg Config) *Client {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 90 * time.Second}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if certFile := strings.TrimSpace(os.Getenv("SSL_CERT_FILE")); certFile != "" {
+			if pemBytes, err := os.ReadFile(certFile); err == nil {
+				pool, err := x509.SystemCertPool()
+				if err != nil || pool == nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(pemBytes) {
+					if tr.TLSClientConfig == nil {
+						tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+					}
+					tr.TLSClientConfig.RootCAs = pool
+				}
+			}
+		}
+		hc = &http.Client{Timeout: 90 * time.Second, Transport: tr}
 	}
 	retries := cfg.MaxRetries
 	if retries <= 0 {

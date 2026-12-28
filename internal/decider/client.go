@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +166,7 @@ func NewHTTPClient(cfg HTTPConfig) *HTTPClient {
 		cfg.Model = DefaultModel
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		cfg.HTTPClient = newDefaultHTTPClient(30 * time.Second)
 	}
 	if cfg.Budget.PricePer1MInput <= 0 {
 		cfg.Budget.PricePer1MInput = DefaultPricePer1MInput
@@ -433,6 +436,25 @@ func (c *HTTPClient) scoreLens(ctx context.Context, content, contentHash string,
 		return out, nil
 	}
 	return Response{}, lastErr
+}
+
+func newDefaultHTTPClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if certFile := strings.TrimSpace(os.Getenv("SSL_CERT_FILE")); certFile != "" {
+		if pemBytes, err := os.ReadFile(certFile); err == nil {
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if pool.AppendCertsFromPEM(pemBytes) {
+				if tr.TLSClientConfig == nil {
+					tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+				}
+				tr.TLSClientConfig.RootCAs = pool
+			}
+		}
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
 func maxNoulIn(resp Response) float64 {
