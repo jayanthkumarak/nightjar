@@ -210,3 +210,25 @@ func TestZDROmitsStoreTrueAndPreviousResponseID(t *testing.T) {
 		t.Fatalf("expected ZDR mode to set store=false, got %v", body["store"])
 	}
 }
+
+func TestResolveAPIKeyWithSourcePrecedence(t *testing.T) {
+	t.Setenv("NIGHTJAR_DISABLE_KEYCHAIN", "1")
+	ResetKeychainCache()
+	t.Cleanup(ResetKeychainCache)
+
+	t.Setenv("PERPLEXITY_API_KEY", "")
+	t.Setenv("PPLX_API_KEY", "")
+	if k, src := ResolveAPIKeyWithSource(); k != "" || src != "" {
+		t.Fatalf("expected empty key when env unset and keychain disabled, got len=%d src=%q", len(k), src)
+	}
+
+	t.Setenv("PPLX_API_KEY", "legacy-test-key")
+	if k, src := ResolveAPIKeyWithSource(); k != "legacy-test-key" || src != "env:PPLX_API_KEY" {
+		t.Fatalf("expected legacy env fallback, got src=%q", src)
+	}
+
+	t.Setenv("PERPLEXITY_API_KEY", "primary-test-key")
+	if k, src := ResolveAPIKeyWithSource(); k != "primary-test-key" || src != "env:PERPLEXITY_API_KEY" {
+		t.Fatalf("expected primary env precedence, got src=%q", src)
+	}
+}

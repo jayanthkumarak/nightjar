@@ -20,8 +20,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"os/user"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/redact"
@@ -29,12 +33,27 @@ import (
 )
 
 const (
-	DefaultBaseURL = "https://api.perplexity.ai"
-	DefaultEffort  = "low"
+	DefaultBaseURL  = "https://api.perplexity.ai"
+	DefaultEffort   = "low"
+	KeychainService = "nightjar.perplexity.api_key"
 )
 
-// ErrMissingAPIKey indicates neither PERPLEXITY_API_KEY nor PPLX_API_KEY is set.
-var ErrMissingAPIKey = errors.New("PERPLEXITY_API_KEY is not set; create one at https://console.perplexity.ai and export PERPLEXITY_API_KEY in your terminal")
+// ErrMissingAPIKey indicates neither PERPLEXITY_API_KEY, PPLX_API_KEY, nor macOS Keychain has a key.
+var ErrMissingAPIKey = errors.New("Perplexity API key is not configured; save it to macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY")
+
+var (
+	keychainMu      sync.Mutex
+	keychainChecked bool
+	keychainCached  string
+)
+
+// ResetKeychainCache clears the in-process macOS Keychain lookup cache (primarily for tests).
+func ResetKeychainCache() {
+	keychainMu.Lock()
+	keychainChecked = false
+	keychainCached = ""
+	keychainMu.Unlock()
+}
 
 // APIError wraps a non-200 HTTP response from POST /v1/agent without ever
 // exposing the Bearer API key.
@@ -57,12 +76,61 @@ func (e *APIError) Error() string {
 }
 
 // ResolveAPIKey reads PERPLEXITY_API_KEY first (official standard), falling back
-// to legacy PPLX_API_KEY if present. Never logs or prints the returned secret.
+// to legacy PPLX_API_KEY and then Apple macOS Keychain (service
+// "nightjar.perplexity.api_key") on darwin hosts. Never logs or prints the secret.
 func ResolveAPIKey() string {
+	key, _ := ResolveAPIKeyWithSource()
+	return key
+}
+
+// ResolveAPIKeyWithSource returns the resolved Perplexity API key together with
+// a non-sensitive label describing where it came from:
+// "env:PERPLEXITY_API_KEY", "env:PPLX_API_KEY", "macos_keychain", or "".
+func ResolveAPIKeyWithSource() (string, string) {
 	if v := strings.TrimSpace(os.Getenv("PERPLEXITY_API_KEY")); v != "" {
-		return v
+		return v, "env:PERPLEXITY_API_KEY"
 	}
-	return strings.TrimSpace(os.Getenv("PPLX_API_KEY"))
+	if v := strings.TrimSpace(os.Getenv("PPLX_API_KEY")); v != "" {
+		return v, "env:PPLX_API_KEY"
+	}
+	if v := readMacOSKeychainKey(); v != "" {
+		return v, "macos_keychain"
+	}
+	return "", ""
+}
+
+func readMacOSKeychainKey() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("NIGHTJAR_DISABLE_KEYCHAIN"))); v == "1" || v == "true" || v == "yes" {
+		return ""
+	}
+	keychainMu.Lock()
+	defer keychainMu.Unlock()
+	if keychainChecked {
+		return keychainCached
+	}
+	keychainChecked = true
+
+	account := strings.TrimSpace(os.Getenv("USER"))
+	if account == "" {
+		if u, err := user.Current(); err == nil && u != nil {
+			account = strings.TrimSpace(u.Username)
+		}
+	}
+	args := []string{"find-generic-password", "-s", KeychainService, "-w"}
+	if account != "" {
+		args = []string{"find-generic-password", "-a", account, "-s", KeychainService, "-w"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "security", args...).Output()
+	if err != nil {
+		return ""
+	}
+	keychainCached = strings.TrimSpace(string(out))
+	return keychainCached
 }
 
 // InputMessage is one turn in an input array for explicit multi-turn replay.

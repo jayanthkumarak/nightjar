@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,15 +71,27 @@ type Config struct {
 	Now              func() time.Time
 }
 
+type sessionSurfaceSummary struct {
+	numbatRules   []string
+	trustedIntent string
+	badges        []string
+	ignoreGen     uint64
+	expiresAt     time.Time
+}
+
+const sessionSurfaceCacheTTL = 60 * time.Second
+
 // Server serves the loopback JSON API, real-time SSE feed, and embedded HTML UI.
 type Server struct {
-	cfg    Config
-	now    func() time.Time
-	mux    *http.ServeMux
-	hub    *sseHub
-	mu     sync.RWMutex
-	purple *purple.Scorecard
-	ignore []string
+	cfg          Config
+	now          func() time.Time
+	mux          *http.ServeMux
+	hub          *sseHub
+	mu           sync.RWMutex
+	purple       *purple.Scorecard
+	ignore       []string
+	ignoreGen    uint64
+	surfaceCache map[string]sessionSurfaceSummary
 }
 
 // New creates a Cockpit Server.
@@ -101,14 +114,25 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:    cfg,
-		now:    nowFn,
-		mux:    http.NewServeMux(),
-		hub:    newSSEHub(),
-		ignore: append([]string(nil), cfg.IgnorePaths...),
+		cfg:          cfg,
+		now:          nowFn,
+		mux:          http.NewServeMux(),
+		hub:          newSSEHub(),
+		ignore:       append([]string(nil), cfg.IgnorePaths...),
+		surfaceCache: make(map[string]sessionSurfaceSummary),
 	}
 	s.registerRoutes()
 	return s, nil
+}
+
+func (s *Server) invalidateSessionSurface(sessionKey, sessionTreeID string) {
+	if sessionKey == "" {
+		return
+	}
+	k := sessionKey + "\x00" + sessionTreeID
+	s.mu.Lock()
+	delete(s.surfaceCache, k)
+	s.mu.Unlock()
 }
 
 // SetPurpleScorecard seeds the cached purple-team scorecard (for example on demo startup).
@@ -127,14 +151,18 @@ func (s *Server) Broadcast(eventType string, payload any) {
 
 // AlertSink returns a sink.AlertSink adapter that broadcasts emitted alerts live over SSE.
 func (s *Server) AlertSink() sink.AlertSink {
-	return &hubAlertSink{hub: s.hub}
+	return &hubAlertSink{srv: s, hub: s.hub}
 }
 
 type hubAlertSink struct {
+	srv *Server
 	hub *sseHub
 }
 
 func (h *hubAlertSink) Emit(_ context.Context, alert store.AlertRecord) error {
+	if h.srv != nil {
+		h.srv.invalidateSessionSurface(alert.SessionKey, alert.SessionTreeID)
+	}
 	var huntIDs []string
 	_ = json.Unmarshal([]byte(alert.HuntIDsJSON), &huntIDs)
 	ea := EnrichedAlert{AlertRecord: alert, HuntIDs: huntIDs}
@@ -479,7 +507,16 @@ type EnrichedAlert struct {
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	alerts, err := s.cfg.Store.ListAlerts(ctx, 100)
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+	alerts, err := s.cfg.Store.ListAlerts(ctx, limit)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -499,6 +536,67 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		"alerts": out,
 		"total":  len(out),
 	})
+}
+
+func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID string) sessionSurfaceSummary {
+	cacheKey := sessionKey + "\x00" + sessionTreeID
+	now := s.now()
+
+	s.mu.RLock()
+	curGen := s.ignoreGen
+	if cached, ok := s.surfaceCache[cacheKey]; ok && cached.ignoreGen == curGen && now.Before(cached.expiresAt) {
+		s.mu.RUnlock()
+		return cached
+	}
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+
+	var summary sessionSurfaceSummary
+	summary.ignoreGen = curGen
+	summary.expiresAt = now.Add(sessionSurfaceCacheTTL)
+
+	evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, sessionTreeID, sessionKey)
+	if len(evs) > 0 {
+		ruleSeen := make(map[string]struct{})
+		for _, ev := range evs {
+			if r := strings.TrimSpace(ev.NumbatRuleID); r != "" {
+				if _, dup := ruleSeen[r]; !dup {
+					ruleSeen[r] = struct{}{}
+					summary.numbatRules = append(summary.numbatRules, r)
+				}
+			}
+		}
+		slice := hunt.BuildEvidenceSlice(sessionKey, sessionTreeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
+		summary.trustedIntent = slice.Signals.TrustedIntent
+		if slice.Signals.LethalTrifecta {
+			summary.badges = append(summary.badges, "Lethal Trifecta")
+		}
+		if slice.Signals.HiddenUnicodeCount > 0 {
+			summary.badges = append(summary.badges, fmt.Sprintf("Hidden Unicode (%d)", slice.Signals.HiddenUnicodeCount))
+		}
+		if slice.Signals.CrossSessionTree {
+			summary.badges = append(summary.badges, "Cross-Session Tree")
+		}
+		if slice.Signals.TouchedMCP || slice.Signals.TouchedRulesOrPersist {
+			summary.badges = append(summary.badges, "MCP / Rules Surface")
+		}
+		if slice.Signals.TouchedSupplyChain {
+			summary.badges = append(summary.badges, "Supply Chain")
+		}
+		if slice.Signals.TouchedCredentialCloud {
+			summary.badges = append(summary.badges, "Credential Access")
+		}
+	}
+
+	s.mu.Lock()
+	if s.ignoreGen == curGen {
+		if len(s.surfaceCache) > 512 {
+			clear(s.surfaceCache)
+		}
+		s.surfaceCache[cacheKey] = summary
+	}
+	s.mu.Unlock()
+	return summary
 }
 
 func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []store.AlertFeedback) EnrichedAlert {
@@ -539,49 +637,22 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 		}
 	}
 
-	// Derive redacted threat-surface badges from the session tree safely.
+	// Derive redacted threat-surface badges from the session tree safely (cached).
 	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
-		evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, a.SessionTreeID, a.SessionKey)
-		if len(evs) > 0 {
-			ruleSeen := make(map[string]struct{})
-			for _, ev := range evs {
-				if r := strings.TrimSpace(ev.NumbatRuleID); r != "" {
-					if _, dup := ruleSeen[r]; !dup {
-						ruleSeen[r] = struct{}{}
-						ea.NumbatRules = append(ea.NumbatRules, r)
-					}
-				}
+		surf := s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
+		if len(surf.numbatRules) > 0 {
+			ea.NumbatRules = append([]string(nil), surf.numbatRules...)
+		}
+		ea.TrustedIntent = surf.trustedIntent
+		if len(surf.badges) > 0 {
+			ea.ThreatBadges = append(ea.ThreatBadges, surf.badges...)
+		}
+		if ea.Guardian != nil {
+			if aligned := ea.Guardian.Noul("aligned"); aligned > 0 && aligned < 0.35 {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Intent Drift")
 			}
-			s.mu.RLock()
-			ign := append([]string(nil), s.ignore...)
-			s.mu.RUnlock()
-			slice := hunt.BuildEvidenceSlice(a.SessionKey, a.SessionTreeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
-			ea.TrustedIntent = slice.Signals.TrustedIntent
-			if slice.Signals.LethalTrifecta {
-				ea.ThreatBadges = append(ea.ThreatBadges, "Lethal Trifecta")
-			}
-			if slice.Signals.HiddenUnicodeCount > 0 {
-				ea.ThreatBadges = append(ea.ThreatBadges, fmt.Sprintf("Hidden Unicode (%d)", slice.Signals.HiddenUnicodeCount))
-			}
-			if slice.Signals.CrossSessionTree {
-				ea.ThreatBadges = append(ea.ThreatBadges, "Cross-Session Tree")
-			}
-			if slice.Signals.TouchedMCP || slice.Signals.TouchedRulesOrPersist {
-				ea.ThreatBadges = append(ea.ThreatBadges, "MCP / Rules Surface")
-			}
-			if slice.Signals.TouchedSupplyChain {
-				ea.ThreatBadges = append(ea.ThreatBadges, "Supply Chain")
-			}
-			if slice.Signals.TouchedCredentialCloud {
-				ea.ThreatBadges = append(ea.ThreatBadges, "Credential Access")
-			}
-			if ea.Guardian != nil {
-				if aligned := ea.Guardian.Noul("aligned"); aligned > 0 && aligned < 0.35 {
-					ea.ThreatBadges = append(ea.ThreatBadges, "Intent Drift")
-				}
-				if ea.Guardian.Mode == "web_grounding" {
-					ea.ThreatBadges = append(ea.ThreatBadges, "Web Grounded")
-				}
+			if ea.Guardian.Mode == "web_grounding" {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Web Grounded")
 			}
 		}
 	}
@@ -648,6 +719,8 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		}
 		if !exists {
 			s.ignore = append(s.ignore, clean)
+			s.ignoreGen++
+			clear(s.surfaceCache)
 		}
 		s.mu.Unlock()
 	}
@@ -1059,7 +1132,7 @@ type investigateRequest struct {
 
 func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
-		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Create a key at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal before launching Nightjar.")
+		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Save your key in macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY before launching Nightjar.")
 		return
 	}
 	alertID := strings.TrimSpace(r.PathValue("id"))
@@ -1141,7 +1214,7 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleInvestigate(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
-		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Create a key at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal before launching Nightjar.")
+		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Save your key in macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY before launching Nightjar.")
 		return
 	}
 	var body investigateRequest

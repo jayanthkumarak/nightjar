@@ -985,12 +985,17 @@ func cmdDoctor(args []string) error {
 	} else {
 		fmt.Printf("  Custom Numbat YAML  : not found at %s\n", rulesPath)
 	}
-	if os.Getenv("PERPLEXITY_API_KEY") != "" {
-		fmt.Printf("  Perplexity API Key  : OK (PERPLEXITY_API_KEY set · powers both Guardian /v1/decisions & Agent API /v1/agent)\n")
-	} else if os.Getenv("PPLX_API_KEY") != "" {
-		fmt.Printf("  Perplexity API Key  : OK (legacy PPLX_API_KEY set · prefer exporting PERPLEXITY_API_KEY)\n")
+	if _, keySrc := agentapi.ResolveAPIKeyWithSource(); keySrc != "" {
+		switch keySrc {
+		case "macos_keychain":
+			fmt.Printf("  Perplexity API Key  : OK (macOS Keychain · %s · powers both Guardian /v1/decisions & Agent API /v1/agent)\n", agentapi.KeychainService)
+		case "env:PERPLEXITY_API_KEY":
+			fmt.Printf("  Perplexity API Key  : OK (PERPLEXITY_API_KEY set · powers both Guardian /v1/decisions & Agent API /v1/agent)\n")
+		default:
+			fmt.Printf("  Perplexity API Key  : OK (legacy PPLX_API_KEY set · prefer macOS Keychain or PERPLEXITY_API_KEY)\n")
+		}
 	} else {
-		fmt.Printf("  Perplexity API Key  : missing (create one at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal; `nightjar demo` works offline)\n")
+		fmt.Printf("  Perplexity API Key  : missing (save in macOS Keychain with `security add-generic-password -U -a \"$USER\" -s %q -w` or export PERPLEXITY_API_KEY; `nightjar demo` works offline)\n", agentapi.KeychainService)
 	}
 	// Check optional local Decider for Mac (no API key required on Apple Silicon).
 	if localDeciderReachable() {
@@ -1149,7 +1154,7 @@ func cmdInvestigate(args []string) error {
 
 	apiKey := agentapi.ResolveAPIKey()
 	if apiKey == "" {
-		return fmt.Errorf("PERPLEXITY_API_KEY is not set. Create an API key in https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your own terminal")
+		return agentapi.ErrMissingAPIKey
 	}
 
 	question := strings.TrimSpace(strings.Join(fs.Args(), " "))
