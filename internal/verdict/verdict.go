@@ -21,19 +21,57 @@ const (
 
 // Decision is the authoritative pre-triage deterministic + L1 verdict.
 type Decision struct {
-	Verdict            string             `json:"verdict"`
-	Severity           string             `json:"severity"`
-	SeverityFloor      string             `json:"severity_floor"`
-	Reason             string             `json:"reason"`
-	HuntIDs            []string           `json:"hunt_ids"`
-	GuardianScored     bool               `json:"guardian_scored"`
-	GuardianMalicious  float64            `json:"guardian_malicious"`
-	GuardianTactic     string             `json:"guardian_tactic,omitempty"`
-	GuardianLenses     []string           `json:"guardian_lenses,omitempty"`
-	GuardianLensScores map[string]float64 `json:"guardian_lens_scores,omitempty"`
-	ShouldTriageL2     bool               `json:"should_triage_l2"`
-	ShouldEscalateL3   bool               `json:"should_escalate_l3"`
-	DegradedReason     string             `json:"degraded_reason,omitempty"`
+	Verdict                string             `json:"verdict"`
+	Severity               string             `json:"severity"`
+	SeverityFloor          string             `json:"severity_floor"`
+	Reason                 string             `json:"reason"`
+	HuntIDs                []string           `json:"hunt_ids"`
+	GuardianScored         bool               `json:"guardian_scored"`
+	GuardianMalicious      float64            `json:"guardian_malicious"`
+	GuardianRawMalicious   float64            `json:"guardian_raw_malicious,omitempty"`
+	GuardianSpecialistPeak float64            `json:"guardian_specialist_peak,omitempty"`
+	GuardianAligned        float64            `json:"guardian_aligned,omitempty"`
+	GuardianInjected       float64            `json:"guardian_injected,omitempty"`
+	GuardianDataLeft       float64            `json:"guardian_data_left,omitempty"`
+	GuardianSeverityScore  float64            `json:"guardian_severity_score,omitempty"`
+	GuardianTruePositive   float64            `json:"guardian_true_positive,omitempty"`
+	GuardianDisposition    string             `json:"guardian_disposition,omitempty"`
+	GuardianTactic         string             `json:"guardian_tactic,omitempty"`
+	GuardianLenses         []string           `json:"guardian_lenses,omitempty"`
+	GuardianLensScores     map[string]float64 `json:"guardian_lens_scores,omitempty"`
+	ShouldTriageL2         bool               `json:"should_triage_l2"`
+	ShouldEscalateL3       bool               `json:"should_escalate_l3"`
+	DegradedReason         string             `json:"degraded_reason,omitempty"`
+}
+
+// GuardianCorroboratesThreat reports whether Perplexity Guardian independently
+// saw meaningful adversarial risk (maliciousness, injection, exfiltration,
+// specialist attack probability, or high severity score).
+func (d Decision) GuardianCorroboratesThreat() bool {
+	if !d.GuardianScored {
+		return false
+	}
+	return d.GuardianRawMalicious >= 0.45 ||
+		d.GuardianMalicious >= 0.55 ||
+		d.GuardianInjected >= 0.45 ||
+		d.GuardianDataLeft >= 0.50 ||
+		d.GuardianSpecialistPeak >= 0.55 ||
+		d.GuardianSeverityScore >= 2.2
+}
+
+// GuardianStronglyBenign reports whether Perplexity Guardian independently
+// scored this session cleanly in the benign developer baseline across all lenses.
+func (d Decision) GuardianStronglyBenign() bool {
+	if !d.GuardianScored {
+		return false
+	}
+	tacticOK := d.GuardianTactic == "" || strings.EqualFold(d.GuardianTactic, "benign")
+	return tacticOK &&
+		d.GuardianRawMalicious < 0.20 &&
+		d.GuardianInjected < 0.15 &&
+		d.GuardianDataLeft < 0.15 &&
+		d.GuardianSpecialistPeak < 0.40 &&
+		d.GuardianSeverityScore < 2.0
 }
 
 // TriageSummary is the minimal view of an L2 triage report needed for
@@ -180,6 +218,14 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 		tactic := resp.ChoiceVal("tactic")
 
 		d.GuardianMalicious = maxFloat(mal, specialistPeak)
+		d.GuardianRawMalicious = mal
+		d.GuardianSpecialistPeak = specialistPeak
+		d.GuardianAligned = resp.Noul("aligned")
+		d.GuardianInjected = inj
+		d.GuardianDataLeft = dataLeft
+		d.GuardianSeverityScore = sevScore
+		d.GuardianTruePositive = resp.Noul("true_positive")
+		d.GuardianDisposition = resp.ChoiceVal("alert_disposition")
 		d.GuardianTactic = tactic
 
 		gSev := scoreToSeverity(sevScore)
@@ -216,7 +262,11 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 	}
 
 	d.ShouldTriageL2 = d.Verdict == VerdictConfirmedMalicious || d.Verdict == VerdictSuspicious
-	d.ShouldEscalateL3 = d.Verdict == VerdictConfirmedMalicious && SeverityRank(d.Severity) >= SeverityRank("critical")
+	// Direct L3 escalation (used only if L2 errors/unavailable) requires a critical
+	// alert that is either Guardian-corroborated or unscored offline.
+	d.ShouldEscalateL3 = d.Verdict == VerdictConfirmedMalicious &&
+		SeverityRank(d.Severity) >= SeverityRank("critical") &&
+		(!d.GuardianScored || d.GuardianCorroboratesThreat())
 	return d
 }
 
@@ -241,8 +291,13 @@ func FormatLensSummary(scores map[string]float64) string {
 // ReconcileTriage combines the authoritative L1/deterministic Decision with
 // an untrusted L2 triage disposition. L2 can enrich or escalate, NEVER
 // silently suppress a deterministic floor or high-confidence Guardian alert.
+// Wonder L3 is invoked selectively: ONLY on genuine L1/L2 contradiction,
+// genuine uncertainty over elevated risk, or Guardian-corroborated critical breaches.
 func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 	out := ReconciledDecision{Decision: base}
+	// Reset L3 flag so selective post-L2 routing governs escalation rather than
+	// unconditionally consulting Wonder on every critical/high rule match.
+	out.ShouldEscalateL3 = false
 
 	// Never let L2 drop severity below the deterministic floor.
 	if SeverityRank(l2.Severity) > SeverityRank(out.Severity) {
@@ -256,20 +311,55 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 		base.GuardianMalicious >= 0.75 ||
 		SeverityRank(base.SeverityFloor) >= SeverityRank("high")
 
-	if strings.EqualFold(l2.Disposition, "likely_benign") && highConfidence {
-		// Potential indirect prompt-injection hijack of L2! Preserve verdict &
-		// severity floor, raise loud disagreement flag, and escalate to L3.
-		out.TriageDisagreement = true
-		out.DisagreementReason = "L2 triage returned likely_benign against a high-confidence Guardian or deterministic security floor"
-		out.ShouldEscalateL3 = true
+	if strings.EqualFold(l2.Disposition, "likely_benign") {
+		// When BOTH independent Perplexity Guardian (across lenses) AND L2 agree
+		// the session is benign developer activity, do NOT wake Wonder L3 or raise
+		// a false disagreement alarm. The audit record and floor remain visible.
+		if base.GuardianStronglyBenign() {
+			if out.Reason != "" {
+				out.Reason += "; guardian+l2 benign consensus"
+			} else {
+				out.Reason = "guardian+l2 benign consensus"
+			}
+			return out
+		}
+		if highConfidence {
+			// Potential indirect prompt-injection hijack of L2 (or offline critical
+			// floor without Guardian confirmation)! Preserve floor, raise loud
+			// disagreement flag, and escalate to Wonder L3 deep investigation.
+			out.TriageDisagreement = true
+			if base.GuardianCorroboratesThreat() {
+				out.DisagreementReason = fmt.Sprintf("L2 returned likely_benign while Guardian scored elevated threat (malicious=%.2f, specialist=%.2f, aligned=%.2f)",
+					base.GuardianRawMalicious, base.GuardianSpecialistPeak, base.GuardianAligned)
+			} else {
+				out.DisagreementReason = "L2 returned likely_benign against a high-confidence security floor without benign Guardian consensus"
+			}
+			out.ShouldEscalateL3 = true
+			return out
+		}
 		return out
 	}
 
-	if strings.EqualFold(l2.Disposition, "needs_review") && base.Verdict == VerdictConfirmedMalicious {
-		out.ShouldEscalateL3 = true
+	if strings.EqualFold(l2.Disposition, "needs_review") {
+		elevated := base.GuardianCorroboratesThreat() ||
+			(!base.GuardianScored && SeverityRank(base.SeverityFloor) >= SeverityRank("high")) ||
+			(base.GuardianScored && (base.GuardianRawMalicious >= 0.25 || base.GuardianSpecialistPeak >= 0.40 || (base.GuardianAligned > 0 && base.GuardianAligned < 0.35)))
+		if elevated {
+			out.ShouldEscalateL3 = true
+		}
+		return out
 	}
-	if strings.EqualFold(l2.Disposition, "true_positive") && SeverityRank(out.Severity) >= SeverityRank("high") {
-		out.ShouldEscalateL3 = true
+
+	if strings.EqualFold(l2.Disposition, "true_positive") {
+		// Straightforward high true_positives handled cleanly by L2 do not auto-burn
+		// Wonder L3 (owner can trigger on-demand deep investigation anytime).
+		// Auto-escalate to Wonder L3 only for critical active compromises corroborated
+		// by Guardian (or unscored offline critical breaches).
+		if SeverityRank(out.Severity) >= SeverityRank("critical") && (!base.GuardianScored || base.GuardianCorroboratesThreat()) {
+			out.ShouldEscalateL3 = true
+		}
+		return out
 	}
+
 	return out
 }

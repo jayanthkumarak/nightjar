@@ -167,6 +167,14 @@ func buildAgentAPIClient(st store.Store, apiKey string, zdr bool) *agentapi.Clie
 
 func buildTriageRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client) triage.Runner {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "auto":
+		if bin, err := exec.LookPath("muse"); err == nil && bin != "" {
+			return triage.NewMuseRunner(triage.MuseConfig{Binary: bin, L2Model: l2Model, L3Model: l3Model})
+		}
+		if agentCli != nil && agentCli.IsConfigured() {
+			return triage.NewAgentAPIRunner(agentCli)
+		}
+		return nil
 	case "muse":
 		return triage.NewMuseRunner(triage.MuseConfig{L2Model: l2Model, L3Model: l3Model})
 	case "omp":
@@ -308,6 +316,7 @@ func cmdWatch(args []string) error {
 			Store:            st,
 			Gate:             gateCli,
 			AgentAPI:         agentCli,
+			Triage:           tri,
 			Updater:          updMgr,
 			Budget:           decider.BudgetPolicy{MaxCallsPerHour: *maxHr, MaxCallsPerDay: *maxDay, MaxUSDPerDay: *maxUSD, PricePer1MInput: decider.DefaultPricePer1MInput},
 			IgnorePaths:      splitCSV(*ignoreCSV),
@@ -350,6 +359,7 @@ func cmdWatch(args []string) error {
 		Store:            st,
 		Source:           src,
 		Decider:          dec,
+		AgentAPI:         agentCli,
 		Triage:           tri,
 		Sink:             ms,
 		Tamper:           tm,
@@ -460,6 +470,7 @@ func cmdScan(args []string) error {
 			Store:            st,
 			Source:           src,
 			Decider:          dec,
+			AgentAPI:         agentCli,
 			Triage:           tri,
 			Sink:             &sink.SQLiteSink{Store: st},
 			IgnorePaths:      splitCSV(*ignoreCSV),
@@ -911,6 +922,7 @@ func cmdCockpit(args []string) error {
 		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	tri := buildTriageRunner("auto", triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
 	updMgr := updater.NewManager(updater.Policy{
 		Mode:     parsedUpdMode,
 		Interval: parsedUpdInterval,
@@ -921,6 +933,7 @@ func cmdCockpit(args []string) error {
 		Store:            st,
 		Gate:             gateCli,
 		AgentAPI:         agentCli,
+		Triage:           tri,
 		Updater:          updMgr,
 		Budget:           decider.DefaultBudgetPolicy(),
 		IgnorePaths:      splitCSV(*ignoreCSV),

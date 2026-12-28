@@ -11,10 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
@@ -27,6 +30,7 @@ type Config struct {
 	Store            store.Store
 	Source           hunt.IngestSource
 	Decider          decider.Client
+	AgentAPI         *agentapi.Client // Optional Perplexity Agent API for pre-fetching web intel into L3 case workspaces
 	Triage           triage.Runner
 	Sink             sink.AlertSink
 	Tamper           *hunt.TamperMonitor
@@ -246,8 +250,9 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	base := verdict.Evaluate(signals, hits, decResp, decErr)
 	reconciled := verdict.ReconciledDecision{Decision: base}
 
-	// 5. Run sandboxed L2 (Muse Ember 1.1) and escalate to L3 (Muse Wonder 1.0) on
-	// critical floor, true_positive high/critical, or L1/L2 disagreement!
+	// 5. Run sandboxed L2 (Muse Ember 1.1) and selectively escalate to L3
+	// (Muse Wonder 1.0 read-only case workspace) ONLY on genuine L1/L2
+	// contradiction, ambiguity on elevated risk, or Guardian-corroborated critical breaches.
 	if base.ShouldTriageL2 && p.cfg.Triage != nil {
 		if release, ok := p.cooldown.Acquire(ctx, sessionKey, p.now()); ok {
 			defer release()
@@ -255,8 +260,10 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				SessionKey:    sessionKey,
 				Agent:         ses.Agent,
 				Decision:      base,
+				Guardian:      decResp,
 				HuntHits:      hits,
 				EvidenceSlice: slice,
+				FullEvents:    events,
 			}
 			l2, err := p.cfg.Triage.RunL2(ctx, pkt)
 			if err == nil {
@@ -267,13 +274,20 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 					Summary:     l2.Summary,
 				})
 				if reconciled.ShouldEscalateL3 {
-					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, &l2, reconciled.DisagreementReason)
+					pkt.WebIntel = p.prefetchL3WebIntel(ctx, events, slice.Content)
+					reason := reconciled.DisagreementReason
+					if reason == "" {
+						reason = fmt.Sprintf("selective L3 deep investigation (L2=%s, severity=%s, guardian_malicious=%.2f)",
+							l2.TriageDisposition, reconciled.Severity, base.GuardianRawMalicious)
+					}
+					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, &l2, reason)
 					if err3 == nil {
 						out.L3Report = &l3
 					}
 				}
 			} else if base.ShouldEscalateL3 {
 				// Even if L2 errors on a critical incident, escalate straight to L3.
+				pkt.WebIntel = p.prefetchL3WebIntel(ctx, events, slice.Content)
 				l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
 				if err3 == nil {
 					out.L3Report = &l3
@@ -368,4 +382,30 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
+}
+
+// prefetchL3WebIntel runs a fast, strictly redacted Perplexity Agent API lookup
+// on non-local external URLs/domains observed in an escalated session so Muse
+// Wonder L3 receives verified reputation context in web-intel.json without
+// holding direct outbound internet permissions.
+func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.AgentEvent, sliceContent string) string {
+	if p.cfg.AgentAPI == nil || !p.cfg.AgentAPI.IsConfigured() {
+		return ""
+	}
+	indicators := triage.ExtractExternalIndicators(events, sliceContent)
+	if len(indicators) == 0 {
+		return ""
+	}
+	q := "Briefly verify the security reputation of these external URLs/domains observed in an AI coding-agent session (official vendor tooling vs known malicious/suspicious, plus any recent supply-chain advisories): " + strings.Join(indicators, ", ")
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ans, err := p.cfg.AgentAPI.AskWebGrounded(reqCtx, agentapi.AskOptions{
+		Question: q,
+		Effort:   "fast",
+		Tools:    []agentapi.Tool{{Type: "web_search"}},
+	})
+	if err != nil || strings.TrimSpace(ans.Answer) == "" {
+		return ""
+	}
+	return ans.Answer
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
+	"github.com/jayanthkumarak/nightjar/internal/verdict"
 )
 
 //go:embed ui/index.html
@@ -55,6 +56,7 @@ type Config struct {
 	Gate             GateEvaluator
 	AgentAPI         *agentapi.Client
 	AgentAPIMode     string // "live" | "demo-emulator" | "unconfigured"
+	Triage           triage.Runner // Optional Muse L2/L3 runner for on-demand Wonder deep case investigations
 	Updater          *updater.Manager
 	Budget           decider.BudgetPolicy
 	IgnorePaths      []string
@@ -267,6 +269,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/alerts", s.handleAlerts)
 	s.mux.HandleFunc("POST /api/alerts/{id}/feedback", s.handleAlertFeedback)
 	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
+	s.mux.HandleFunc("POST /api/alerts/{id}/deep-triage", s.handleAlertDeepTriage)
 	s.mux.HandleFunc("POST /api/investigate", s.handleInvestigate)
 	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
 	s.mux.HandleFunc("GET /api/sessions/{key}", s.handleSessionDetail)
@@ -322,9 +325,10 @@ type OverviewResponse struct {
 	PurplePassed       *bool  `json:"purple_passed,omitempty"`
 	PurpleSuitesPass   int    `json:"purple_suites_pass"`
 	PurpleSuitesTotal  int    `json:"purple_suites_total"`
-	AgentAPIConfigured bool   `json:"agent_api_configured"`
-	AgentAPIMode       string `json:"agent_api_mode"`
-	UpdatesAvailable   int    `json:"updates_available"`
+	AgentAPIConfigured   bool   `json:"agent_api_configured"`
+	AgentAPIMode         string `json:"agent_api_mode"`
+	DeepTriageConfigured bool   `json:"deep_triage_configured"`
+	UpdatesAvailable     int    `json:"updates_available"`
 	AutoUpdateMode     string `json:"auto_update_mode"`
 }
 
@@ -420,8 +424,9 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 		OpenAlerts:       openAlerts,
 		FeedbackCount:      len(feedback),
 		GateEventsCount:    len(gates),
-		AgentAPIConfigured: s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
-		AgentAPIMode:       s.agentAPIMode(),
+		AgentAPIConfigured:   s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
+		AgentAPIMode:         s.agentAPIMode(),
+		DeepTriageConfigured: s.cfg.Triage != nil,
 	}
 
 	if s.cfg.Updater != nil {
@@ -1209,6 +1214,113 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 		"alert_id": alertID,
 		"mode":     s.agentAPIMode(),
 		"result":   ans,
+	})
+}
+
+func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Triage == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "Muse deep investigation runner is not configured on this host.")
+		return
+	}
+	alertID := strings.TrimSpace(r.PathValue("id"))
+	if alertID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "alert not found")
+		return
+	}
+
+	ctx := r.Context()
+	events, _ := s.cfg.Store.GetSessionTreeEvents(ctx, rec.SessionTreeID, rec.SessionKey)
+	signals, _ := s.cfg.Store.GetSessionSignals(ctx, rec.SessionKey)
+	hits := hunt.Evaluate(ctx, s.cfg.Store, events)
+
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+	slice := hunt.BuildEvidenceSlice(rec.SessionKey, rec.SessionTreeID, events, hits, ign, hunt.DefaultMaxSliceChars)
+
+	var decResp *decider.Response
+	if rec.DeciderJSON != "" && rec.DeciderJSON != "{}" {
+		var dr decider.Response
+		if err := json.Unmarshal([]byte(rec.DeciderJSON), &dr); err == nil && len(dr.Answers) > 0 {
+			decResp = &dr
+		}
+	}
+	var l2Ptr *triage.Report
+	if rec.TriageL2JSON != "" && rec.TriageL2JSON != "{}" {
+		var r2 triage.Report
+		if err := json.Unmarshal([]byte(rec.TriageL2JSON), &r2); err == nil {
+			r2 = triage.SanitizeReport(r2)
+			l2Ptr = &r2
+		}
+	}
+
+	base := verdict.Evaluate(signals, hits, decResp, nil)
+	if base.Verdict == verdict.VerdictBenign && rec.Verdict != "" {
+		base.Verdict = rec.Verdict
+		base.Severity = rec.Severity
+		base.SeverityFloor = rec.SeverityFloor
+		base.Reason = rec.Reason
+	}
+
+	var webIntel string
+	if s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured() {
+		indicators := triage.ExtractExternalIndicators(events, slice.Content)
+		if len(indicators) > 0 {
+			qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			ans, werr := s.cfg.AgentAPI.AskWebGrounded(qCtx, agentapi.AskOptions{
+				Question: "Briefly verify the security reputation of these external URLs/domains observed in an AI coding-agent session (official vendor tooling vs known malicious/suspicious, plus any recent supply-chain advisories): " + strings.Join(indicators, ", "),
+				Effort:   "fast",
+				Tools:    []agentapi.Tool{{Type: "web_search"}},
+			})
+			cancel()
+			if werr == nil {
+				webIntel = ans.Answer
+			}
+		}
+	}
+
+	pkt := triage.Packet{
+		SessionKey:    rec.SessionKey,
+		Agent:         rec.Agent,
+		Decision:      base,
+		Guardian:      decResp,
+		HuntHits:      hits,
+		EvidenceSlice: slice,
+		FullEvents:    events,
+		WebIntel:      webIntel,
+	}
+	l3, err := s.cfg.Triage.RunL3(ctx, pkt, l2Ptr, "On-demand deep forensic case investigation requested by owner in Cockpit")
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	l3 = triage.SanitizeReport(l3)
+	if b, err := json.Marshal(l3); err == nil {
+		rec.TriageL3JSON = string(b)
+		rec.UpdatedAt = s.now()
+		_ = s.cfg.Store.UpsertAlert(ctx, rec)
+	}
+	s.invalidateSessionSurface(rec.SessionKey, rec.SessionTreeID)
+	fbs, _ := s.cfg.Store.ListAlertFeedback(ctx, alertID, 50)
+	enriched := s.enrichAlert(ctx, rec, fbs)
+	s.hub.Broadcast("alert", map[string]any{
+		"alert_id": rec.AlertID,
+		"severity": rec.Severity,
+		"title":    enriched.Title,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"alert_id": alertID,
+		"l3":       l3,
+		"alert":    enriched,
 	})
 }
 

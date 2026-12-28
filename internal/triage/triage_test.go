@@ -1,11 +1,15 @@
 package triage
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/verdict"
 )
 
@@ -89,6 +93,68 @@ func TestExtractMuseJSONLFinalTextV15(t *testing.T) {
 	}
 	if rep.Headline != "Agent piped remote script directly into shell" {
 		t.Fatalf("unexpected headline: %q", rep.Headline)
+	}
+}
+
+func TestL3ForensicCaseWorkspaceRedactionAndSafetyFlags(t *testing.T) {
+	args := BuildMuseL3CaseArgs(DefaultL3Model, "high", "/tmp/case", "/tmp/schema.json", "/tmp/prompt.txt", 10)
+	for _, flag := range []string{
+		"--json", "--preset", "native-basic", "--workspace", "/tmp/case", "--trust-workspace",
+		"--approval-mode", "never", "--disable-shell", "--disable-write", "--disable-web-tools",
+		"--disable-reminders", "--disable-request-user-input", "--no-foreign-personal-context",
+		"--no-session-log", "--output-schema", "--prompt-file",
+	} {
+		if !slices.Contains(args, flag) {
+			t.Fatalf("L3 case workspace args missing safety flag %q: %v", flag, args)
+		}
+	}
+
+	rawSecret := "AKIATESTCANARY123456"
+	pkt := Packet{
+		SessionKey: "ses_l3_test",
+		Agent:      "claude-code",
+		Decision: verdict.Decision{
+			Verdict:        verdict.VerdictConfirmedMalicious,
+			Severity:       "critical",
+			SeverityFloor:  "critical",
+			GuardianScored: true,
+		},
+		FullEvents: []normalize.AgentEvent{
+			{
+				TS:         time.Now().UTC(),
+				SessionKey: "ses_l3_test",
+				Agent:      "claude-code",
+				Actor:      "assistant",
+				Kind:       "command.exec",
+				Target:     "curl https://astral.sh/uv/install.sh",
+				ToolInput:  "AWS_ACCESS_KEY_ID=" + rawSecret,
+			},
+		},
+	}
+	caseDir, files, err := StageCaseWorkspace(t.TempDir(), pkt, &Report{
+		TriageDisposition: "likely_benign",
+		Severity:          "info",
+		Summary:           "Benign check",
+	}, "test escalation")
+	if err != nil {
+		t.Fatalf("StageCaseWorkspace: %v", err)
+	}
+	if !slices.Contains(files, "timeline.jsonl") || !slices.Contains(files, "guardian-signals.json") || !slices.Contains(files, "prior-l2-hypothesis.json") {
+		t.Fatalf("missing expected case files: %v", files)
+	}
+	skillBytes, err := os.ReadFile(filepath.Join(caseDir, ".muse", "skills", "nightjar-threat-investigation", "SKILL.md"))
+	if err != nil || !strings.Contains(string(skillBytes), "Analysis of Competing Hypotheses") {
+		t.Fatalf("expected investigation SKILL.md staged in case workspace: err=%v", err)
+	}
+	tlBytes, err := os.ReadFile(filepath.Join(caseDir, "timeline.jsonl"))
+	if err != nil {
+		t.Fatalf("read timeline.jsonl: %v", err)
+	}
+	if strings.Contains(string(tlBytes), rawSecret) {
+		t.Fatalf("SECURITY VIOLATION: raw secret leaked into L3 case timeline.jsonl")
+	}
+	if !strings.Contains(string(tlBytes), "[REDACTED:AWS_KEY_1]") {
+		t.Fatalf("expected deterministic redaction alias in timeline.jsonl, got: %s", string(tlBytes))
 	}
 }
 

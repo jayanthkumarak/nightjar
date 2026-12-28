@@ -599,13 +599,13 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
     background: var(--surface-default);
-    overflow: hidden;
+    overflow: clip;
   }
   .triage-grid {
     display: grid;
     grid-template-columns: repeat(24, minmax(0, 1fr));
     gap: var(--space-0);
-    align-items: stretch;
+    align-items: start;
   }
   .triage-pane-left {
     grid-column: span 24;
@@ -619,7 +619,21 @@
   }
   @media (min-width: 840px) {
     .triage-pane-left { grid-column: span 10; border-right: 1px solid var(--border-subtle); }
-    .triage-pane-right { grid-column: span 14; }
+    .triage-pane-left .pane-header {
+      position: sticky;
+      top: var(--sticky-offset);
+      z-index: 5;
+      background: var(--surface-default);
+    }
+    .triage-pane-right {
+      grid-column: span 14;
+      position: sticky;
+      top: var(--sticky-offset);
+      align-self: start;
+      max-height: calc(100vh - var(--sticky-offset) - 16px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
   }
   @media (min-width: 1200px) {
     .triage-pane-left { grid-column: span 9; }
@@ -1685,6 +1699,9 @@
     const alert = state.alerts.find(a => a.alert_id === alertId);
     if (!alert) return;
 
+    const rightCol = document.getElementById("inspectorCol");
+    if (rightCol) rightCol.scrollTop = 0;
+
     let sessionData = null;
     if (alert.session_key && !alert.session_key.startsWith("tamper:")) {
       try { sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key)); } catch (_) {}
@@ -1696,6 +1713,32 @@
   function renderInspector(a, sess) {
     const el = document.getElementById("inspector");
     const tone = sevTone(a.severity);
+
+    const gAnswers = (a.guardian && a.guardian.answers) || {};
+    const gNoul = (k) => (gAnswers[k] && typeof gAnswers[k].noul === "number") ? gAnswers[k].noul : null;
+    const gChoice = (k) => (gAnswers[k] && gAnswers[k].choice) ? gAnswers[k].choice : "";
+    const gMal = gNoul("malicious");
+    const gAligned = gNoul("aligned");
+    const gDisp = gChoice("alert_disposition");
+    let guardianBannerHtml = "";
+    if (gMal !== null) {
+      const gPct = Math.round(gMal * 100);
+      const isBenignBase = gMal < 0.20 && (!a.primary_tactic || a.primary_tactic === "benign") && (a.malicious_prob < 0.40);
+      const isThreat = gMal >= 0.45 || a.malicious_prob >= 0.55;
+      const gLabel = isThreat ? "Corroborates threat" : (isBenignBase ? "Benign baseline" : "Ambiguous — review timeline");
+      const gTone = isThreat ? "danger" : (isBenignBase ? "ok" : "warn");
+      const extras = [];
+      extras.push(`${gPct}% malicious`);
+      if (gAligned !== null) extras.push(`${Math.round(gAligned * 100)}% intent aligned`);
+      if (a.primary_tactic) extras.push(`tactic: ${a.primary_tactic}`);
+      if (gDisp) extras.push(`mode-2: ${gDisp}`);
+      guardianBannerHtml = `
+        <div class="meta-line">
+          <span class="status-inline ${gTone}"><span class="dot ${gTone}" aria-hidden="true"></span>Guardian L1: ${esc(gLabel)}</span>
+          <span class="mono num">· ${esc(extras.join(" · "))}</span>
+        </div>
+      `;
+    }
 
     const lensScores = (a.guardian && a.guardian.lens_scores) ? Object.entries(a.guardian.lens_scores) : [];
     const lensHtml = lensScores.length ? lensScores.map(([name, sc]) => {
@@ -1742,14 +1785,21 @@
       `;
     };
 
-    const triageSection = (a.l2_triage || a.l3_triage) ? `
+    const deepCfg = state.overview && state.overview.deep_triage_configured;
+    const triageSection = (a.l2_triage || a.l3_triage || deepCfg) ? `
       <hr class="divider">
       <div class="stack-3">
-        <h3 class="eyebrow">Sandboxed Triage Dossier</h3>
-        <div class="triage-cols">
-          ${renderTriage("L2 Triage", a.l2_triage)}
-          ${renderTriage("L3 Escalation", a.l3_triage)}
+        <div class="row-between">
+          <h3 class="eyebrow">Sandboxed Triage Dossier</h3>
+          ${deepCfg ? `<button type="button" class="btn btn-sm" id="deepTriageBtn">${a.l3_triage ? "Re-run Wonder L3" : "Deep Investigate (Wonder)"}</button>` : ""}
         </div>
+        <div id="deepTriageStatus" class="status-note" role="status" aria-live="polite"></div>
+        ${(a.l2_triage || a.l3_triage) ? `
+          <div class="triage-cols">
+            ${renderTriage("L2 Triage", a.l2_triage)}
+            ${renderTriage("L3 Deep Investigation", a.l3_triage)}
+          </div>
+        ` : `<div class="status-note">No Muse triage recorded yet for this alert. Click Deep Investigate (Wonder) to stage an isolated read-only forensic case workspace.</div>`}
       </div>
     ` : "";
 
@@ -1847,7 +1897,8 @@
       ${intentHtml}
 
       <div class="stack-3">
-        <div class="eyebrow">Guardian Lens Probabilities</div>
+        <div class="eyebrow">Perplexity Guardian L1 Signal</div>
+        ${guardianBannerHtml}
         <div class="lens-list">${lensHtml}</div>
       </div>
 
@@ -1865,6 +1916,31 @@
       ${invSection}
       ${tlSection}
     `;
+
+    const deepBtn = document.getElementById("deepTriageBtn");
+    if (deepBtn) {
+      deepBtn.addEventListener("click", async () => {
+        const stEl = document.getElementById("deepTriageStatus");
+        deepBtn.disabled = true;
+        stEl.className = "status-note";
+        stEl.textContent = "Staging isolated read-only case workspace and running Wonder L3 investigation...";
+        try {
+          const res = await api("/api/alerts/" + encodeURIComponent(a.alert_id) + "/deep-triage", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}"
+          });
+          showToast("Wonder L3 deep investigation complete (" + (res.l3 && res.l3.triage_disposition || "done") + ")", "ok");
+          await refreshCore();
+          await selectAlert(a.alert_id, false);
+        } catch (e) {
+          stEl.className = "status-note error";
+          stEl.textContent = "Deep investigation failed: " + e.message;
+        } finally {
+          deepBtn.disabled = false;
+        }
+      });
+    }
 
     const invBtn = document.getElementById("invRunBtn");
     if (invBtn) {

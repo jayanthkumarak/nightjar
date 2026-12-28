@@ -46,18 +46,18 @@ func NewMuseRunner(cfg MuseConfig) *MuseRunner {
 		cfg.TimeoutL2 = 45 * time.Second
 	}
 	if cfg.TimeoutL3 <= 0 {
-		cfg.TimeoutL3 = 90 * time.Second
+		cfg.TimeoutL3 = 120 * time.Second
 	}
 	if cfg.MaxStepsL2 <= 0 {
 		cfg.MaxStepsL2 = 3
 	}
 	if cfg.MaxStepsL3 <= 0 {
-		cfg.MaxStepsL3 = 6
+		cfg.MaxStepsL3 = 10
 	}
 	return &MuseRunner{cfg: cfg}
 }
 
-// BuildMuseArgs constructs the hardened CLI argument vector for `muse exec`.
+// BuildMuseArgs constructs the hardened CLI argument vector for L2 `muse exec`.
 // Every safety flag is mandatory and verified by the purple-team test suite:
 //   - --preset empty (zero default tools/skills)
 //   - --disable-shell, --disable-write, --disable-web-tools, --disable-reminders, --disable-request-user-input
@@ -88,16 +88,48 @@ func BuildMuseArgs(model, reasoningEffort, schemaPath, promptPath string, maxSte
 	}
 }
 
+// BuildMuseL3CaseArgs constructs the hardened CLI argument vector for L3
+// forensic case-workspace investigation (Muse Wonder). It grants strictly
+// read-only file inspection tools scoped exclusively to caseDir (containing
+// only pre-redacted forensic case files and the Nightjar investigation skill),
+// while keeping shell execution, file writes, web tools, personal context, and
+// session logging completely disabled.
+func BuildMuseL3CaseArgs(model, reasoningEffort, caseDir, schemaPath, promptPath string, maxSteps int) []string {
+	if maxSteps <= 0 {
+		maxSteps = 10
+	}
+	return []string{
+		"exec",
+		"--json",
+		"--preset", "native-basic",
+		"--workspace", caseDir,
+		"--trust-workspace",
+		"--model", model,
+		"--reasoning-effort", reasoningEffort,
+		"--output-schema", schemaPath,
+		"--prompt-file", promptPath,
+		"--approval-mode", "never",
+		"--disable-shell",
+		"--disable-write",
+		"--disable-web-tools",
+		"--disable-reminders",
+		"--disable-request-user-input",
+		"--no-foreign-personal-context",
+		"--no-session-log",
+		"--max-model-steps", strconv.Itoa(maxSteps),
+	}
+}
+
 func (m *MuseRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
-	return m.run(ctx, pkt, "L2", m.cfg.L2Model, "low", m.cfg.TimeoutL2, m.cfg.MaxStepsL2, nil, "")
+	return m.runL2(ctx, pkt, m.cfg.L2Model, "low", m.cfg.TimeoutL2, m.cfg.MaxStepsL2)
 }
 
-func (m *MuseRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreementReason string) (Report, error) {
-	return m.run(ctx, pkt, "L3", m.cfg.L3Model, "high", m.cfg.TimeoutL3, m.cfg.MaxStepsL3, l2, disagreementReason)
+func (m *MuseRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, escalationReason string) (Report, error) {
+	return m.runL3Case(ctx, pkt, m.cfg.L3Model, "high", m.cfg.TimeoutL3, m.cfg.MaxStepsL3, l2, escalationReason)
 }
 
-func (m *MuseRunner) run(ctx context.Context, pkt Packet, tier, model, effort string, timeout time.Duration, maxSteps int, l2 *Report, disagreement string) (Report, error) {
-	prompt, _, err := BuildPrompt(pkt, tier, l2, disagreement)
+func (m *MuseRunner) runL2(ctx context.Context, pkt Packet, model, effort string, timeout time.Duration, maxSteps int) (Report, error) {
+	prompt, _, err := BuildPrompt(pkt, "L2", nil, "")
 	if err != nil {
 		return Report{}, err
 	}
@@ -117,12 +149,44 @@ func (m *MuseRunner) run(ctx context.Context, pkt Packet, tier, model, effort st
 	}
 
 	args := BuildMuseArgs(model, effort, schemaPath, promptPath, maxSteps)
+	return m.execMuse(ctx, "L2", model, tmpDir, args, timeout)
+}
+
+func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort string, timeout time.Duration, maxSteps int, l2 *Report, escalationReason string) (Report, error) {
+	tmpDir, err := os.MkdirTemp("", "nightjar-case-*")
+	if err != nil {
+		return Report{}, fmt.Errorf("create case temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	caseDir, files, err := StageCaseWorkspace(tmpDir, pkt, l2, escalationReason)
+	if err != nil {
+		return Report{}, fmt.Errorf("stage forensic case workspace: %w", err)
+	}
+	prompt, _, err := BuildL3CasePrompt(pkt, l2, escalationReason, files)
+	if err != nil {
+		return Report{}, err
+	}
+
+	schemaPath := filepath.Join(tmpDir, "schema.json")
+	promptPath := filepath.Join(tmpDir, "prompt.txt")
+	if err := os.WriteFile(schemaPath, []byte(OutputJSONSchema), 0o600); err != nil {
+		return Report{}, fmt.Errorf("write schema file: %w", err)
+	}
+	if err := os.WriteFile(promptPath, []byte(prompt), 0o600); err != nil {
+		return Report{}, fmt.Errorf("write prompt file: %w", err)
+	}
+
+	args := BuildMuseL3CaseArgs(model, effort, caseDir, schemaPath, promptPath, maxSteps)
+	return m.execMuse(ctx, "L3", model, caseDir, args, timeout)
+}
+
+func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, args []string, timeout time.Duration) (Report, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, m.cfg.Binary, args...)
-	// Run inside empty temp dir so even if anything probes cwd, zero user files exist.
-	cmd.Dir = tmpDir
+	cmd.Dir = workDir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

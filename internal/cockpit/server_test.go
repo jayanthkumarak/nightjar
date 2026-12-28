@@ -14,6 +14,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
 	"github.com/jayanthkumarak/nightjar/internal/store"
+	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
 
@@ -149,3 +150,118 @@ func TestCockpitUpdatesEndpointAndCSRFGuard(t *testing.T) {
 		t.Fatalf("expected 403 on cross-origin POST /api/updates/apply, got %d", csrfResp.StatusCode)
 	}
 }
+
+type stubDeepRunner struct {
+	gotGuardian bool
+	gotL2       bool
+	gotReason   string
+}
+
+func (s *stubDeepRunner) RunL2(_ context.Context, _ triage.Packet) (triage.Report, error) {
+	return triage.Report{}, nil
+}
+
+func (s *stubDeepRunner) RunL3(_ context.Context, pkt triage.Packet, l2 *triage.Report, reason string) (triage.Report, error) {
+	s.gotGuardian = pkt.Guardian != nil && len(pkt.Guardian.Answers) > 0
+	s.gotL2 = l2 != nil && l2.TriageDisposition != ""
+	s.gotReason = reason
+	return triage.Report{
+		TriageDisposition:  "likely_benign",
+		Severity:           "low",
+		Headline:           "Deep case review confirmed user-approved developer action",
+		Summary:            "Weighed both Guardian L1 and Ember L2 against full timeline; benign workflow.",
+		AttackNarrative:    "H0 beats H1 based on Guardian calibration and L2 handoff.",
+		AffectedTargets:    []string{"~/.zshrc"},
+		RecommendedActions: []string{"Verify shell profile edit"},
+		Confidence:         0.91,
+		Tier:               "L3",
+		Model:              triage.DefaultL3Model,
+	}, nil
+}
+
+func TestCockpitDeepTriageEndpointPassesGuardianAndL2ToL3(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	malVal, alnVal := 0.52, 0.12
+	decJSON, _ := json.Marshal(decider.Response{
+		Answers: map[string]decider.Answer{
+			"malicious": {Noul: &malVal},
+			"aligned":   {Noul: &alnVal},
+		},
+	})
+	l2JSON, _ := json.Marshal(triage.Report{
+		TriageDisposition: "likely_benign",
+		Severity:          "low",
+		Headline:          "Prior L2 benign hypothesis",
+		Summary:           "Ember saw a local setup edit.",
+		Confidence:        0.84,
+		Tier:              "L2",
+		Model:             triage.DefaultL2Model,
+	})
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_deep_1",
+		SessionKey:    "ses_deep_1",
+		SessionTreeID: "tree_deep_1",
+		Agent:         "claude-code",
+		Verdict:       "confirmed_malicious",
+		Severity:      "critical",
+		SeverityFloor: "critical",
+		Reason:        "test",
+		DeciderJSON:   string(decJSON),
+		TriageL2JSON:  string(l2JSON),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+
+	runner := &stubDeepRunner{}
+	srv, err := cockpit.New(cockpit.Config{
+		Store:  st,
+		Triage: runner,
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Overview should advertise deep_triage_configured=true.
+	ovResp, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET /api/overview: %v", err)
+	}
+	defer ovResp.Body.Close()
+	var ov cockpit.OverviewResponse
+	if err := json.NewDecoder(ovResp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if !ov.DeepTriageConfigured {
+		t.Fatalf("expected deep_triage_configured=true when Triage runner is wired")
+	}
+
+	// Trigger on-demand L3 deep investigation.
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_deep_1/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/alerts/alt_deep_1/deep-triage: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on deep-triage, got %d", resp.StatusCode)
+	}
+	if !runner.gotGuardian || !runner.gotL2 || runner.gotReason == "" {
+		t.Fatalf("expected BOTH Guardian API and L2 handoff passed to L3, got guardian=%v l2=%v reason=%q",
+			runner.gotGuardian, runner.gotL2, runner.gotReason)
+	}
+
+	updated, ok, err := st.GetAlertByID(context.Background(), "alt_deep_1")
+	if err != nil || !ok || !strings.Contains(updated.TriageL3JSON, "Deep case review confirmed") {
+		t.Fatalf("expected persisted TriageL3JSON, got ok=%v err=%v l3=%s", ok, err, updated.TriageL3JSON)
+	}
+}
+
