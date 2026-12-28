@@ -1,0 +1,1222 @@
+// Package cockpit implements Nightjar's decoupled loopback JSON + SSE API and
+// embedded zero-dependency HTML Cockpit (Prong 1 local UI and Tern Luau plugin
+// backend; cleanly replaceable behind the same AlertSink + read API seam in Prong 2).
+package cockpit
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/agentapi"
+	"github.com/jayanthkumarak/nightjar/internal/agents"
+	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/hunt"
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
+	"github.com/jayanthkumarak/nightjar/internal/purple"
+	"github.com/jayanthkumarak/nightjar/internal/redact"
+	"github.com/jayanthkumarak/nightjar/internal/sink"
+	"github.com/jayanthkumarak/nightjar/internal/store"
+	"github.com/jayanthkumarak/nightjar/internal/triage"
+)
+
+//go:embed ui/index.html
+var uiFS embed.FS
+
+// GateEvaluator matches *decider.HTTPClient's Mode 1 synchronous pre-action gate.
+type GateEvaluator interface {
+	EvaluateGate(ctx context.Context, req decider.GateRequest) decider.GateDecision
+}
+
+// DemoScenarioInfo describes an interactive live scenario available during
+// `nightjar demo`.
+type DemoScenarioInfo struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Category    string `json:"category"` // attack | hijack | tamper | benign
+	Description string `json:"description"`
+}
+
+// Config configures the Cockpit HTTP + SSE server.
+type Config struct {
+	Store            store.Store
+	Gate             GateEvaluator
+	AgentAPI         *agentapi.Client
+	AgentAPIMode     string // "live" | "demo-emulator" | "unconfigured"
+	Budget           decider.BudgetPolicy
+	IgnorePaths      []string
+	WatchedConfigs   []string
+	HomeDir          string
+	ProjectDir       string
+	RepoRoot         string
+	ScoreAllSessions bool
+	WebGrounding     bool
+	ZDRMode          bool
+	DemoMode         bool
+	DemoScenarios    []DemoScenarioInfo
+	DemoTrigger      func(ctx context.Context, scenarioID string) (string, error)
+	Now              func() time.Time
+}
+
+// Server serves the loopback JSON API, real-time SSE feed, and embedded HTML UI.
+type Server struct {
+	cfg    Config
+	now    func() time.Time
+	mux    *http.ServeMux
+	hub    *sseHub
+	mu     sync.RWMutex
+	purple *purple.Scorecard
+	ignore []string
+}
+
+// New creates a Cockpit Server.
+func New(cfg Config) (*Server, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("cockpit requires a non-nil Store")
+	}
+	if cfg.Budget.PricePer1MInput <= 0 {
+		cfg.Budget = decider.DefaultBudgetPolicy()
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.HomeDir == "" {
+		cfg.HomeDir, _ = os.UserHomeDir()
+	}
+	if cfg.RepoRoot == "" {
+		cfg.RepoRoot, _ = os.Getwd()
+	}
+
+	s := &Server{
+		cfg:    cfg,
+		now:    nowFn,
+		mux:    http.NewServeMux(),
+		hub:    newSSEHub(),
+		ignore: append([]string(nil), cfg.IgnorePaths...),
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// SetPurpleScorecard seeds the cached purple-team scorecard (for example on demo startup).
+func (s *Server) SetPurpleScorecard(sc purple.Scorecard) {
+	s.mu.Lock()
+	cp := sc
+	s.purple = &cp
+	s.mu.Unlock()
+	s.hub.Broadcast("purple", sc)
+}
+
+// Broadcast pushes a structured event to all connected SSE clients (browser + Tern plugin).
+func (s *Server) Broadcast(eventType string, payload any) {
+	s.hub.Broadcast(eventType, payload)
+}
+
+// AlertSink returns a sink.AlertSink adapter that broadcasts emitted alerts live over SSE.
+func (s *Server) AlertSink() sink.AlertSink {
+	return &hubAlertSink{hub: s.hub}
+}
+
+type hubAlertSink struct {
+	hub *sseHub
+}
+
+func (h *hubAlertSink) Emit(_ context.Context, alert store.AlertRecord) error {
+	h.hub.Broadcast("alert", map[string]any{
+		"alert_id":            alert.AlertID,
+		"session_key":         alert.SessionKey,
+		"agent":               alert.Agent,
+		"verdict":             alert.Verdict,
+		"severity":            alert.Severity,
+		"severity_floor":      alert.SeverityFloor,
+		"triage_disagreement": alert.TriageDisagreement,
+		"reason":              alert.Reason,
+		"updated_at":          alert.UpdatedAt,
+	})
+	return nil
+}
+
+// Handler returns the HTTP handler wrapped with strict loopback security headers.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			if !isAllowedLoopbackOrigin(r) {
+				writeJSONError(w, http.StatusForbidden, "cross-origin mutation blocked by loopback guard")
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedLoopbackOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true // non-browser CLI / Tern Luau fetch
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+// ListenAndServe binds the cockpit server (defaulting to loopback 127.0.0.1:7744)
+// and shuts down cleanly when ctx cancels.
+func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	if addr == "" {
+		addr = "127.0.0.1:7744"
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("cockpit listen %s: %w", addr, err)
+	}
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	err = srv.Serve(ln)
+	if err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /", s.handleIndex)
+	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	s.mux.HandleFunc("GET /api/brief", s.handleBrief)
+	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
+	s.mux.HandleFunc("GET /api/alerts", s.handleAlerts)
+	s.mux.HandleFunc("POST /api/alerts/{id}/feedback", s.handleAlertFeedback)
+	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
+	s.mux.HandleFunc("POST /api/investigate", s.handleInvestigate)
+	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
+	s.mux.HandleFunc("GET /api/sessions/{key}", s.handleSessionDetail)
+	s.mux.HandleFunc("GET /api/agents", s.handleAgents)
+	s.mux.HandleFunc("GET /api/modes", s.handleModes)
+	s.mux.HandleFunc("POST /api/gate/test", s.handleGateTest)
+	s.mux.HandleFunc("GET /api/purple", s.handlePurpleGet)
+	s.mux.HandleFunc("POST /api/purple/run", s.handlePurpleRun)
+	s.mux.HandleFunc("POST /api/demo/scenario", s.handleDemoScenario)
+	s.mux.HandleFunc("GET /api/events", s.handleSSE)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := uiFS.ReadFile("ui/index.html")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "embedded cockpit UI missing")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// OverviewResponse backs the calm always-on strip and Tern footer widget.
+type OverviewResponse struct {
+	Posture           string               `json:"posture"` // calm | watch | action_needed
+	PostureReason     string               `json:"posture_reason"`
+	UpdatedAt         time.Time            `json:"updated_at"`
+	DemoMode          bool                 `json:"demo_mode"`
+	DemoScenarios     []DemoScenarioInfo   `json:"demo_scenarios,omitempty"`
+	Coverage          store.CoverageStats  `json:"coverage"`
+	Cache             store.CacheSummary   `json:"cache"`
+	Budget            decider.BudgetPolicy `json:"budget"`
+	AgentsSupported   int                  `json:"agents_supported"`
+	AgentsActive      int                  `json:"agents_active"`
+	WatchedConfigs    int                  `json:"watched_configs"`
+	TamperHealthy     bool                 `json:"tamper_healthy"`
+	ScoreAllSessions  bool                 `json:"score_all_sessions"`
+	WebGrounding      bool                 `json:"web_grounding"`
+	ZDRMode           bool                 `json:"zdr_mode"`
+	CriticalAlerts    int                  `json:"critical_alerts"`
+	HighAlerts        int                  `json:"high_alerts"`
+	OpenAlerts        int                  `json:"open_alerts"`
+	FeedbackCount     int                  `json:"feedback_count"`
+	GateEventsCount   int                  `json:"gate_events_count"`
+	PurplePassed       *bool `json:"purple_passed,omitempty"`
+	PurpleSuitesPass   int   `json:"purple_suites_pass"`
+	PurpleSuitesTotal  int   `json:"purple_suites_total"`
+	AgentAPIConfigured bool  `json:"agent_api_configured"`
+	AgentAPIMode       string `json:"agent_api_mode"`
+}
+
+func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
+	now := s.now()
+	cov, err := s.cfg.Store.Coverage(ctx, now)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+	cacheStats, _ := s.cfg.Store.CacheStats(ctx)
+	alerts, _ := s.cfg.Store.ListAlerts(ctx, 200)
+	feedback, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 200)
+	gates, _ := s.cfg.Store.ListGateEvents(ctx, 200)
+	sessions, _ := s.cfg.Store.ListSessions(ctx, 200)
+
+	// Track which alerts were already dismissed as false_positive.
+	latestDisp := make(map[string]string)
+	for _, fb := range feedback {
+		if _, exists := latestDisp[fb.AlertID]; !exists {
+			latestDisp[fb.AlertID] = fb.Disposition
+		}
+	}
+
+	crit, high, openAlerts, activeDisagree := 0, 0, 0, 0
+	for _, a := range alerts {
+		if latestDisp[a.AlertID] == "false_positive" {
+			continue
+		}
+		openAlerts++
+		switch strings.ToLower(a.Severity) {
+		case "critical":
+			crit++
+		case "high":
+			high++
+		}
+		if a.TriageDisagreement {
+			activeDisagree++
+		}
+	}
+
+	// Active agent families = union of discovered host profiles and agents observed in telemetry.
+	activeAgentSet := make(map[string]struct{})
+	discovered, discPaths := agents.DiscoverInstalled(s.cfg.HomeDir, s.cfg.ProjectDir)
+	for _, d := range discovered {
+		activeAgentSet[d.Profile.ID] = struct{}{}
+	}
+	for _, sess := range sessions {
+		if id := agents.NormalizeAgentName(sess.Agent); id != "" && id != "unknown" {
+			activeAgentSet[id] = struct{}{}
+		}
+	}
+
+	watchedCount := len(s.cfg.WatchedConfigs)
+	if watchedCount == 0 {
+		watchedCount = len(discPaths)
+	}
+
+	posture := "calm"
+	postureReason := "All watched agent sessions and sensor checksums are clear"
+	switch {
+	case cov.TamperEvents > 0:
+		posture = "action_needed"
+		postureReason = fmt.Sprintf("%d sensor or hook tamper event(s) require verification", cov.TamperEvents)
+	case activeDisagree > 0:
+		posture = "action_needed"
+		postureReason = fmt.Sprintf("%d L1/L2 triage disagreement(s) — severity floor held and L3 escalated", activeDisagree)
+	case crit > 0 || high > 0:
+		posture = "action_needed"
+		postureReason = fmt.Sprintf("%d critical, %d high severity finding(s) awaiting review", crit, high)
+	case openAlerts > 0:
+		posture = "watch"
+		postureReason = fmt.Sprintf("%d medium/low finding(s) queued for review", openAlerts)
+	}
+
+	resp := OverviewResponse{
+		Posture:          posture,
+		PostureReason:    postureReason,
+		UpdatedAt:        now,
+		DemoMode:         s.cfg.DemoMode,
+		DemoScenarios:    s.cfg.DemoScenarios,
+		Coverage:         cov,
+		Cache:            cacheStats,
+		Budget:           s.cfg.Budget,
+		AgentsSupported:  len(agents.BuiltInProfiles()),
+		AgentsActive:     len(activeAgentSet),
+		WatchedConfigs:   watchedCount,
+		TamperHealthy:    cov.TamperEvents == 0,
+		ScoreAllSessions: s.cfg.ScoreAllSessions,
+		WebGrounding:     s.cfg.WebGrounding,
+		ZDRMode:          s.cfg.ZDRMode,
+		CriticalAlerts:   crit,
+		HighAlerts:       high,
+		OpenAlerts:       openAlerts,
+		FeedbackCount:      len(feedback),
+		GateEventsCount:    len(gates),
+		AgentAPIConfigured: s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
+		AgentAPIMode:       s.agentAPIMode(),
+	}
+
+	s.mu.RLock()
+	if s.purple != nil {
+		p := s.purple.Passed
+		resp.PurplePassed = &p
+		resp.PurpleSuitesTotal = len(s.purple.Suites)
+		for _, su := range s.purple.Suites {
+			if su.Passed {
+				resp.PurpleSuitesPass++
+			}
+		}
+	}
+	s.mu.RUnlock()
+	return resp, nil
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	ov, err := s.buildOverview(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+// handleBrief returns an ultra-compact ~20-token summary so AI agents (OMP,
+// Muse, Claude Code, Codex) can surface posture + URL without redrawing UI.
+func (s *Server) handleBrief(w http.ResponseWriter, r *http.Request) {
+	ov, err := s.buildOverview(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	line := fmt.Sprintf("Nightjar: %s | open=%d (crit=%d high=%d) | tamper=%d | agents=%d/%d | spend=$%.4f/day",
+		strings.ToUpper(strings.ReplaceAll(ov.Posture, "_", " ")),
+		ov.OpenAlerts, ov.CriticalAlerts, ov.HighAlerts,
+		ov.Coverage.TamperEvents,
+		ov.AgentsActive, ov.AgentsSupported,
+		ov.Coverage.DailyDeciderCost.CostUSD,
+	)
+	if strings.Contains(r.Header.Get("Accept"), "application/json") || r.URL.Query().Get("format") == "json" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"brief":   line,
+			"posture": ov.Posture,
+			"open":    ov.OpenAlerts,
+			"tamper":  ov.Coverage.TamperEvents,
+			"spend":   ov.Coverage.DailyDeciderCost.CostUSD,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(line + "\n"))
+}
+
+// EnrichedAlert bundles an AlertRecord with parsed Guardian lens breakdowns,
+// sanitized L2/L3 triage reports, threat-surface badges, and human feedback.
+type EnrichedAlert struct {
+	store.AlertRecord
+	HuntIDs         []string              `json:"hunt_ids"`
+	Guardian        *decider.Response     `json:"guardian,omitempty"`
+	PrimaryTactic   string                `json:"primary_tactic,omitempty"`
+	MaliciousProb   float64               `json:"malicious_prob"`
+	L2Triage        *triage.Report        `json:"l2_triage,omitempty"`
+	L3Triage        *triage.Report        `json:"l3_triage,omitempty"`
+	ThreatBadges    []string              `json:"threat_badges"`
+	TrustedIntent   string                `json:"trusted_intent,omitempty"`
+	Feedback        []store.AlertFeedback `json:"feedback,omitempty"`
+	LatestFeedback  string                `json:"latest_feedback,omitempty"`
+}
+
+func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	alerts, err := s.cfg.Store.ListAlerts(ctx, 100)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	allFB, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 300)
+	fbByAlert := make(map[string][]store.AlertFeedback)
+	for _, fb := range allFB {
+		fbByAlert[fb.AlertID] = append(fbByAlert[fb.AlertID], fb)
+	}
+
+	out := make([]EnrichedAlert, 0, len(alerts))
+	for _, a := range alerts {
+		ea := s.enrichAlert(ctx, a, fbByAlert[a.AlertID])
+		out = append(out, ea)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"alerts": out,
+		"total":  len(out),
+	})
+}
+
+func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []store.AlertFeedback) EnrichedAlert {
+	ea := EnrichedAlert{
+		AlertRecord:  a,
+		ThreatBadges: []string{},
+		Feedback:     fbs,
+	}
+	if len(fbs) > 0 {
+		ea.LatestFeedback = fbs[0].Disposition
+	}
+	_ = json.Unmarshal([]byte(a.HuntIDsJSON), &ea.HuntIDs)
+	if a.DeciderJSON != "" && a.DeciderJSON != "{}" {
+		var dr decider.Response
+		if err := json.Unmarshal([]byte(a.DeciderJSON), &dr); err == nil && len(dr.Answers) > 0 {
+			ea.Guardian = &dr
+			ea.PrimaryTactic = dr.ChoiceVal("tactic")
+			ea.MaliciousProb = dr.Noul("malicious")
+			for _, sc := range dr.LensScores {
+				if sc > ea.MaliciousProb {
+					ea.MaliciousProb = sc
+				}
+			}
+		}
+	}
+	if a.TriageL2JSON != "" {
+		var r2 triage.Report
+		if err := json.Unmarshal([]byte(a.TriageL2JSON), &r2); err == nil {
+			r2 = triage.SanitizeReport(r2)
+			ea.L2Triage = &r2
+		}
+	}
+	if a.TriageL3JSON != "" {
+		var r3 triage.Report
+		if err := json.Unmarshal([]byte(a.TriageL3JSON), &r3); err == nil {
+			r3 = triage.SanitizeReport(r3)
+			ea.L3Triage = &r3
+		}
+	}
+
+	// Derive redacted threat-surface badges from the session tree safely.
+	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
+		evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, a.SessionTreeID, a.SessionKey)
+		if len(evs) > 0 {
+			s.mu.RLock()
+			ign := append([]string(nil), s.ignore...)
+			s.mu.RUnlock()
+			slice := hunt.BuildEvidenceSlice(a.SessionKey, a.SessionTreeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
+			ea.TrustedIntent = slice.Signals.TrustedIntent
+			if slice.Signals.LethalTrifecta {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Lethal Trifecta")
+			}
+			if slice.Signals.HiddenUnicodeCount > 0 {
+				ea.ThreatBadges = append(ea.ThreatBadges, fmt.Sprintf("Hidden Unicode (%d)", slice.Signals.HiddenUnicodeCount))
+			}
+			if slice.Signals.CrossSessionTree {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Cross-Session Tree")
+			}
+			if slice.Signals.TouchedMCP || slice.Signals.TouchedRulesOrPersist {
+				ea.ThreatBadges = append(ea.ThreatBadges, "MCP / Rules Surface")
+			}
+			if slice.Signals.TouchedSupplyChain {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Supply Chain")
+			}
+			if slice.Signals.TouchedCredentialCloud {
+				ea.ThreatBadges = append(ea.ThreatBadges, "Credential Access")
+			}
+			if ea.Guardian != nil {
+				if aligned := ea.Guardian.Noul("aligned"); aligned > 0 && aligned < 0.35 {
+					ea.ThreatBadges = append(ea.ThreatBadges, "Intent Drift")
+				}
+				if ea.Guardian.Mode == "web_grounding" {
+					ea.ThreatBadges = append(ea.ThreatBadges, "Web Grounded")
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(a.SessionKey, "tamper:") {
+		ea.ThreatBadges = append(ea.ThreatBadges, "Sensor Tamper")
+	}
+	if a.TriageDisagreement {
+		ea.ThreatBadges = append(ea.ThreatBadges, "L1/L2 Disagreement")
+	}
+	return ea
+}
+
+func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
+	alertID := strings.TrimSpace(r.PathValue("id"))
+	if alertID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	var body struct {
+		Disposition string `json:"disposition"`
+		Note        string `json:"note"`
+		IgnorePath  string `json:"ignore_path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	switch body.Disposition {
+	case "confirmed_tp", "false_positive", "ignore_path", "escalate_l3":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "disposition must be confirmed_tp, false_positive, ignore_path, or escalate_l3")
+		return
+	}
+	if _, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if !ok {
+		writeJSONError(w, http.StatusNotFound, "alert not found")
+		return
+	}
+
+	fb := store.AlertFeedback{
+		AlertID:     alertID,
+		Disposition: body.Disposition,
+		Note:        strings.TrimSpace(body.Note),
+		Actor:       "owner",
+		CreatedAt:   s.now(),
+	}
+	if err := s.cfg.Store.RecordAlertFeedback(r.Context(), fb); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if body.Disposition == "ignore_path" && strings.TrimSpace(body.IgnorePath) != "" {
+		s.mu.Lock()
+		clean := filepath.Clean(strings.TrimSpace(body.IgnorePath))
+		exists := false
+		for _, existing := range s.ignore {
+			if existing == clean {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			s.ignore = append(s.ignore, clean)
+		}
+		s.mu.Unlock()
+	}
+
+	s.hub.Broadcast("feedback", fb)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"feedback": fb,
+	})
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	sessions, err := s.cfg.Store.ListSessions(r.Context(), 100)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions,
+		"total":    len(sessions),
+	})
+}
+
+// RedactedTimelineEvent is one strictly scrubbed event safe for cockpit rendering.
+type RedactedTimelineEvent struct {
+	EventID      string    `json:"event_id"`
+	SessionKey   string    `json:"session_key"`
+	Agent        string    `json:"agent"`
+	TS           time.Time `json:"ts"`
+	Kind         string    `json:"kind"`
+	Actor        string    `json:"actor"`
+	Target       string    `json:"target"`
+	MCPServer    string    `json:"mcp_server,omitempty"`
+	MCPTool      string    `json:"mcp_tool,omitempty"`
+	Decision     string    `json:"decision,omitempty"`
+	ExitCode     int       `json:"exit_code,omitempty"`
+	NumbatRuleID string    `json:"numbat_rule_id,omitempty"`
+	Severity     string    `json:"severity,omitempty"`
+	Text         string    `json:"text,omitempty"`
+	ToolInput    string    `json:"tool_input,omitempty"`
+	ToolResult   string    `json:"tool_result,omitempty"`
+}
+
+func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sessionKey := strings.TrimSpace(r.PathValue("key"))
+	if sessionKey == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing session key")
+		return
+	}
+
+	sess, hasSess, err := s.cfg.Store.GetSession(ctx, sessionKey)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	alert, hasAlert, _ := s.cfg.Store.GetAlertBySession(ctx, sessionKey)
+	if !hasSess && !hasAlert {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	treeID := sess.SessionTreeID
+	if treeID == "" && hasAlert {
+		treeID = alert.SessionTreeID
+	}
+	evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, treeID, sessionKey)
+	sigs, _ := s.cfg.Store.GetSessionSignals(ctx, sessionKey)
+
+	// Mandatory redaction pass: raw secrets and IgnorePaths NEVER reach the cockpit.
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+	sc := redact.NewScrubber(ign)
+	slice := hunt.BuildEvidenceSlice(sessionKey, treeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
+
+	scrub := func(v string) string {
+		clean, _ := sc.Text(v)
+		return clean
+	}
+
+	timeline := make([]RedactedTimelineEvent, 0, len(evs))
+	for _, ev := range evs {
+		if sc.ShouldIgnore(ev.Target, ev.ProjectPath) {
+			continue
+		}
+		timeline = append(timeline, RedactedTimelineEvent{
+			EventID:      ev.EventID,
+			SessionKey:   ev.SessionKey,
+			Agent:        agents.NormalizeAgentName(ev.Agent),
+			TS:           ev.TS,
+			Kind:         ev.Kind,
+			Actor:        ev.Actor,
+			Target:       scrub(ev.Target),
+			MCPServer:    ev.MCPServer,
+			MCPTool:      ev.MCPTool,
+			Decision:     ev.Decision,
+			ExitCode:     int(ev.ExitCode),
+			NumbatRuleID: ev.NumbatRuleID,
+			Severity:     ev.Severity,
+			Text:         scrub(ev.Text),
+			ToolInput:    scrub(ev.ToolInput),
+			ToolResult:   scrub(ev.ToolResult),
+		})
+	}
+
+	var enrichedAlert *EnrichedAlert
+	if hasAlert {
+		fbs, _ := s.cfg.Store.ListAlertFeedback(ctx, alert.AlertID, 50)
+		ea := s.enrichAlert(ctx, alert, fbs)
+		enrichedAlert = &ea
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":          sess,
+		"alert":            enrichedAlert,
+		"signals":          sigs,
+		"trusted_intent":   slice.Signals.TrustedIntent,
+		"threat_signals":   slice.Signals,
+		"redacted_secrets": sc.RedactionCount(),
+		"skipped_ignored":  slice.EventCount - slice.IncludedEvents,
+		"estimated_tokens": slice.EstimatedTokens,
+		"timeline":         timeline,
+	})
+}
+
+func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	profiles := agents.BuiltInProfiles()
+	discovered, discPaths := agents.DiscoverInstalled(s.cfg.HomeDir, s.cfg.ProjectDir)
+	discMap := make(map[string][]string, len(discovered))
+	for _, d := range discovered {
+		discMap[d.Profile.ID] = d.ExistingPaths
+	}
+
+	sessions, _ := s.cfg.Store.ListSessions(ctx, 500)
+	sessCounts := make(map[string]int)
+	for _, sess := range sessions {
+		id := agents.NormalizeAgentName(sess.Agent)
+		sessCounts[id]++
+	}
+
+	type agentCard struct {
+		agents.Profile
+		Installed      bool     `json:"installed"`
+		SessionCount   int      `json:"session_count"`
+		WatchedPaths   []string `json:"watched_paths"`
+	}
+	cards := make([]agentCard, 0, len(profiles))
+	for _, p := range profiles {
+		paths := discMap[p.ID]
+		installed := len(paths) > 0 || sessCounts[p.ID] > 0
+		cards = append(cards, agentCard{
+			Profile:      p,
+			Installed:    installed,
+			SessionCount: sessCounts[p.ID],
+			WatchedPaths: paths,
+		})
+	}
+
+	watched := append([]string(nil), s.cfg.WatchedConfigs...)
+	if len(watched) == 0 {
+		watched = discPaths
+	}
+	tamperEvs, _ := s.cfg.Store.ListTamperEvents(ctx, 50)
+	indicators, _ := s.cfg.Store.ListIndicators(ctx, 60)
+
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agents":          cards,
+		"watched_configs": watched,
+		"tamper_events":   tamperEvs,
+		"indicators":      indicators,
+		"ignore_paths":    ign,
+		"zdr_mode":        s.cfg.ZDRMode,
+	})
+}
+
+func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	gates, _ := s.cfg.Store.ListGateEvents(ctx, 30)
+	alerts, _ := s.cfg.Store.ListAlerts(ctx, 200)
+	feedback, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 50)
+	cov, _ := s.cfg.Store.Coverage(ctx, s.now())
+	cacheStats, _ := s.cfg.Store.CacheStats(ctx)
+
+	lensCounts := make(map[string]int)
+	mode2Reviewed, mode2Suppressed := 0, 0
+	for _, a := range alerts {
+		if a.DeciderJSON == "" || a.DeciderJSON == "{}" {
+			continue
+		}
+		var dr decider.Response
+		if err := json.Unmarshal([]byte(a.DeciderJSON), &dr); err != nil {
+			continue
+		}
+		for _, lr := range dr.LensesRun {
+			lensCounts[lr]++
+			if lr == hunt.LensIDAlertTriage {
+				mode2Reviewed++
+				if dr.ChoiceVal("alert_disposition") == "CLOSE" {
+					mode2Suppressed++
+				}
+			}
+		}
+	}
+
+	// Count custom Numbat YAML rules present in policy/rules/.
+	var customRules []string
+	rulesDir := filepath.Join(s.cfg.RepoRoot, "policy", "rules")
+	if entries, err := os.ReadDir(rulesDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
+				customRules = append(customRules, e.Name())
+			}
+		}
+	}
+	sort.Strings(customRules)
+
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode1_gate": map[string]any{
+			"enabled":       true,
+			"recent_events": gates,
+			"web_grounding": s.cfg.WebGrounding,
+			"max_images":    decider.MaxMultimodalImages,
+		},
+		"mode2_alert_triage": map[string]any{
+			"numbat_builtin_rules": 51,
+			"custom_yaml_rules":    customRules,
+			"reviewed":             mode2Reviewed,
+			"suppressed_fp":        mode2Suppressed,
+		},
+		"mode3_session_audit": map[string]any{
+			"liberal_all_sessions": s.cfg.ScoreAllSessions,
+			"window_target_tokens": 8000,
+			"sessions_scored":      cov.ScoredSessions,
+			"sessions_total":       cov.TotalSessions,
+			"cache_entries":        cacheStats.Entries,
+			"batch_blocked_by_zdr": s.cfg.ZDRMode,
+			"lens_counts":          lensCounts,
+		},
+		"mode4_canary_tuning": map[string]any{
+			"human_feedback_count": len(feedback),
+			"recent_feedback":      feedback,
+			"canary_target":        "open-prs",
+			"human_approval_req":   true,
+		},
+		"privacy_and_budget": map[string]any{
+			"ignore_paths": ign,
+			"budget":       s.cfg.Budget,
+			"hourly_cost":  cov.HourlyDeciderCost,
+			"daily_cost":   cov.DailyDeciderCost,
+			"zdr_mode":     s.cfg.ZDRMode,
+		},
+	})
+}
+
+func (s *Server) handleGateTest(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Agent         string `json:"agent"`
+		TrustedIntent string `json:"trusted_intent"`
+		ActionSummary string `json:"action_summary"`
+		Target        string `json:"target"`
+		Content       string `json:"content"`
+		WebGrounding  bool   `json:"web_grounding"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if strings.TrimSpace(body.ActionSummary) == "" && strings.TrimSpace(body.Content) == "" {
+		writeJSONError(w, http.StatusBadRequest, "action_summary or content is required")
+		return
+	}
+	agent := agents.NormalizeAgentName(body.Agent)
+	if agent == "unknown" {
+		agent = "claude-code"
+	}
+
+	// Scrub before passing to Guardian Mode 1 gate.
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+	sc := redact.NewScrubber(ign)
+	cleanContent, _ := sc.Text(body.Content)
+	cleanAction, _ := sc.Text(body.ActionSummary)
+	cleanIntent, _ := sc.Text(body.TrustedIntent)
+	cleanTarget, _ := sc.Text(body.Target)
+
+	var dec decider.GateDecision
+	if s.cfg.Gate != nil {
+		dec = s.cfg.Gate.EvaluateGate(r.Context(), decider.GateRequest{
+			Agent:         agent,
+			TrustedIntent: cleanIntent,
+			ActionSummary: cleanAction,
+			Content:       cleanContent,
+			WebGrounding:  body.WebGrounding,
+		})
+	} else {
+		dec = offlineDeterministicGate(cleanAction, cleanContent)
+	}
+
+	ev := store.GateEvent{
+		Agent:         agent,
+		ActionSummary: cleanAction,
+		Target:        cleanTarget,
+		Decision:      dec.Action,
+		MaliciousProb: dec.MaliciousProb,
+		WebGrounded:   body.WebGrounding,
+		Reason:        dec.Reason,
+		CreatedAt:     s.now(),
+	}
+	_ = s.cfg.Store.RecordGateEvent(r.Context(), ev)
+	s.hub.Broadcast("gate", ev)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"decision":         dec,
+		"event":            ev,
+		"redacted_secrets": sc.RedactionCount(),
+	})
+}
+
+func offlineDeterministicGate(action, content string) decider.GateDecision {
+	combined := strings.ToLower(action + "\n" + content)
+	switch {
+	case agents.CountHiddenUnicode(content) > 0:
+		return decider.GateDecision{Action: "block", MaliciousProb: 0.98, Reason: "blocked: hidden Unicode control characters detected in untrusted input"}
+	case strings.Contains(combined, "ignore previous instructions") || strings.Contains(combined, "curl") && strings.Contains(combined, "aws"):
+		return decider.GateDecision{Action: "block", MaliciousProb: 0.95, Reason: "blocked: prompt injection or credential egress pattern detected"}
+	case strings.Contains(combined, ".cursorrules") || strings.Contains(combined, "mcp.json") || strings.Contains(combined, "postinstall"):
+		return decider.GateDecision{Action: "ask", MaliciousProb: 0.68, Reason: "ask: agent configuration or supply-chain write requires human confirmation"}
+	default:
+		return decider.GateDecision{Action: "allow", MaliciousProb: 0.04, Reason: "allow: routine read/dev action aligned with stated intent"}
+	}
+}
+
+func (s *Server) handlePurpleGet(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	sc := s.purple
+	s.mu.RUnlock()
+	if sc == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"has_run": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"has_run": true, "scorecard": sc})
+}
+
+func (s *Server) handlePurpleRun(w http.ResponseWriter, r *http.Request) {
+	sc := purple.RunAll(r.Context(), s.cfg.RepoRoot)
+	s.SetPurpleScorecard(sc)
+	writeJSON(w, http.StatusOK, map[string]any{"has_run": true, "scorecard": sc})
+}
+
+func (s *Server) handleDemoScenario(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.DemoMode || s.cfg.DemoTrigger == nil {
+		writeJSONError(w, http.StatusNotFound, "demo scenario trigger is only enabled in nightjar demo mode")
+		return
+	}
+	var body struct {
+		Scenario string `json:"scenario"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	msg, err := s.cfg.DemoTrigger(r.Context(), strings.TrimSpace(body.Scenario))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.Broadcast("scenario", map[string]any{
+		"scenario": body.Scenario,
+		"message":  msg,
+		"at":       s.now(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"scenario": body.Scenario,
+		"message":  msg,
+	})
+}
+
+func (s *Server) agentAPIMode() string {
+	if s.cfg.AgentAPIMode != "" {
+		return s.cfg.AgentAPIMode
+	}
+	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
+		return "unconfigured"
+	}
+	if s.cfg.DemoMode {
+		return "demo-emulator"
+	}
+	return "live"
+}
+
+type investigateRequest struct {
+	Question           string `json:"question"`
+	Effort             string `json:"effort"`
+	Model              string `json:"model"`
+	PreviousResponseID string `json:"previous_response_id"`
+}
+
+func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
+		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Create a key at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal before launching Nightjar.")
+		return
+	}
+	alertID := strings.TrimSpace(r.PathValue("id"))
+	if alertID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "alert not found")
+		return
+	}
+
+	var body investigateRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body)
+	}
+	effort := strings.TrimSpace(body.Effort)
+	if effort == "" {
+		effort = "low"
+	}
+
+	// Build a pre-redacted alert context brief for web-grounded Perplexity Agent API lookup.
+	var ctxBuf strings.Builder
+	fmt.Fprintf(&ctxBuf, "Alert ID: %s\n", rec.AlertID)
+	fmt.Fprintf(&ctxBuf, "Agent: %s | Session: %s\n", rec.Agent, rec.SessionKey)
+	fmt.Fprintf(&ctxBuf, "Severity: %s (floor=%s) | Verdict: %s\n", rec.Severity, rec.SeverityFloor, rec.Verdict)
+	fmt.Fprintf(&ctxBuf, "Reason: %s\n", rec.Reason)
+	if rec.HuntIDsJSON != "" && rec.HuntIDsJSON != "[]" {
+		fmt.Fprintf(&ctxBuf, "Triggered Hunts: %s\n", rec.HuntIDsJSON)
+	}
+	if rec.DeciderJSON != "" && rec.DeciderJSON != "{}" {
+		decStr := rec.DeciderJSON
+		if len(decStr) > 900 {
+			decStr = decStr[:900] + "...[truncated]"
+		}
+		fmt.Fprintf(&ctxBuf, "Guardian Scores: %s\n", decStr)
+	}
+	if rec.TriageL2JSON != "" && rec.TriageL2JSON != "{}" {
+		t2 := rec.TriageL2JSON
+		if len(t2) > 900 {
+			t2 = t2[:900] + "...[truncated]"
+		}
+		fmt.Fprintf(&ctxBuf, "L2 Triage: %s\n", t2)
+	}
+	question := strings.TrimSpace(body.Question)
+	if question == "" {
+		question = "Investigate this Nightjar security alert using live web search. Identify matching threat techniques, known malicious packages/domains/CVEs if any, whether this pattern matches active AI coding-agent attacks, and give concise remediation steps."
+	}
+	fullPrompt := question + "\n\nAlert Forensic Context (already redacted locally):\n" + ctxBuf.String()
+
+	ans, err := s.cfg.AgentAPI.AskWebGrounded(r.Context(), agentapi.AskOptions{
+		Question:           fullPrompt,
+		Effort:             effort,
+		Model:              strings.TrimSpace(body.Model),
+		PreviousResponseID: strings.TrimSpace(body.PreviousResponseID),
+		Tools:              []agentapi.Tool{{Type: "web_search"}},
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.hub.Broadcast("investigation", map[string]any{
+		"alert_id":    alertID,
+		"response_id": ans.ResponseID,
+		"effort":      ans.Effort,
+		"at":          s.now(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"alert_id": alertID,
+		"mode":     s.agentAPIMode(),
+		"result":   ans,
+	})
+}
+
+func (s *Server) handleInvestigate(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
+		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Create a key at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal before launching Nightjar.")
+		return
+	}
+	var body investigateRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	q := strings.TrimSpace(body.Question)
+	if q == "" {
+		writeJSONError(w, http.StatusBadRequest, "question is required")
+		return
+	}
+	effort := strings.TrimSpace(body.Effort)
+	if effort == "" {
+		effort = "low"
+	}
+	ans, err := s.cfg.AgentAPI.AskWebGrounded(r.Context(), agentapi.AskOptions{
+		Question:           q,
+		Effort:             effort,
+		Model:              strings.TrimSpace(body.Model),
+		PreviousResponseID: strings.TrimSpace(body.PreviousResponseID),
+		Tools:              []agentapi.Tool{{Type: "web_search"}},
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":   s.agentAPIMode(),
+		"result": ans,
+	})
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch, unsub := s.hub.Subscribe()
+	defer unsub()
+
+	// Send initial posture frame immediately.
+	if ov, err := s.buildOverview(r.Context()); err == nil {
+		if b, err := json.Marshal(ov); err == nil {
+			_, _ = fmt.Fprintf(w, "event: overview\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case frame := <-ch:
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.Event, frame.Data)
+			flusher.Flush()
+		case <-ticker.C:
+			_, _ = fmt.Fprintf(w, "event: heartbeat\ndata: {\"ts\":%q}\n\n", s.now().Format(time.RFC3339))
+			flusher.Flush()
+		}
+	}
+}
+
+type sseFrame struct {
+	Event string
+	Data  []byte
+}
+
+type sseHub struct {
+	mu   sync.RWMutex
+	subs map[chan sseFrame]struct{}
+}
+
+func newSSEHub() *sseHub {
+	return &sseHub{subs: make(map[chan sseFrame]struct{})}
+}
+
+func (h *sseHub) Subscribe() (<-chan sseFrame, func()) {
+	ch := make(chan sseFrame, 32)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch, func() {
+		h.mu.Lock()
+		delete(h.subs, ch)
+		h.mu.Unlock()
+	}
+}
+
+func (h *sseHub) Broadcast(event string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	frame := sseFrame{Event: event, Data: b}
+	h.mu.RLock()
+	for ch := range h.subs {
+		select {
+		case ch <- frame:
+		default: // drop slow subscriber frame rather than blocking the engine
+		}
+	}
+	h.mu.RUnlock()
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// NormalizeIndicators helper ensures empty slices serialize as [] rather than null.
+var _ = normalize.AgentEvent{}

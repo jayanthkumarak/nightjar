@@ -1,0 +1,11 @@
+[plugin]
+id = "nightjar-cockpit"
+name = "Nightjar Security Cockpit"
+version = "0.1.0"
+description = "Quiet local footer widget and native Geist overview lens backed by Nightjar's loopback 127.0.0.1:7744 JSON/SSE API."
+entry = "init.lua"
+
+[[lenses]]
+name = "nightjar"
+description = "Show Nightjar posture, active alerts, Guardian spend, and tamper status (~20 tokens)"
+command = "nightjar show"

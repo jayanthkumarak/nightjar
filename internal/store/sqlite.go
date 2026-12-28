@@ -145,6 +145,29 @@ CREATE TABLE IF NOT EXISTS tamper_events (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tamper_created ON tamper_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS alert_feedback (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	alert_id    TEXT NOT NULL,
+	disposition TEXT NOT NULL,
+	note        TEXT NOT NULL DEFAULT '',
+	actor       TEXT NOT NULL DEFAULT 'owner',
+	created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_alert ON alert_feedback(alert_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS gate_events (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	agent          TEXT NOT NULL DEFAULT '',
+	action_summary TEXT NOT NULL DEFAULT '',
+	target         TEXT NOT NULL DEFAULT '',
+	decision       TEXT NOT NULL,
+	malicious_prob REAL NOT NULL DEFAULT 0,
+	web_grounded   INTEGER NOT NULL DEFAULT 0,
+	reason         TEXT NOT NULL DEFAULT '',
+	created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gate_created ON gate_events(id DESC);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -640,6 +663,144 @@ func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) 
 		return AlertRecord{}, false, err
 	}
 	return a, true, nil
+}
+
+func (s *SQLiteStore) GetAlertByID(ctx context.Context, alertID string) (AlertRecord, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
+		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
+		       triage_disagreement, created_at, updated_at
+		FROM alerts WHERE alert_id = ?`, alertID)
+	a, err := scanAlert(row)
+	if err == sql.ErrNoRows {
+		return AlertRecord{}, false, nil
+	}
+	if err != nil {
+		return AlertRecord{}, false, err
+	}
+	return a, true, nil
+}
+
+func (s *SQLiteStore) RecordAlertFeedback(ctx context.Context, fb AlertFeedback) error {
+	if fb.CreatedAt.IsZero() {
+		fb.CreatedAt = time.Now().UTC()
+	}
+	if fb.Actor == "" {
+		fb.Actor = "owner"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO alert_feedback (alert_id, disposition, note, actor, created_at)
+		VALUES (?,?,?,?,?)`,
+		fb.AlertID, fb.Disposition, fb.Note, fb.Actor, fmtTS(fb.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) ListAlertFeedback(ctx context.Context, alertID string, limit int) ([]AlertFeedback, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if alertID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, alert_id, disposition, note, actor, created_at
+			FROM alert_feedback WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, alert_id, disposition, note, actor, created_at
+			FROM alert_feedback ORDER BY id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AlertFeedback
+	for rows.Next() {
+		var fb AlertFeedback
+		var created string
+		if err := rows.Scan(&fb.ID, &fb.AlertID, &fb.Disposition, &fb.Note, &fb.Actor, &created); err != nil {
+			return nil, err
+		}
+		fb.CreatedAt = parseTS(created)
+		out = append(out, fb)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RecordGateEvent(ctx context.Context, ev GateEvent) error {
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	wg := 0
+	if ev.WebGrounded {
+		wg = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO gate_events (agent, action_summary, target, decision, malicious_prob, web_grounded, reason, created_at)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		ev.Agent, ev.ActionSummary, ev.Target, ev.Decision, ev.MaliciousProb, wg, ev.Reason, fmtTS(ev.CreatedAt))
+	return err
+}
+
+func (s *SQLiteStore) ListGateEvents(ctx context.Context, limit int) ([]GateEvent, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, agent, action_summary, target, decision, malicious_prob, web_grounded, reason, created_at
+		FROM gate_events ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GateEvent
+	for rows.Next() {
+		var ev GateEvent
+		var wg int
+		var created string
+		if err := rows.Scan(&ev.ID, &ev.Agent, &ev.ActionSummary, &ev.Target, &ev.Decision, &ev.MaliciousProb, &wg, &ev.Reason, &created); err != nil {
+			return nil, err
+		}
+		ev.WebGrounded = wg != 0
+		ev.CreatedAt = parseTS(created)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListIndicators(ctx context.Context, limit int) ([]IndicatorRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT type, value, count, first_seen, last_seen, sample_event_id
+		FROM indicators ORDER BY last_seen DESC, count DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []IndicatorRecord
+	for rows.Next() {
+		var ind IndicatorRecord
+		var first, last string
+		if err := rows.Scan(&ind.Type, &ind.Value, &ind.Count, &first, &last, &ind.SampleEventID); err != nil {
+			return nil, err
+		}
+		ind.FirstSeen = parseTS(first)
+		ind.LastSeen = parseTS(last)
+		out = append(out, ind)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) CacheStats(ctx context.Context) (CacheSummary, error) {
+	var cs CacheSummary
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(input_tokens), 0)
+		FROM decider_cache`).Scan(&cs.Entries, &cs.TotalInputTokens)
+	return cs, err
 }
 
 func (s *SQLiteStore) RecordUsage(ctx context.Context, rec UsageRecord) error {

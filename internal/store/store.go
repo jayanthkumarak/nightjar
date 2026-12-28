@@ -92,6 +92,47 @@ type TamperEvent struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// AlertFeedback records human disposition decisions (confirm TP, dismiss FP,
+// add IgnorePath, or request L3 Wonder escalation) for Mode 4 tuning.
+type AlertFeedback struct {
+	ID          int64     `json:"id"`
+	AlertID     string    `json:"alert_id"`
+	Disposition string    `json:"disposition"` // confirmed_tp | false_positive | ignore_path | escalate_l3
+	Note        string    `json:"note"`
+	Actor       string    `json:"actor"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// GateEvent records one Guardian Mode 1 synchronous pre-read / pre-action check.
+type GateEvent struct {
+	ID            int64     `json:"id"`
+	Agent         string    `json:"agent"`
+	ActionSummary string    `json:"action_summary"`
+	Target        string    `json:"target"`
+	Decision      string    `json:"decision"` // allow | ask | block
+	MaliciousProb float64   `json:"malicious_prob"`
+	WebGrounded   bool      `json:"web_grounded"`
+	Reason        string    `json:"reason"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// IndicatorRecord exposes observed domains, MCP servers, and file targets from
+// the local novelty baseline table.
+type IndicatorRecord struct {
+	Type          string    `json:"type"`
+	Value         string    `json:"value"`
+	Count         int       `json:"count"`
+	FirstSeen     time.Time `json:"first_seen"`
+	LastSeen      time.Time `json:"last_seen"`
+	SampleEventID string    `json:"sample_event_id"`
+}
+
+// CacheSummary reports how many redacted slices are cached locally.
+type CacheSummary struct {
+	Entries          int   `json:"entries"`
+	TotalInputTokens int64 `json:"total_input_tokens"`
+}
+
 // CoverageStats reports independent capture and scoring denominator health.
 type CoverageStats struct {
 	TotalEvents       int            `json:"total_events"`
@@ -138,6 +179,16 @@ type Store interface {
 	UpsertAlert(ctx context.Context, alert AlertRecord) error
 	ListAlerts(ctx context.Context, limit int) ([]AlertRecord, error)
 	GetAlertBySession(ctx context.Context, sessionKey string) (AlertRecord, bool, error)
+	GetAlertByID(ctx context.Context, alertID string) (AlertRecord, bool, error)
+
+	RecordAlertFeedback(ctx context.Context, fb AlertFeedback) error
+	ListAlertFeedback(ctx context.Context, alertID string, limit int) ([]AlertFeedback, error)
+
+	RecordGateEvent(ctx context.Context, ev GateEvent) error
+	ListGateEvents(ctx context.Context, limit int) ([]GateEvent, error)
+
+	ListIndicators(ctx context.Context, limit int) ([]IndicatorRecord, error)
+	CacheStats(ctx context.Context) (CacheSummary, error)
 
 	RecordUsage(ctx context.Context, rec UsageRecord) error
 	UsageSince(ctx context.Context, provider string, since time.Time) (UsageSummary, error)

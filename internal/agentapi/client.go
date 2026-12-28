@@ -1,0 +1,712 @@
+// Package agentapi implements a zero-dependency Go client for the Perplexity
+// Agent API (POST https://api.perplexity.ai/v1/agent), providing web-grounded
+// security threat investigation, IOC/package lookup, multi-turn follow-ups,
+// structured JSON outputs, and verified search_results citation extraction.
+//
+// Nightjar keeps fast L1 probability detection on the Decisions API
+// (POST /v1/decisions with guardian-1-decider) and uses the Agent API here for
+// web-grounded threat investigation and swappable L2/L3 triage using the same
+// PERPLEXITY_API_KEY environment variable.
+package agentapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/redact"
+	"github.com/jayanthkumarak/nightjar/internal/store"
+)
+
+const (
+	DefaultBaseURL = "https://api.perplexity.ai"
+	DefaultEffort  = "low"
+)
+
+// ErrMissingAPIKey indicates neither PERPLEXITY_API_KEY nor PPLX_API_KEY is set.
+var ErrMissingAPIKey = errors.New("PERPLEXITY_API_KEY is not set; create one at https://console.perplexity.ai and export PERPLEXITY_API_KEY in your terminal")
+
+// APIError wraps a non-200 HTTP response from POST /v1/agent without ever
+// exposing the Bearer API key.
+type APIError struct {
+	StatusCode int
+	Type       string
+	Code       string
+	Message    string
+	RetryAfter time.Duration
+}
+
+func (e *APIError) Error() string {
+	if e.StatusCode == http.StatusUnauthorized {
+		return fmt.Sprintf("perplexity agent api authentication failed (HTTP 401): %s — verify PERPLEXITY_API_KEY in https://console.perplexity.ai", e.Message)
+	}
+	if e.Type != "" {
+		return fmt.Sprintf("perplexity agent api HTTP %d (%s): %s", e.StatusCode, e.Type, e.Message)
+	}
+	return fmt.Sprintf("perplexity agent api HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// ResolveAPIKey reads PERPLEXITY_API_KEY first (official standard), falling back
+// to legacy PPLX_API_KEY if present. Never logs or prints the returned secret.
+func ResolveAPIKey() string {
+	if v := strings.TrimSpace(os.Getenv("PERPLEXITY_API_KEY")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("PPLX_API_KEY"))
+}
+
+// InputMessage is one turn in an input array for explicit multi-turn replay.
+type InputMessage struct {
+	Type    string `json:"type"` // "message"
+	Role    string `json:"role"` // "user" | "assistant"
+	Content string `json:"content"`
+}
+
+// Tool enables a built-in Perplexity Agent API tool such as web_search or fetch_url.
+type Tool struct {
+	Type       string         `json:"type"`
+	SearchType string         `json:"search_type,omitempty"`
+	MaxResults int            `json:"max_results,omitempty"`
+	Filters    map[string]any `json:"filters,omitempty"`
+}
+
+// ResponseFormat configures JSON Schema structured output on POST /v1/agent.
+type ResponseFormat struct {
+	Type       string      `json:"type"` // "json_schema"
+	JSONSchema *JSONSchema `json:"json_schema,omitempty"`
+}
+
+// JSONSchema defines the named schema object for structured outputs.
+type JSONSchema struct {
+	Name   string         `json:"name,omitempty"`
+	Schema map[string]any `json:"schema"`
+}
+
+// Request matches the published POST /v1/agent request schema.
+type Request struct {
+	Input              any             `json:"input"` // string or []InputMessage
+	Instructions       string          `json:"instructions,omitempty"`
+	Effort             string          `json:"effort,omitempty"` // fast | low | medium | high | xhigh | ultra
+	Model              string          `json:"model,omitempty"`
+	Models             []string        `json:"models,omitempty"`
+	Tools              []Tool          `json:"tools,omitempty"`
+	MaxSteps           int             `json:"max_steps,omitempty"`
+	MaxOutputTokens    int             `json:"max_output_tokens,omitempty"`
+	PreviousResponseID string          `json:"previous_response_id,omitempty"`
+	ResponseFormat     *ResponseFormat `json:"response_format,omitempty"`
+	Store              *bool           `json:"store,omitempty"`
+}
+
+// Annotation represents a URL citation attached to an output_text block.
+type Annotation struct {
+	Type       string `json:"type,omitempty"`
+	Title      string `json:"title,omitempty"`
+	URL        string `json:"url,omitempty"`
+	StartIndex int    `json:"start_index,omitempty"`
+	EndIndex   int    `json:"end_index,omitempty"`
+}
+
+// ContentPart is one element inside a message OutputItem's content array.
+type ContentPart struct {
+	Type        string       `json:"type"`
+	Text        string       `json:"text,omitempty"`
+	Annotations []Annotation `json:"annotations,omitempty"`
+}
+
+// SearchResult is one verified web search citation returned in output[type="search_results"].
+type SearchResult struct {
+	ID          int    `json:"id,omitempty"`
+	Title       string `json:"title,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Snippet     string `json:"snippet,omitempty"`
+	Date        string `json:"date,omitempty"`
+	LastUpdated string `json:"last_updated,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
+// OutputItem is one heterogeneous item in Response.Output.
+type OutputItem struct {
+	Type    string         `json:"type"` // "message" | "search_results" | ...
+	ID      string         `json:"id,omitempty"`
+	Role    string         `json:"role,omitempty"`
+	Status  string         `json:"status,omitempty"`
+	Content []ContentPart  `json:"content,omitempty"`
+	Queries []string       `json:"queries,omitempty"`
+	Results []SearchResult `json:"results,omitempty"`
+}
+
+// Cost reports USD cost breakdown returned by POST /v1/agent.
+type Cost struct {
+	Currency      string  `json:"currency,omitempty"`
+	InputCost     float64 `json:"input_cost,omitempty"`
+	OutputCost    float64 `json:"output_cost,omitempty"`
+	ToolCallsCost float64 `json:"tool_calls_cost,omitempty"`
+	TotalCost     float64 `json:"total_cost,omitempty"`
+}
+
+// Usage reports token counts and cost from POST /v1/agent.
+type Usage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	TotalTokens  int64 `json:"total_tokens"`
+	Cost         *Cost `json:"cost,omitempty"`
+}
+
+// ErrorInfo captures API-level error payloads.
+type ErrorInfo struct {
+	Message string `json:"message"`
+	Code    any    `json:"code"`
+	Type    string `json:"type"`
+}
+
+// IncompleteDetails explains why status == "incomplete".
+type IncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
+// Response matches the published POST /v1/agent JSON response.
+type Response struct {
+	ID                string             `json:"id"`
+	Object            string             `json:"object"`
+	CreatedAt         int64              `json:"created_at"`
+	Model             string             `json:"model"`
+	Effort            string             `json:"effort,omitempty"`
+	Status            string             `json:"status"`
+	Output            []OutputItem       `json:"output"`
+	Usage             *Usage             `json:"usage,omitempty"`
+	Error             *ErrorInfo         `json:"error,omitempty"`
+	IncompleteDetails *IncompleteDetails `json:"incomplete_details,omitempty"`
+}
+
+// OutputText aggregates all assistant output_text blocks (mirroring SDK output_text).
+func (r *Response) OutputText() string {
+	var b strings.Builder
+	for _, item := range r.Output {
+		if item.Type != "message" {
+			continue
+		}
+		for _, part := range item.Content {
+			if part.Type == "output_text" && part.Text != "" {
+				b.WriteString(part.Text)
+			}
+		}
+	}
+	return b.String()
+}
+
+// SearchResults extracts all verified search_results entries across output items,
+// deduplicated by URL (authoritative citation list per Perplexity docs).
+func (r *Response) SearchResults() []SearchResult {
+	var out []SearchResult
+	seen := make(map[string]struct{})
+	for _, item := range r.Output {
+		if item.Type != "search_results" {
+			continue
+		}
+		for _, sr := range item.Results {
+			if sr.URL == "" {
+				continue
+			}
+			if _, ok := seen[sr.URL]; ok {
+				continue
+			}
+			seen[sr.URL] = struct{}{}
+			out = append(out, sr)
+		}
+	}
+	return out
+}
+
+// Annotations collects all URL annotations present on output_text content parts.
+func (r *Response) Annotations() []Annotation {
+	var out []Annotation
+	seen := make(map[string]struct{})
+	for _, item := range r.Output {
+		if item.Type != "message" {
+			continue
+		}
+		for _, part := range item.Content {
+			if part.Type != "output_text" {
+				continue
+			}
+			for _, ann := range part.Annotations {
+				if ann.URL == "" {
+					continue
+				}
+				if _, ok := seen[ann.URL]; ok {
+					continue
+				}
+				seen[ann.URL] = struct{}{}
+				out = append(out, ann)
+			}
+		}
+	}
+	return out
+}
+
+// Citations merges verified SearchResults and Annotations into a clean deduplicated list.
+func (r *Response) Citations() []Citation {
+	var out []Citation
+	seen := make(map[string]struct{})
+	for _, sr := range r.SearchResults() {
+		if sr.URL == "" {
+			continue
+		}
+		seen[sr.URL] = struct{}{}
+		out = append(out, Citation{
+			Title:   sr.Title,
+			URL:     sr.URL,
+			Snippet: sr.Snippet,
+			Date:    sr.Date,
+		})
+	}
+	for _, ann := range r.Annotations() {
+		if ann.URL == "" {
+			continue
+		}
+		if _, ok := seen[ann.URL]; ok {
+			continue
+		}
+		seen[ann.URL] = struct{}{}
+		out = append(out, Citation{
+			Title: ann.Title,
+			URL:   ann.URL,
+		})
+	}
+	return out
+}
+
+// Citation is a verified web source returned alongside an Agent API answer.
+type Citation struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet,omitempty"`
+	Date    string `json:"date,omitempty"`
+}
+
+// Config configures a Perplexity Agent API Client.
+type Config struct {
+	BaseURL     string
+	APIKey      string
+	HTTPClient  *http.Client
+	Store       store.Store
+	IgnorePaths []string
+	ZDRMode     bool // When true, omits store:true and previous_response_id per ZDR docs
+	MaxRetries  int
+	Now         func() time.Time
+}
+
+// Client calls POST /v1/agent with redaction, Retry-After backoff, and cost logging.
+type Client struct {
+	baseURL     string
+	apiKey      string
+	httpClient  *http.Client
+	store       store.Store
+	ignorePaths []string
+	zdrMode     bool
+	maxRetries  int
+	now         func() time.Time
+	demoMode    bool
+}
+
+// IsConfigured reports whether an API key is present on this client.
+func (c *Client) IsConfigured() bool {
+	return c != nil && strings.TrimSpace(c.apiKey) != ""
+}
+
+// NewClient constructs a Perplexity Agent API client.
+func NewClient(cfg Config) *Client {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 90 * time.Second}
+	}
+	retries := cfg.MaxRetries
+	if retries <= 0 {
+		retries = 3
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	key := strings.TrimSpace(cfg.APIKey)
+	if key == "" {
+		key = ResolveAPIKey()
+	}
+	return &Client{
+		baseURL:     base,
+		apiKey:      key,
+		httpClient:  hc,
+		store:       cfg.Store,
+		ignorePaths: append([]string(nil), cfg.IgnorePaths...),
+		zdrMode:     cfg.ZDRMode,
+		maxRetries:  retries,
+		now:         nowFn,
+		demoMode:    strings.HasPrefix(base, "http://127.0.0.1") || strings.HasPrefix(base, "http://localhost"),
+	}
+}
+
+// HasAPIKey reports whether an API key is configured (or talking to local demo emulator).
+func (c *Client) HasAPIKey() bool {
+	return c.apiKey != "" || c.demoMode
+}
+
+// IsDemo reports whether this client targets a local loopback emulator.
+func (c *Client) IsDemo() bool {
+	return c.demoMode
+}
+
+// Create sends a raw POST /v1/agent request, honoring ZDR rules and Retry-After.
+func (c *Client) Create(ctx context.Context, req Request) (*Response, error) {
+	if c.apiKey == "" && !c.demoMode {
+		return nil, ErrMissingAPIKey
+	}
+
+	// Per Perplexity Conversation State docs: ZDR orgs return HTTP 400 if
+	// store: true or previous_response_id is supplied.
+	if c.zdrMode {
+		f := false
+		req.Store = &f
+		req.PreviousResponseID = ""
+	}
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal agent api request: %w", err)
+	}
+
+	endpoint := c.baseURL + "/v1/agent"
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, fmt.Errorf("build agent api request: %w", err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if c.apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
+
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			lastErr = err
+			if attempt < c.maxRetries && sleepContext(ctx, backoffDelay(attempt, 0)) {
+				continue
+			}
+			return nil, fmt.Errorf("agent api network error: %w", err)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt < c.maxRetries && sleepContext(ctx, backoffDelay(attempt, 0)) {
+				continue
+			}
+			return nil, fmt.Errorf("read agent api body: %w", readErr)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			apiErr := parseAPIError(resp.StatusCode, raw, resp.Header.Get("Retry-After"))
+			lastErr = apiErr
+			if attempt < c.maxRetries {
+				delay := backoffDelay(attempt, apiErr.RetryAfter)
+				if !sleepContext(ctx, delay) {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return nil, apiErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, parseAPIError(resp.StatusCode, raw, "")
+		}
+
+		var out Response
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("decode agent api response: %w", err)
+		}
+		if out.Status == "failed" {
+			msg := "agent api response failed"
+			if out.Error != nil && out.Error.Message != "" {
+				msg = out.Error.Message
+			}
+			return nil, fmt.Errorf("%s", msg)
+		}
+
+		c.recordUsage(ctx, &out)
+		return &out, nil
+	}
+	return nil, lastErr
+}
+
+// AskOptions configures a web-grounded question via POST /v1/agent.
+type AskOptions struct {
+	Question           string
+	Instructions       string
+	Effort             string   // defaults to "low" when Model is empty
+	Model              string   // optional explicit model override (e.g. "openai/gpt-6-luna")
+	PreviousResponseID string   // optional multi-turn continuation ID
+	PriorTurns         []InputMessage
+	Tools              []Tool   // defaults to [{"type":"web_search"}] when Model set without Effort
+	MaxSteps           int
+	MaxOutputTokens    int
+	ResponseFormat     *ResponseFormat
+}
+
+// WebAnswer is the clean, verified answer returned by AskWebGrounded.
+type WebAnswer struct {
+	ResponseID      string     `json:"response_id"`
+	Model           string     `json:"model"`
+	Effort          string     `json:"effort,omitempty"`
+	Status          string     `json:"status"`
+	Answer          string     `json:"answer"`
+	Citations       []Citation `json:"citations"`
+	InputTokens     int64      `json:"input_tokens"`
+	OutputTokens    int64      `json:"output_tokens"`
+	TotalCostUSD    float64    `json:"total_cost_usd"`
+	RedactedSecrets int        `json:"redacted_secrets"`
+	DemoMode        bool       `json:"demo_mode,omitempty"`
+}
+
+// AskWebGrounded scrubs secrets from the prompt in memory, calls POST /v1/agent
+// with web search enabled, and extracts the answer plus verified search_results URLs.
+func (c *Client) AskWebGrounded(ctx context.Context, opts AskOptions) (*WebAnswer, error) {
+	sc := redact.NewScrubber(c.ignorePaths)
+	cleanQ, _ := sc.Text(strings.TrimSpace(opts.Question))
+	if cleanQ == "" {
+		return nil, fmt.Errorf("question is required")
+	}
+	cleanInstr, _ := sc.Text(opts.Instructions)
+
+	effort := strings.TrimSpace(opts.Effort)
+	model := strings.TrimSpace(opts.Model)
+	if effort == "" && model == "" {
+		effort = DefaultEffort
+	}
+
+	tools := opts.Tools
+	if len(tools) == 0 {
+		// Always ensure web_search is enabled for web-grounded answers.
+		tools = []Tool{{Type: "web_search"}}
+	}
+
+	var input any = cleanQ
+	if len(opts.PriorTurns) > 0 {
+		turns := make([]InputMessage, 0, len(opts.PriorTurns)+1)
+		for _, t := range opts.PriorTurns {
+			txt, _ := sc.Text(t.Content)
+			turns = append(turns, InputMessage{
+				Type:    "message",
+				Role:    t.Role,
+				Content: txt,
+			})
+		}
+		turns = append(turns, InputMessage{
+			Type:    "message",
+			Role:    "user",
+			Content: cleanQ,
+		})
+		input = turns
+	}
+
+	req := Request{
+		Input:              input,
+		Instructions:       cleanInstr,
+		Effort:             effort,
+		Model:              model,
+		Tools:              tools,
+		MaxSteps:           opts.MaxSteps,
+		MaxOutputTokens:    opts.MaxOutputTokens,
+		PreviousResponseID: strings.TrimSpace(opts.PreviousResponseID),
+		ResponseFormat:     opts.ResponseFormat,
+	}
+	if model != "" && effort == "" && req.MaxSteps == 0 {
+		req.MaxSteps = 3
+	}
+
+	resp, err := c.Create(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status == "incomplete" {
+		reason := "unknown"
+		if resp.IncompleteDetails != nil && resp.IncompleteDetails.Reason != "" {
+			reason = resp.IncompleteDetails.Reason
+		}
+		return nil, fmt.Errorf("agent api response incomplete (reason=%s)", reason)
+	}
+
+	var inTok, outTok int64
+	var totalCost float64
+	if resp.Usage != nil {
+		inTok = resp.Usage.InputTokens
+		outTok = resp.Usage.OutputTokens
+		if resp.Usage.Cost != nil {
+			totalCost = resp.Usage.Cost.TotalCost
+		}
+	}
+
+	return &WebAnswer{
+		ResponseID:      resp.ID,
+		Model:           resp.Model,
+		Effort:          resp.Effort,
+		Status:          resp.Status,
+		Answer:          resp.OutputText(),
+		Citations:       resp.Citations(),
+		InputTokens:     inTok,
+		OutputTokens:    outTok,
+		TotalCostUSD:    totalCost,
+		RedactedSecrets: sc.RedactionCount(),
+		DemoMode:        c.demoMode,
+	}, nil
+}
+
+// StructuredInvestigation is the schema-enforced JSON output returned when
+// Nightjar investigates a security alert using Perplexity Agent API.
+// Per Perplexity Output Control docs, citations are NOT placed inside JSON;
+// they are read exclusively from output[type="search_results"].results[].
+type StructuredInvestigation struct {
+	Verdict            string   `json:"verdict"`
+	Confidence         float64  `json:"confidence"`
+	ExecutiveSummary   string   `json:"executive_summary"`
+	ThreatIntelligence string   `json:"threat_intelligence"`
+	RecommendedActions []string `json:"recommended_actions"`
+}
+
+// InvestigationSchema returns the strict JSON Schema for alert investigations.
+func InvestigationSchema() *ResponseFormat {
+	return &ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &JSONSchema{
+			Name: "nightjar_web_investigation",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"verdict": map[string]any{
+						"type": "string",
+						"enum": []string{"true_positive", "likely_malicious", "needs_review", "likely_benign"},
+					},
+					"confidence": map[string]any{
+						"type": "number",
+					},
+					"executive_summary": map[string]any{
+						"type": "string",
+					},
+					"threat_intelligence": map[string]any{
+						"type": "string",
+					},
+					"recommended_actions": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+				},
+				"required":             []string{"verdict", "confidence", "executive_summary", "threat_intelligence", "recommended_actions"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func (c *Client) recordUsage(ctx context.Context, resp *Response) {
+	if c.store == nil || resp == nil || resp.Usage == nil {
+		return
+	}
+	costUSD := 0.0
+	if resp.Usage.Cost != nil {
+		costUSD = resp.Usage.Cost.TotalCost
+	}
+	_ = c.store.RecordUsage(ctx, store.UsageRecord{
+		Provider:     "perplexity_agent",
+		Model:        resp.Model,
+		InputTokens:  resp.Usage.InputTokens,
+		OutputTokens: resp.Usage.OutputTokens,
+		CostUSD:      costUSD,
+		CreatedAt:    c.now(),
+	})
+}
+
+func parseAPIError(status int, raw []byte, retryAfterHdr string) *APIError {
+	apiErr := &APIError{
+		StatusCode: status,
+		RetryAfter: parseRetryAfter(retryAfterHdr),
+	}
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.Error.Message != "" {
+		apiErr.Message = env.Error.Message
+		apiErr.Type = env.Error.Type
+		if env.Error.Code != nil {
+			apiErr.Code = fmt.Sprint(env.Error.Code)
+		}
+		return apiErr
+	}
+	msg := strings.TrimSpace(string(raw))
+	if len(msg) > 240 {
+		msg = msg[:240]
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	apiErr.Message = msg
+	return apiErr
+}
+
+func parseRetryAfter(hdr string) time.Duration {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(hdr); err == nil && secs > 0 {
+		if secs > 60 {
+			secs = 60
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if ts, err := http.ParseTime(hdr); err == nil {
+		if d := time.Until(ts); d > 0 {
+			if d > 60*time.Second {
+				return 60 * time.Second
+			}
+			return d
+		}
+	}
+	return 0
+}
+
+func backoffDelay(attempt int, retryAfter time.Duration) time.Duration {
+	base := time.Duration(1<<uint(attempt)) * 250 * time.Millisecond
+	if retryAfter > base {
+		return retryAfter
+	}
+	return base
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

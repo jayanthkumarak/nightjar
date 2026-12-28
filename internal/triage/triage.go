@@ -45,9 +45,17 @@ type Report struct {
 	Confidence         float64  `json:"confidence"`
 
 	// Metadata populated by the runner (excluded from LLM schema).
-	Tier      string    `json:"tier,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	CreatedAt time.Time `json:"created_at,omitempty"`
+	Tier      string     `json:"tier,omitempty"`
+	Model     string     `json:"model,omitempty"`
+	Citations []Citation `json:"citations,omitempty"`
+	CreatedAt time.Time  `json:"created_at,omitempty"`
+}
+
+// Citation holds a verified web source returned by web-grounded triage runners
+// (populated strictly from API search_results metadata, never LLM-generated links).
+type Citation struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
 }
 
 // OutputJSONSchema is the strict JSON Schema enforced on L2/L3 responses

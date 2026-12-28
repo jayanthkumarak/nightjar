@@ -1,0 +1,212 @@
+package agentapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/store"
+)
+
+func TestAskWebGroundedContractCitationsAndRedaction(t *testing.T) {
+	var capturedAuth string
+	var capturedReq map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent" || r.Method != http.MethodPost {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		capturedAuth = r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&capturedReq); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         "resp_test_001",
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"model":      "openai/gpt-6-luna",
+			"effort":     "low@2026-11-11.0",
+			"status":     "completed",
+			"output": []map[string]any{
+				{
+					"type":    "search_results",
+					"queries": []string{"CVE-2026-0001 npm postinstall"},
+					"results": []map[string]any{
+						{
+							"id":      1,
+							"title":   "NVD Advisory — Malicious postinstall campaign",
+							"url":     "https://nvd.nist.gov/vuln/detail/CVE-2026-0001",
+							"snippet": "Confirmed supply-chain campaign targeting AI coding agents.",
+							"date":    "2026-11-10",
+							"source":  "web",
+						},
+					},
+				},
+				{
+					"type":   "message",
+					"id":     "msg_1",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []map[string]any{
+						{
+							"type": "output_text",
+							"text": "Verified active supply-chain campaign matching the observed postinstall hook.",
+							"annotations": []map[string]any{
+								{
+									"type":  "url_citation",
+									"title": "OWASP Agentic Top 10",
+									"url":   "https://genai.owasp.org/top-10-for-agentic-applications-2026/",
+								},
+							},
+						},
+					},
+				},
+			},
+			"usage": map[string]any{
+				"input_tokens":  1200,
+				"output_tokens": 180,
+				"total_tokens":  1380,
+				"cost": map[string]any{
+					"currency":        "USD",
+					"input_cost":      0.00012,
+					"output_cost":     0.00009,
+					"tool_calls_cost": 0.001,
+					"total_cost":      0.00121,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	cli := NewClient(Config{
+		BaseURL: srv.URL,
+		APIKey:  "pplx-test-secret-never-logged",
+		Store:   st,
+	})
+
+	ans, err := cli.AskWebGrounded(context.Background(), AskOptions{
+		Question:           "Check reputation of npm postinstall script leaking AKIADEMO1234567890AB",
+		Effort:             "low",
+		PreviousResponseID: "resp_prev_000",
+		ResponseFormat:     InvestigationSchema(),
+	})
+	if err != nil {
+		t.Fatalf("AskWebGrounded failed: %v", err)
+	}
+
+	if capturedAuth != "Bearer pplx-test-secret-never-logged" {
+		t.Fatalf("unexpected Authorization header")
+	}
+	rawWire, _ := json.Marshal(capturedReq)
+	if strings.Contains(string(rawWire), "AKIADEMO1234567890AB") {
+		t.Fatalf("SECURITY VIOLATION: raw AWS key leaked to POST /v1/agent")
+	}
+	if !strings.Contains(string(rawWire), "[REDACTED:AWS_KEY_1]") {
+		t.Fatalf("expected deterministic alias in outbound prompt")
+	}
+	if capturedReq["effort"] != "low" || capturedReq["previous_response_id"] != "resp_prev_000" {
+		t.Fatalf("missing effort or previous_response_id in request: %v", capturedReq)
+	}
+	if ans.ResponseID != "resp_test_001" || len(ans.Citations) != 2 {
+		t.Fatalf("unexpected answer or citations: %+v", ans)
+	}
+	if ans.RedactedSecrets != 1 {
+		t.Fatalf("expected RedactedSecrets=1, got %d", ans.RedactedSecrets)
+	}
+
+	// Verify usage recorded in SQLite under provider "perplexity_agent".
+	usage, err := st.UsageSince(context.Background(), "perplexity_agent", time.Now().UTC().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("UsageSince: %v", err)
+	}
+	if usage.Calls != 1 || usage.InputTokens != 1200 {
+		t.Fatalf("unexpected recorded usage: %+v", usage)
+	}
+}
+
+func TestRetryAfter429And401NoSecretLeak(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Request rate limit exceeded","type":"request_rate_limit_exceeded","code":429}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_retry_ok","object":"response","model":"openai/gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok after retry"}]}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "secret-api-key-value", MaxRetries: 2})
+	ans, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "fast"})
+	if err != nil {
+		t.Fatalf("expected retry success, got %v", err)
+	}
+	if ans.Answer != "ok after retry" || attempts.Load() != 2 {
+		t.Fatalf("unexpected retry behavior: ans=%q attempts=%d", ans.Answer, attempts.Load())
+	}
+
+	// Verify 401 fails immediately without leaking the API key.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"Invalid API key","type":"authentication_error","code":401}}`))
+	}))
+	defer authSrv.Close()
+
+	badCli := NewClient(Config{BaseURL: authSrv.URL, APIKey: "pplx-super-secret-xyz"})
+	_, err = badCli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "fast"})
+	if err == nil {
+		t.Fatalf("expected 401 error")
+	}
+	if strings.Contains(err.Error(), "pplx-super-secret-xyz") {
+		t.Fatalf("SECURITY VIOLATION: API key leaked in error string")
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected APIError 401, got %T: %v", err, err)
+	}
+}
+
+func TestZDROmitsStoreTrueAndPreviousResponseID(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_zdr","object":"response","model":"openai/gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"zdr ok"}]}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "key", ZDRMode: true})
+	_, err := cli.AskWebGrounded(context.Background(), AskOptions{
+		Question:           "follow up",
+		PreviousResponseID: "resp_should_be_stripped",
+		PriorTurns:         []InputMessage{{Role: "user", Content: "first"}, {Role: "assistant", Content: "reply"}},
+	})
+	if err != nil {
+		t.Fatalf("ZDR AskWebGrounded: %v", err)
+	}
+	if _, hasPrev := body["previous_response_id"]; hasPrev {
+		t.Fatalf("expected ZDR mode to omit previous_response_id")
+	}
+	if body["store"] != false {
+		t.Fatalf("expected ZDR mode to set store=false, got %v", body["store"])
+	}
+}

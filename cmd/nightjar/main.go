@@ -20,15 +20,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/agents"
+	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/demo"
 	"github.com/jayanthkumarak/nightjar/internal/engine"
 	"github.com/jayanthkumarak/nightjar/internal/gleaner"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
@@ -47,6 +53,18 @@ func main() {
 	args := os.Args[2:]
 	var err error
 	switch sub {
+	case "demo":
+		err = cmdDemo(args)
+	case "up":
+		err = cmdUp(args)
+	case "cockpit":
+		err = cmdCockpit(args)
+	case "doctor":
+		err = cmdDoctor(args)
+	case "show":
+		err = cmdShow(args)
+	case "investigate":
+		err = cmdInvestigate(args)
 	case "watch":
 		err = cmdWatch(args)
 	case "scan":
@@ -85,6 +103,12 @@ func printUsage() {
 	fmt.Print(`nightjar — thin local AI agent security orchestrator (Numbat + 4-Mode Perplexity Guardian + Muse Triage)
 
 Usage:
+  nightjar demo    [flags]               Run the complete end-to-end Nightjar system in an isolated sandbox + live Cockpit
+  nightjar up      [flags]               Start the full live Nightjar system (Numbat watcher + tamper guard + live Cockpit)
+  nightjar cockpit [flags]               Serve the local loopback Cockpit UI + JSON/SSE API over an existing SQLite DB
+  nightjar doctor  [--repo DIR]          Verify Numbat, PERPLEXITY_API_KEY, Muse, Gleaner, Tern, and 12-agent coverage
+  nightjar show    [--addr HOST:PORT]    Print a ~20-token posture summary + Cockpit URL (for OMP, Muse, Tern, Claude)
+  nightjar investigate [flags] [query]   Web-grounded threat check via Perplexity Agent API (POST /v1/agent)
   nightjar watch   [flags]               Tail ~/.numbat/records.ndjson with liberal all-session Guardian scoring
   nightjar scan    [flags] <path>        Scan a Numbat NDJSON file or directory
   nightjar gate    [flags]               Guardian Mode 1 synchronous pre-read / pre-action hook gate
@@ -125,12 +149,29 @@ func buildDeciderClient(st store.Store, baseURL, apiKey, model string, webGround
 	})
 }
 
-func buildTriageRunner(mode, l2Model, l3Model string) triage.Runner {
+func buildAgentAPIClient(st store.Store, apiKey string, zdr bool) *agentapi.Client {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil
+	}
+	return agentapi.NewClient(agentapi.Config{
+		BaseURL: os.Getenv("NIGHTJAR_AGENT_API_URL"),
+		APIKey:  apiKey,
+		ZDRMode: zdr,
+		Store:   st,
+	})
+}
+
+func buildTriageRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client) triage.Runner {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "muse":
 		return triage.NewMuseRunner(triage.MuseConfig{L2Model: l2Model, L3Model: l3Model})
 	case "omp":
 		return &triage.OMPRunner{L2Model: l2Model, L3Model: l3Model}
+	case "perplexity-agent", "agent-api":
+		if agentCli == nil {
+			return nil
+		}
+		return triage.NewAgentAPIRunner(agentCli)
 	default:
 		return nil
 	}
@@ -156,11 +197,11 @@ func cmdWatch(args []string) error {
 	filePath := fs.String("file", defFile, "Numbat NDJSON telemetry file to tail")
 	dbPath := fs.String("db", defDB, "SQLite WAL database path")
 	alertsPath := fs.String("alerts-jsonl", defJSONL, "Append alerts as JSONL to this path")
-	deciderURL := fs.String("decider-url", os.Getenv("NIGHTJAR_DECIDER_URL"), "Guardian /v1/decisions base URL (defaults to https://api.perplexity.ai when PPLX_API_KEY is set)")
+	deciderURL := fs.String("decider-url", os.Getenv("NIGHTJAR_DECIDER_URL"), "Guardian /v1/decisions base URL (defaults to https://api.perplexity.ai when PERPLEXITY_API_KEY is set)")
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain / novel-domain Guardian lenses")
 	flaggedOnly := fs.Bool("flagged-only", false, "Only call Guardian when local hunts/Numbat rules fire (default false = liberal all-session scoring)")
-	triageMode := fs.String("triage", "muse", "Triage runner: muse | omp | off")
+	triageMode := fs.String("triage", "muse", "Triage runner: muse | omp | perplexity-agent | off")
 	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID")
 	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
@@ -171,6 +212,10 @@ func cmdWatch(args []string) error {
 	maxDay := fs.Int("max-calls-day", 2500, "Guardian API max calls per day")
 	maxUSD := fs.Float64("max-usd-day", 2.0, "Guardian API max estimated USD spend per day")
 	validateSchema := fs.Bool("validate-schema", false, "Validate every line against vendored Numbat 0.5.0 schema")
+	enableCockpit := fs.Bool("cockpit", false, "Also serve the embedded loopback Cockpit UI + SSE API")
+	cockpitAddr := fs.String("cockpit-addr", "127.0.0.1:7744", "Loopback address for the embedded Cockpit server")
+	openBrowser := fs.Bool("open", false, "Automatically open the Cockpit URL in the default browser")
+	repoRoot := fs.String("repo", ".", "Repository root (for custom Numbat YAML rules & purple-team harness)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -202,21 +247,62 @@ func cmdWatch(args []string) error {
 		}
 	}
 
-	apiKey := os.Getenv("PPLX_API_KEY")
+	apiKey := agentapi.ResolveAPIKey()
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
 	}
-	var dec decider.Client
+	var (
+		dec     decider.Client
+		gateCli cockpit.GateEvaluator
+	)
 	if httpDec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, *maxHr, *maxDay, *maxUSD); httpDec != nil {
 		dec = httpDec
+		gateCli = httpDec
 	}
-	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model)
-	ms := &sink.MultiSink{Sinks: []sink.AlertSink{
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
+	sinks := []sink.AlertSink{
 		&sink.SQLiteSink{Store: st},
 		&sink.JSONLSink{Path: *alertsPath},
 		&sink.MacOSNotifySink{Enabled: *notify},
-	}}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *enableCockpit {
+		home, _ := os.UserHomeDir()
+		ck, err := cockpit.New(cockpit.Config{
+			Store:            st,
+			Gate:             gateCli,
+			AgentAPI:         agentCli,
+			Budget:           decider.BudgetPolicy{MaxCallsPerHour: *maxHr, MaxCallsPerDay: *maxDay, MaxUSDPerDay: *maxUSD, PricePer1MInput: decider.DefaultPricePer1MInput},
+			IgnorePaths:      splitCSV(*ignoreCSV),
+			WatchedConfigs:   cfgs,
+			HomeDir:          home,
+			RepoRoot:         *repoRoot,
+			ScoreAllSessions: !*flaggedOnly,
+			WebGrounding:     *webGround,
+			ZDRMode:          zdrMode,
+		})
+		if err != nil {
+			return err
+		}
+		sinks = append(sinks, ck.AlertSink())
+		go func() {
+			if err := ck.ListenAndServe(ctx, *cockpitAddr); err != nil {
+				fmt.Fprintf(os.Stderr, "cockpit server error: %v\n", err)
+			}
+		}()
+		fmt.Printf("nightjar cockpit listening at http://%s\n", *cockpitAddr)
+		if *openBrowser {
+			openLocalURL("http://" + *cockpitAddr)
+		}
+	}
+
+	ms := &sink.MultiSink{Sinks: sinks}
 
 	pipe, err := engine.New(engine.Config{
 		Store:            st,
@@ -232,9 +318,6 @@ func cmdWatch(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	fmt.Printf("nightjar watching %s (db=%s, decider=%v, score_all=%v, tamper_files=%d, triage=%s)\n",
 		*filePath, *dbPath, dec != nil, !*flaggedOnly, len(cfgs), *triageMode)
@@ -304,7 +387,8 @@ func cmdScan(args []string) error {
 	}
 	defer st.Close()
 
-	apiKey := os.Getenv("PPLX_API_KEY")
+	apiKey := agentapi.ResolveAPIKey()
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
@@ -313,7 +397,8 @@ func cmdScan(args []string) error {
 	if httpDec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 500, 5000, 10.0); httpDec != nil {
 		dec = httpDec
 	}
-	tri := buildTriageRunner(*triageMode, triage.DefaultL2Model, triage.DefaultL3Model)
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	tri := buildTriageRunner(*triageMode, triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
 
 	ctx := context.Background()
 	totalEvents, totalAlerts := 0, 0
@@ -396,7 +481,7 @@ func cmdGate(args []string) error {
 		payload = string(raw)
 	}
 
-	apiKey := os.Getenv("PPLX_API_KEY")
+	apiKey := agentapi.ResolveAPIKey()
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
@@ -660,4 +745,355 @@ func cmdPurple(args []string) error {
 		return fmt.Errorf("one or more purple-team suites failed")
 	}
 	return nil
+}
+
+func cmdDemo(args []string) error {
+	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:7744", "Loopback bind address for the live Cockpit")
+	repo := fs.String("repo", ".", "Repository root (for purple-team corpus & custom Numbat YAML rules)")
+	liveAPI := fs.Bool("live-api", false, "Call live Perplexity Guardian + Agent APIs using PERPLEXITY_API_KEY instead of built-in local emulators")
+	liveMuse := fs.Bool("live-muse", false, "Invoke real local muse exec binary instead of built-in demo triage runner")
+	triageBackend := fs.String("triage-backend", "muse", "Triage backend: muse (default) or perplexity-agent")
+	noOpen := fs.Bool("no-open", false, "Do not automatically open the Cockpit URL in the default browser")
+	skipPurple := fs.Bool("skip-purple", false, "Skip initial 0.4s offline purple-team self-test on startup")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	apiKey := agentapi.ResolveAPIKey()
+	inst, err := demo.Start(ctx, demo.Options{
+		Addr:          *addr,
+		RepoRoot:      *repo,
+		LiveAPI:       *liveAPI,
+		APIKey:        apiKey,
+		DeciderURL:    os.Getenv("NIGHTJAR_DECIDER_URL"),
+		LiveMuse:      *liveMuse,
+		TriageBackend: *triageBackend,
+		SkipPurple:    *skipPurple,
+	})
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+
+	// Continuously tail the sandbox NDJSON stream & tamper monitor while serving Cockpit.
+	go func() {
+		_ = inst.Pipeline.Watch(ctx, 500*time.Millisecond, nil)
+	}()
+
+	url := "http://" + *addr
+	guardianLabel := "built-in 4-mode local Guardian emulator"
+	agentAPILabel := "built-in local /v1/agent emulator"
+	if *liveAPI && apiKey != "" {
+		guardianLabel = "LIVE Perplexity Guardian 1 Decider (POST /v1/decisions · $0.02/1M)"
+		agentAPILabel = "LIVE Perplexity Agent API (POST /v1/agent · web_search)"
+	}
+	triageLabel := "built-in Muse Ember/Wonder demo runner (with live L2 hijack proof)"
+	if *triageBackend == "perplexity-agent" || *triageBackend == "agent-api" {
+		triageLabel = "Perplexity Agent API web-grounded triage (" + agentAPILabel + ")"
+	} else if *liveMuse {
+		triageLabel = "LIVE local muse exec (Ember 1.1 / Wonder 1.0)"
+	}
+
+	fmt.Printf("Nightjar End-to-End Demo Running\n")
+	fmt.Printf("  Cockpit URL : %s\n", url)
+	fmt.Printf("  Sandbox     : %s (real ~/.numbat and ~/.nightjar untouched)\n", inst.SandboxDir)
+	fmt.Printf("  Guardian L1 : %s\n", guardianLabel)
+	fmt.Printf("  Agent API   : %s\n", agentAPILabel)
+	fmt.Printf("  Triage L2/3 : %s\n", triageLabel)
+	fmt.Printf("  Tern / Agent: run `nightjar show --addr %s` (~20 tokens)\n", *addr)
+	fmt.Printf("Press Ctrl+C to stop cleanly.\n")
+
+	if !*noOpen {
+		openLocalURL(url)
+	}
+	return inst.Cockpit.ListenAndServe(ctx, *addr)
+}
+
+// cmdUp launches the complete LIVE local protection system (passive Numbat
+// tail + 12-agent SHA-256 tamper watch + Guardian + Muse triage + live Cockpit).
+func cmdUp(args []string) error {
+	// Prepend --cockpit and --open unless caller overrides them.
+	forwarded := append([]string{"--cockpit", "--open"}, args...)
+	return cmdWatch(forwarded)
+}
+
+func cmdCockpit(args []string) error {
+	_, defDB, _ := defaultPaths()
+	fs := flag.NewFlagSet("cockpit", flag.ContinueOnError)
+	dbPath := fs.String("db", defDB, "SQLite WAL database path")
+	addr := fs.String("addr", "127.0.0.1:7744", "Loopback bind address")
+	repo := fs.String("repo", ".", "Repository root")
+	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated IgnorePaths")
+	noOpen := fs.Bool("no-open", false, "Do not open browser automatically")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	st, err := store.OpenSQLite(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	home, _ := os.UserHomeDir()
+	_, cfgs := agents.DiscoverInstalled(home, "")
+
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
+	apiKey := agentapi.ResolveAPIKey()
+	var gateCli cockpit.GateEvaluator
+	if apiKey != "" || os.Getenv("NIGHTJAR_DECIDER_URL") != "" {
+		url := os.Getenv("NIGHTJAR_DECIDER_URL")
+		if url == "" {
+			url = decider.DefaultBaseURL
+		}
+		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
+	}
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+
+	ck, err := cockpit.New(cockpit.Config{
+		Store:            st,
+		Gate:             gateCli,
+		AgentAPI:         agentCli,
+		Budget:           decider.DefaultBudgetPolicy(),
+		IgnorePaths:      splitCSV(*ignoreCSV),
+		WatchedConfigs:   cfgs,
+		HomeDir:          home,
+		RepoRoot:         *repo,
+		ScoreAllSessions: true,
+		ZDRMode:          zdrMode,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	url := "http://" + *addr
+	fmt.Printf("Nightjar Cockpit serving %s at %s\n", *dbPath, url)
+	if !*noOpen {
+		openLocalURL(url)
+	}
+	return ck.ListenAndServe(ctx, *addr)
+}
+
+// cmdDoctor audits every piece of the local Nightjar stack (Numbat, custom YAML
+// rules, Perplexity Guardian key, Muse, Gleaner, Tern, and 12-agent configs).
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	repo := fs.String("repo", ".", "Repository root")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	home, _ := os.UserHomeDir()
+	numbatFile, dbPath, _ := defaultPaths()
+
+	checkBin := func(name string) string {
+		if p, err := exec.LookPath(name); err == nil {
+			return "OK (" + p + ")"
+		}
+		return "not found on PATH (optional)"
+	}
+
+	fmt.Println("Nightjar System Doctor")
+	fmt.Println("----------------------")
+	fmt.Printf("  Numbat CLI          : %s\n", checkBin("numbat"))
+	if fi, err := os.Stat(numbatFile); err == nil {
+		fmt.Printf("  Numbat Telemetry    : OK (%s, %.2f MB)\n", numbatFile, float64(fi.Size())/(1024*1024))
+	} else {
+		fmt.Printf("  Numbat Telemetry    : waiting (%s not created yet — use `nightjar demo` to test offline)\n", numbatFile)
+	}
+	rulesPath := filepath.Join(*repo, "policy", "rules", "nightjar-agent-surface.yaml")
+	if _, err := os.Stat(rulesPath); err == nil {
+		fmt.Printf("  Custom Numbat YAML  : OK (%s)\n", rulesPath)
+	} else {
+		fmt.Printf("  Custom Numbat YAML  : not found at %s\n", rulesPath)
+	}
+	if os.Getenv("PERPLEXITY_API_KEY") != "" {
+		fmt.Printf("  Perplexity API Key  : OK (PERPLEXITY_API_KEY set · powers both Guardian /v1/decisions & Agent API /v1/agent)\n")
+	} else if os.Getenv("PPLX_API_KEY") != "" {
+		fmt.Printf("  Perplexity API Key  : OK (legacy PPLX_API_KEY set · prefer exporting PERPLEXITY_API_KEY)\n")
+	} else {
+		fmt.Printf("  Perplexity API Key  : missing (create one at https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your terminal; `nightjar demo` works offline)\n")
+	}
+	// Check optional local Decider for Mac (no API key required on Apple Silicon).
+	if localDeciderReachable() {
+		fmt.Printf("  Decider for Mac     : OK (local server reachable at http://127.0.0.1:8080/v1/decisions — zero API cost)\n")
+	} else {
+		fmt.Printf("  Decider for Mac     : not running on 127.0.0.1:8080 (optional local Apple Silicon Decisions server)\n")
+	}
+	fmt.Printf("  Muse Triage CLI     : %s\n", checkBin("muse"))
+	fmt.Printf("  OMP CLI             : %s\n", checkBin("omp"))
+	fmt.Printf("  Gleaner Batch CLI   : %s\n", checkBin("gleaner"))
+	fmt.Printf("  Tern Desktop App    : %s\n", checkBin("tern"))
+	if fi, err := os.Stat(dbPath); err == nil {
+		fmt.Printf("  Local SQLite Store  : OK (%s, %.2f MB)\n", dbPath, float64(fi.Size())/(1024*1024))
+	} else {
+		fmt.Printf("  Local SQLite Store  : ready to initialize on first `nightjar up`\n")
+	}
+
+	discovered, watchPaths := agents.DiscoverInstalled(home, *repo)
+	fmt.Printf("  AI Agent Coverage   : %d/%d families discovered on host (%d config files auto-watched)\n",
+		len(discovered), len(agents.BuiltInProfiles()), len(watchPaths))
+	for _, d := range discovered {
+		fmt.Printf("    - %-20s (%d file(s))\n", d.Profile.DisplayName, len(d.ExistingPaths))
+	}
+	fmt.Println("\nQuickstart:")
+	fmt.Println("  1. Instant isolated demo : nightjar demo")
+	fmt.Println("  2. Live Mac protection   : export PERPLEXITY_API_KEY=... && nightjar up")
+	fmt.Println("  3. Web-grounded check    : nightjar investigate --effort fast \"Summarize OWASP ASI01 agent goal hijack\"")
+	fmt.Println("  4. Offline self-test     : nightjar purple")
+	return nil
+}
+
+func localDeciderReachable() bool {
+	cli := &http.Client{Timeout: 300 * time.Millisecond}
+	resp, err := cli.Get("http://127.0.0.1:8080/health")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode < 500
+}
+
+// cmdInvestigate queries the Perplexity Agent API (POST https://api.perplexity.ai/v1/agent)
+// with live web_search grounding, optionally pulling pre-redacted context from a local alert.
+func cmdInvestigate(args []string) error {
+	_, defDB, _ := defaultPaths()
+	fs := flag.NewFlagSet("investigate", flag.ContinueOnError)
+	effort := fs.String("effort", "low", "Perplexity Agent API effort level: fast | low | medium | high | xhigh | ultra")
+	model := fs.String("model", "", "Optional explicit model override (e.g. openai/gpt-6-luna); overrides effort default model")
+	alertID := fs.String("alert-id", "", "Optional Nightjar alert ID to load pre-redacted forensic context from SQLite")
+	prevID := fs.String("prev-id", "", "Optional previous_response_id for multi-turn follow-up investigation")
+	dbPath := fs.String("db", defDB, "SQLite WAL database path (used for --alert-id lookup and usage tracking)")
+	zdr := fs.Bool("zdr", os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true", "Zero Data Retention mode (omits store:true and previous_response_id)")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	apiKey := agentapi.ResolveAPIKey()
+	if apiKey == "" {
+		return fmt.Errorf("PERPLEXITY_API_KEY is not set. Create an API key in https://console.perplexity.ai and run `export PERPLEXITY_API_KEY=...` in your own terminal")
+	}
+
+	question := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	var st *store.SQLiteStore
+	if _, err := os.Stat(*dbPath); err == nil || *alertID != "" {
+		if opened, err := store.OpenSQLite(*dbPath); err == nil {
+			st = opened
+			defer st.Close()
+		}
+	}
+
+	if *alertID != "" {
+		if st == nil {
+			return fmt.Errorf("cannot open SQLite store %s to load alert %s", *dbPath, *alertID)
+		}
+		rec, ok, err := st.GetAlertByID(context.Background(), *alertID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("alert %q not found in %s", *alertID, *dbPath)
+		}
+		if question == "" {
+			question = "Investigate this Nightjar alert using live web search. Identify matching attack techniques, known malicious packages/domains/CVEs, and concise remediation steps."
+		}
+		question = fmt.Sprintf("%s\n\nAlert Context (pre-redacted):\n- ID: %s\n- Agent: %s | Session: %s\n- Severity: %s (floor=%s) | Verdict: %s\n- Reason: %s\n- Hunts: %s\n",
+			question, rec.AlertID, rec.Agent, rec.SessionKey, rec.Severity, rec.SeverityFloor, rec.Verdict, rec.Reason, rec.HuntIDsJSON)
+	}
+	if question == "" {
+		return fmt.Errorf("provide a question or --alert-id (example: nightjar investigate --effort fast \"Check npm advisory for postinstall exfiltration\")")
+	}
+
+	cli := buildAgentAPIClient(st, apiKey, *zdr)
+	ans, err := cli.AskWebGrounded(context.Background(), agentapi.AskOptions{
+		Question:           question,
+		Effort:             *effort,
+		Model:              *model,
+		PreviousResponseID: *prevID,
+		Tools:              []agentapi.Tool{{Type: "web_search"}},
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(ans)
+	}
+
+	fmt.Printf("Response ID : %s\n", ans.ResponseID)
+	fmt.Printf("Model/Effort: %s (%s)\n", ans.Model, ans.Effort)
+	fmt.Printf("Tokens/Cost : %d in / %d out ($%.5f USD) | Redacted secrets: %d\n\n",
+		ans.InputTokens, ans.OutputTokens, ans.TotalCostUSD, ans.RedactedSecrets)
+	fmt.Println(ans.Answer)
+	if len(ans.Citations) > 0 {
+		fmt.Println("\nVerified Sources (search_results):")
+		for i, c := range ans.Citations {
+			title := c.Title
+			if title == "" {
+				title = c.URL
+			}
+			fmt.Printf("  %d. %s — %s\n", i+1, title, c.URL)
+		}
+	}
+	return nil
+}
+
+// cmdShow emits a ~20-token posture summary + local Cockpit URL so OMP, Muse,
+// Claude Code, Codex, and Tern can display Nightjar status without burning tokens.
+func cmdShow(args []string) error {
+	_, defDB, _ := defaultPaths()
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:7744", "Running Nightjar Cockpit address")
+	dbPath := fs.String("db", defDB, "Fallback SQLite DB if Cockpit is not running")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cli := &http.Client{Timeout: 1200 * time.Millisecond}
+	resp, err := cli.Get("http://" + *addr + "/api/brief")
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			fmt.Printf("%sCockpit: http://%s\n", strings.TrimSpace(string(body))+"\n", *addr)
+			return nil
+		}
+	}
+
+	// Fallback directly to SQLite when daemon isn't running.
+	st, err := store.OpenSQLite(*dbPath)
+	if err != nil {
+		return fmt.Errorf("cockpit unreachable at %s and db unreadable: %w", *addr, err)
+	}
+	defer st.Close()
+	cov, err := st.Coverage(context.Background(), time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Nightjar (offline) | alerts=%d tamper=%d sessions=%d/%d spend=$%.4f/day | start: nightjar up\n",
+		cov.TotalAlerts, cov.TamperEvents, cov.ScoredSessions, cov.TotalSessions, cov.DailyDeciderCost.CostUSD)
+	return nil
+}
+
+func openLocalURL(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "linux":
+		cmd = exec.Command("xdg-open", u)
+	default:
+		return
+	}
+	_ = cmd.Start()
 }

@@ -1,8 +1,12 @@
-.PHONY: build test purple lint secret-scan clean help
+.PHONY: build demo up cockpit doctor test purple lint secret-scan clean help
 
 help:
 	@echo "build       - compile bin/nightjar and all packages"
-	@echo "test        - run all unit, contract, and purple-team tests with -race"
+	@echo "demo        - launch the full isolated end-to-end Nightjar demo + live Cockpit (127.0.0.1:7744)"
+	@echo "up          - start live local Nightjar protection (Numbat watcher + tamper guard + Cockpit)"
+	@echo "cockpit     - serve the loopback Cockpit UI over ~/.nightjar/nightjar.db"
+	@echo "doctor      - check Numbat, Guardian API key, Muse, Gleaner, Tern, and 12-agent coverage"
+	@echo "test        - run all unit, contract, cockpit, demo, and purple-team tests with -race"
 	@echo "purple      - run the 5-suite local purple-team pentest harness"
 	@echo "lint        - run golangci-lint if installed, else go vet"
 	@echo "secret-scan - scan git history for secrets with pinned gitleaks"
@@ -12,6 +16,18 @@ build:
 	mkdir -p bin
 	go build -o bin/nightjar ./cmd/nightjar
 	go build ./...
+
+demo: build
+	./bin/nightjar demo --repo .
+
+up: build
+	./bin/nightjar up --repo .
+
+cockpit: build
+	./bin/nightjar cockpit --repo .
+
+doctor: build
+	./bin/nightjar doctor --repo .
 
 test:
 	go test -race -count=1 ./...
