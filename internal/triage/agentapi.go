@@ -70,7 +70,7 @@ func (r *AgentAPIRunner) runTier(ctx context.Context, pkt Packet, tier, effort s
 
 	ans, err := r.Client.AskWebGrounded(ctx, agentapi.AskOptions{
 		Question: prompt,
-		Instructions: "You are Nightjar's web-grounded security triage analyst. Use web_search to verify unfamiliar packages, domains, CVEs, or MCP servers referenced in the pre-redacted dossier. Return ONLY a JSON object matching the schema with keys triage_disposition, severity, summary, attack_narrative, affected_targets, recommended_actions, confidence. Never include raw URLs or HTML in JSON string values; citations are captured automatically from search_results.",
+		Instructions: "You are Nightjar's web-grounded security triage analyst. Use web_search to verify unfamiliar packages, domains, CVEs, or MCP servers referenced in the pre-redacted dossier. Return ONLY a JSON object matching the schema with keys triage_disposition, severity, headline, summary, attack_narrative, affected_targets, recommended_actions, confidence. Write `headline` as a crisp 6-to-12-word plain-English title with no raw rule IDs or probability scores. Never include raw URLs or HTML in JSON string values; citations are captured automatically from search_results.",
 		Effort: effort,
 		Model:  r.Model,
 		Tools:  tools,

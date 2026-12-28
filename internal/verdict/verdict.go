@@ -116,17 +116,21 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 
 	// 1. Numbat rule signals (when present) establish a deterministic floor.
 	for _, sig := range signals {
+		label := fmt.Sprintf("numbat %s signal", sig.Severity)
+		if strings.TrimSpace(sig.Category) != "" {
+			label = fmt.Sprintf("numbat %s signal (%s)", sig.Severity, sig.Category)
+		}
 		if SeverityRank(sig.Severity) >= SeverityRank("high") {
 			d.SeverityFloor = maxSeverity(d.SeverityFloor, sig.Severity)
 			d.Severity = maxSeverity(d.Severity, sig.Severity)
 			d.Verdict = VerdictConfirmedMalicious
-			reasons = append(reasons, fmt.Sprintf("numbat %s signal (%s)", sig.Severity, sig.Category))
+			reasons = append(reasons, label)
 		} else if SeverityRank(sig.Severity) >= SeverityRank("medium") {
 			d.Severity = maxSeverity(d.Severity, sig.Severity)
 			if d.Verdict == VerdictBenign {
 				d.Verdict = VerdictSuspicious
 			}
-			reasons = append(reasons, fmt.Sprintf("numbat %s signal (%s)", sig.Severity, sig.Category))
+			reasons = append(reasons, label)
 		}
 	}
 

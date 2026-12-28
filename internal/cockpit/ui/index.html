@@ -1664,7 +1664,7 @@
               </span>
               <span class="alert-time num">${esc(prob)} · ${fmtTime(a.updated_at)}</span>
             </div>
-            <div class="alert-reason">${esc(a.reason)}</div>
+            <div class="alert-reason">${esc(a.title || a.reason)}</div>
             <div class="alert-meta">${esc(tags.join(" · "))}</div>
           </button>
         </li>
@@ -1838,8 +1838,10 @@
           <span>·</span>
           <span class="mono">${esc(a.verdict)}</span>
         </div>
-        <h3 class="inspector-headline">${esc(a.reason)}</h3>
-        <div class="meta-line mono num">${esc(a.alert_id)} · ${esc(a.session_key)}</div>
+        <h3 class="inspector-headline">${esc(a.title || a.reason)}</h3>
+        ${(a.title && a.reason && a.title !== a.reason) ? `<div class="meta-line mono" style="max-height:3.2em; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;" title="${esc(a.reason)}">Raw trigger: ${esc(a.reason)}</div>` : ""}
+        ${(Array.isArray(a.numbat_rules) && a.numbat_rules.length) ? `<div class="meta-line mono">Numbat rule: ${esc(a.numbat_rules.join(", "))}</div>` : ""}
+        <div class="meta-line mono num">${esc(a.alert_id)} · ${esc(a.session_key)}${a.title_source ? ` · headline: ${esc(a.title_source)}` : ""}</div>
       </div>
 
       ${intentHtml}

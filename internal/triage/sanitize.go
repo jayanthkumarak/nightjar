@@ -36,6 +36,7 @@ func SanitizeText(s string, maxLen int) string {
 
 // SanitizeReport sanitizes every human-visible string field in r.
 func SanitizeReport(r Report) Report {
+	r.Headline = SanitizeText(r.Headline, 110)
 	r.Summary = SanitizeText(r.Summary, 400)
 	r.AttackNarrative = SanitizeText(r.AttackNarrative, 2000)
 

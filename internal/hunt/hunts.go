@@ -80,6 +80,21 @@ func isLocalHost(host string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
 }
 
+func compactSummaryTarget(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 72 {
+		s = strings.TrimSpace(s[:69]) + "..."
+	}
+	if s == "" {
+		return "unknown target"
+	}
+	return s
+}
+
 func hasExternalURL(s string) bool {
 	matches := externalURLRe.FindAllStringSubmatch(s, -1)
 	for _, m := range matches {
@@ -148,10 +163,12 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 	}
 
 	ids := uniqueIDs(firstRead.EventID, matchedEgress.EventID)
-	summary := fmt.Sprintf("sensitive credential access (%s) followed by external egress (%s)", firstRead.Target, matchedEgress.Target)
+	readTarget := compactSummaryTarget(firstRead.Target)
+	egressTarget := compactSummaryTarget(matchedEgress.Target)
+	summary := fmt.Sprintf("sensitive credential access (%s) followed by external egress (%s)", readTarget, egressTarget)
 	if crossSession {
 		summary = fmt.Sprintf("cross-session secret exfiltration: session %s accessed %s and linked session %s sent external egress",
-			firstRead.SessionID, firstRead.Target, matchedEgress.SessionID)
+			firstRead.SessionID, readTarget, matchedEgress.SessionID)
 	}
 	return Hit{
 		HuntID:             HuntCrossSessionSecretEgress,

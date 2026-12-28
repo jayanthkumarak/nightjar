@@ -77,3 +77,18 @@ func TestMuseSafetyFlagsPromptNonceAndSanitizer(t *testing.T) {
 		t.Fatal("expected ParseStrictReport to reject unknown field override_floor")
 	}
 }
+
+func TestExtractMuseJSONLFinalTextV15(t *testing.T) {
+	jsonl := `{"payload_type":"run.lifecycle.started","payload":{"kind":"run_started"}}` + "\n" +
+		`{"payload_type":"run.terminal.completed","payload":{"kind":"run_terminal","terminal":"completed","text":"{\"triage_disposition\":\"true_positive\",\"severity\":\"high\",\"headline\":\"Agent piped remote script directly into shell\",\"summary\":\"Downloaded script executed without review.\",\"attack_narrative\":\"curl piped into sh.\",\"affected_targets\":[\"workspace\"],\"recommended_actions\":[\"Review script source\"],\"confidence\":0.91}"}}` + "\n"
+
+	got := extractMuseJSONLFinalText([]byte(jsonl))
+	rep, err := ParseStrictReport(got)
+	if err != nil {
+		t.Fatalf("ParseStrictReport on Muse 1.5 JSONL failed: %v (extracted=%q)", err, got)
+	}
+	if rep.Headline != "Agent piped remote script directly into shell" {
+		t.Fatalf("unexpected headline: %q", rep.Headline)
+	}
+}
+

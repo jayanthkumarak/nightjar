@@ -135,6 +135,24 @@ type hubAlertSink struct {
 }
 
 func (h *hubAlertSink) Emit(_ context.Context, alert store.AlertRecord) error {
+	var huntIDs []string
+	_ = json.Unmarshal([]byte(alert.HuntIDsJSON), &huntIDs)
+	ea := EnrichedAlert{AlertRecord: alert, HuntIDs: huntIDs}
+	if alert.TriageL2JSON != "" {
+		var r2 triage.Report
+		if err := json.Unmarshal([]byte(alert.TriageL2JSON), &r2); err == nil {
+			r2 = triage.SanitizeReport(r2)
+			ea.L2Triage = &r2
+		}
+	}
+	if alert.TriageL3JSON != "" {
+		var r3 triage.Report
+		if err := json.Unmarshal([]byte(alert.TriageL3JSON), &r3); err == nil {
+			r3 = triage.SanitizeReport(r3)
+			ea.L3Triage = &r3
+		}
+	}
+	title, titleSource := ResolveAlertTitle(ea)
 	h.hub.Broadcast("alert", map[string]any{
 		"alert_id":            alert.AlertID,
 		"session_key":         alert.SessionKey,
@@ -143,6 +161,8 @@ func (h *hubAlertSink) Emit(_ context.Context, alert store.AlertRecord) error {
 		"severity":            alert.Severity,
 		"severity_floor":      alert.SeverityFloor,
 		"triage_disagreement": alert.TriageDisagreement,
+		"title":               title,
+		"title_source":        titleSource,
 		"reason":              alert.Reason,
 		"updated_at":          alert.UpdatedAt,
 	})
@@ -442,7 +462,10 @@ func (s *Server) handleBrief(w http.ResponseWriter, r *http.Request) {
 // sanitized L2/L3 triage reports, threat-surface badges, and human feedback.
 type EnrichedAlert struct {
 	store.AlertRecord
+	Title           string                `json:"title"`
+	TitleSource     string                `json:"title_source"`
 	HuntIDs         []string              `json:"hunt_ids"`
+	NumbatRules     []string              `json:"numbat_rules,omitempty"`
 	Guardian        *decider.Response     `json:"guardian,omitempty"`
 	PrimaryTactic   string                `json:"primary_tactic,omitempty"`
 	MaliciousProb   float64               `json:"malicious_prob"`
@@ -520,6 +543,15 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
 		evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, a.SessionTreeID, a.SessionKey)
 		if len(evs) > 0 {
+			ruleSeen := make(map[string]struct{})
+			for _, ev := range evs {
+				if r := strings.TrimSpace(ev.NumbatRuleID); r != "" {
+					if _, dup := ruleSeen[r]; !dup {
+						ruleSeen[r] = struct{}{}
+						ea.NumbatRules = append(ea.NumbatRules, r)
+					}
+				}
+			}
 			s.mu.RLock()
 			ign := append([]string(nil), s.ignore...)
 			s.mu.RUnlock()
@@ -559,6 +591,7 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	if a.TriageDisagreement {
 		ea.ThreatBadges = append(ea.ThreatBadges, "L1/L2 Disagreement")
 	}
+	ea.Title, ea.TitleSource = ResolveAlertTitle(ea)
 	return ea
 }
 

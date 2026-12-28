@@ -165,6 +165,14 @@ func extractMuseJSONLFinalText(out []byte) string {
 		if _, ok := ev["triage_disposition"]; ok {
 			return string(line)
 		}
+		// Muse Code 1.5+ emits {"payload_type":"run.terminal.completed","payload":{"text":"..."}}.
+		if payload, ok := ev["payload"].(map[string]any); ok {
+			for _, key := range []string{"text", "final_text", "content", "output"} {
+				if s, ok := payload[key].(string); ok && strings.Contains(s, "triage_disposition") {
+					lastText = s
+				}
+			}
+		}
 		for _, key := range []string{"final_text", "text", "content", "output", "message"} {
 			if s, ok := ev[key].(string); ok && strings.Contains(s, "triage_disposition") {
 				lastText = s

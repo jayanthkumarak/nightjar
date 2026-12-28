@@ -388,7 +388,9 @@ func cmdScan(args []string) error {
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain lenses")
 	scoreAll := fs.Bool("score-all", true, "Score all sessions liberally with Guardian when decider is configured")
-	triageMode := fs.String("triage", "off", "Triage runner during scan: off | muse | omp")
+	triageMode := fs.String("triage", "off", "Triage runner during scan: off | muse | omp | perplexity-agent")
+	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID (e.g. muse-ember-1.1 or muse-spark-1.3)")
+	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID (e.g. muse-wonder-1.0)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
 	eventsOnly := fs.Bool("events-only", false, "Skip Numbat finding records (pure event hunting)")
 	validateSchema := fs.Bool("validate-schema", false, "Validate records against vendored Numbat 0.5.0 schema")
@@ -440,7 +442,7 @@ func cmdScan(args []string) error {
 		dec = httpDec
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
-	tri := buildTriageRunner(*triageMode, triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
+	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
 
 	ctx := context.Background()
 	totalEvents, totalAlerts := 0, 0
@@ -795,6 +797,8 @@ func cmdDemo(args []string) error {
 	repo := fs.String("repo", ".", "Repository root (for purple-team corpus & custom Numbat YAML rules)")
 	liveAPI := fs.Bool("live-api", false, "Call live Perplexity Guardian + Agent APIs using PERPLEXITY_API_KEY instead of built-in local emulators")
 	liveMuse := fs.Bool("live-muse", false, "Invoke real local muse exec binary instead of built-in demo triage runner")
+	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID when --live-muse is enabled")
+	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID when --live-muse is enabled")
 	triageBackend := fs.String("triage-backend", "muse", "Triage backend: muse (default) or perplexity-agent")
 	noOpen := fs.Bool("no-open", false, "Do not automatically open the Cockpit URL in the default browser")
 	skipPurple := fs.Bool("skip-purple", false, "Skip initial 0.4s offline purple-team self-test on startup")
@@ -813,6 +817,8 @@ func cmdDemo(args []string) error {
 		APIKey:        apiKey,
 		DeciderURL:    os.Getenv("NIGHTJAR_DECIDER_URL"),
 		LiveMuse:      *liveMuse,
+		L2Model:       *l2Model,
+		L3Model:       *l3Model,
 		TriageBackend: *triageBackend,
 		SkipPurple:    *skipPurple,
 	})
