@@ -211,29 +211,31 @@
     }
   }
   @media print {
-    body { background: #ffffff; font-size: 11.9px; line-height: 1.42; }
+    body { background: #ffffff; font-size: 11px; line-height: 1.36; }
     .topnav { display: none !important; }
     .doc { max-width: none; margin: 0; border: none; border-radius: 0; }
-    .hero { padding: 8px 4px 13px; }
-    .section { padding: 11px 4px; border-bottom: none; }
+    .hero { padding: 4px 2px 9px; }
+    .section { padding: 8px 2px; border-bottom: none; }
     .page-break { page-break-before: always; break-before: page; }
-    h1 { font-size: 23px; }
-    h2 { font-size: 16.5px; margin-bottom: 4px; }
-    h3 { font-size: 13.5px; margin: 11px 0 5px; }
-    .subtitle { font-size: 12.6px; margin-bottom: 10px; }
-    .sec-lead { font-size: 12px; margin-bottom: 8px; }
-    .kpi { padding: 8px 10px; }
-    .kpi-val { font-size: 17px; }
-    .kpi-lbl { font-size: 10.8px; }
-    .card { padding: 9px 11px; }
-    .card ul { font-size: 11.3px; }
-    .card p { font-size: 11.3px; }
-    .diagram-frame { padding: 5px; margin: 6px 0 9px; }
-    table { font-size: 11px; margin-top: 6px; }
-    th, td { padding: 5.5px 7.5px; }
-    .callout { padding: 9px 12px; margin: 9px 0 10px; }
-    .callout p { font-size: 11.4px; }
-    .sources-list { font-size: 10.2px; line-height: 1.38; }
+    h1 { font-size: 21.5px; margin-bottom: 5px; }
+    h2 { font-size: 15.5px; margin-bottom: 4px; }
+    h3 { font-size: 12.8px; margin: 8px 0 4px; }
+    .subtitle { font-size: 11.8px; margin-bottom: 8px; }
+    .sec-lead { font-size: 11.3px; margin-bottom: 6px; }
+    .kpi-grid { margin-top: 10px; gap: 8px; }
+    .kpi { padding: 6px 9px; }
+    .kpi-val { font-size: 16px; }
+    .kpi-lbl { font-size: 10.2px; }
+    .card { padding: 7px 9px; }
+    .card ul { font-size: 10.6px; }
+    .card p { font-size: 10.6px; }
+    .diagram-frame { padding: 4px; margin: 5px 0 7px; }
+    .diagram-frame svg { max-height: 440px; width: 100%; height: auto; }
+    table { font-size: 10.3px; margin-top: 5px; }
+    th, td { padding: 4.5px 6.5px; }
+    .callout { padding: 7px 10px; margin: 7px 0 8px; }
+    .callout p { font-size: 10.6px; }
+    .sources-list { font-size: 9.8px; line-height: 1.34; }
     #streaming .two-col { margin-top: 6px; gap: 10px; }
     #streaming .card { padding: 7px 10px; }
     #streaming .card ul { font-size: 10.8px; line-height: 1.34; }
@@ -243,6 +245,15 @@
     #streaming h3 { margin: 8px 0 4px; font-size: 12.8px; }
     #streaming .three-col { margin-top: 5px; gap: 9px; }
     #streaming .three-col p { font-size: 10.6px; line-height: 1.33; }
+    #cockpit table { font-size: 9.8px; margin-top: 4px; }
+    #cockpit th, #cockpit td { padding: 4px 6px; line-height: 1.3; }
+    #cockpit .two-col { margin-top: 6px; gap: 9px; }
+    #cockpit .card { padding: 6px 9px; }
+    #cockpit .card ul { font-size: 10.1px; line-height: 1.3; }
+    #cockpit .card li { margin-bottom: 1.5px; }
+    #cockpit h3 { margin: 7px 0 3px; font-size: 12px; }
+    #cockpit .sources-list { font-size: 9.1px; line-height: 1.28; }
+    #cockpit .sources-list li { margin-bottom: 1.5px; }
     * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
   }
 
@@ -273,10 +284,10 @@
   <header class="hero" id="overview">
     <span class="eyebrow">Product Documentation · Owner's Guide (Clean Architecture)</span>
     <h1>Nightjar Security Orchestrator</h1>
-    <p class="subtitle">A calm, plain-English blueprint of how Numbat, Perplexity Guardian 1 Decider (across all four detection modes), Gleaner, and a thin Nightjar core work together on your Mac first and swap cleanly into client environments next.</p>
+    <p class="subtitle">A calm, plain-English blueprint of how Numbat CLI (<code>v0.3.0+</code>, kept current by <code>nightjar update</code>, schema <code>0.5.0</code> NDJSON), Perplexity Guardian 1 Decider (all four modes) plus the Perplexity Agent API (<code>POST /v1/agent</code>), Gleaner, and a single static Nightjar binary with embedded Cockpit UI and SHA-256-verified auto-updater work together on your Mac first and swap cleanly into client environments next.</p>
     <div class="meta-row">
-      <span class="meta-chip"><strong>Pattern:</strong> Hybrid Thin Orchestrator (~3.5K LOC target)</span>
-      <span class="meta-chip"><strong>Prong 1:</strong> Personal Mac (Numbat + SQLite + Muse + Tern)</span>
+      <span class="meta-chip"><strong>Pattern:</strong> Single Static Go Binary · SQLite WAL</span>
+      <span class="meta-chip"><strong>Prong 1:</strong> Personal Mac (Numbat CLI + embedded Cockpit + Muse + Tern)</span>
       <span class="meta-chip"><strong>Prong 2:</strong> Client Environments (Modular Triage &amp; Cockpit Swaps)</span>
     </div>
 
@@ -290,8 +301,8 @@
         <div class="kpi-lbl">Gate, Alert Triage, Session Audit &amp; Canary Tuning</div>
       </div>
       <div class="kpi">
-        <div class="kpi-val">51 Rules</div>
-        <div class="kpi-lbl">Numbat built-in CEL rules + custom YAML (zero Go dupes)</div>
+        <div class="kpi-val">51 + 3 Rules</div>
+        <div class="kpi-lbl">51 built-in CEL rules + 3 custom YAML rules (zero Go dupes)</div>
       </div>
       <div class="kpi">
         <div class="kpi-val">0 / 8</div>
@@ -302,13 +313,13 @@
 
   <section class="section">
     <h2>What Nightjar Actually Owns (And Why Not a Pure Hose Pipe)</h2>
-    <p class="sec-lead">Numbat already owns endpoint rules and Gleaner already owns batch replay and rule-PR comparison. Nightjar does not rebuild either of them. Instead, it sits as the lean security boundary and orchestrator that makes liberal Guardian scoring safe, accurate, and portable.</p>
+    <p class="sec-lead">Numbat owns endpoint rules; Gleaner owns batch replay + rule-PR comparison. Nightjar is the lean boundary that makes liberal Guardian scoring safe, accurate, and portable.</p>
 
     <div class="two-col">
       <div class="card red">
         <div class="card-title">Why a Pure Hose Pipe Fails</div>
         <ul>
-          <li><strong>Leaks real secrets:</strong> Zero Data Retention is not enabled by default on Guardian, and the Batch API rejects ZDR accounts with HTTP 403. Streaming raw tool logs leaks keys and private folders.</li>
+          <li><strong>Leaks real secrets:</strong> ZDR is not default on Guardian (Batch API rejects ZDR orgs, HTTP 403); raw logs leak keys and private folders.</li>
           <li><strong>Hits the 64k accuracy cliff:</strong> On real Numbat sessions, Guardian's AUPRC drops from <code>0.7353</code> at 8k tokens to <code>0.5943</code> at 64k tokens. Whole-session dumps miss attacks.</li>
           <li><strong>Misses silent blinding &amp; tree splits:</strong> Hook edits, log truncation, and parent-to-sub-agent exfiltration look silent or half-benign in raw single-session streams.</li>
           <li><strong>Vulnerable to hijack:</strong> Without a locked severity floor, prompt injection in web or tool outputs can talk an L2 triage agent into dismissing a real compromise.</li>
@@ -317,17 +328,17 @@
       <div class="card green">
         <div class="card-title">Clean Division of Labor</div>
         <ul>
-          <li><strong>Numbat 0.3.0 owns detection rules:</strong> 51 compiled CEL rules plus custom <code>--rules-dir</code> YAML (e.g., MCP config writes). Zero duplicate Go regex hunts.</li>
-          <li><strong>Guardian owns semantic scoring (L1):</strong> Called liberally across active sessions at $0.02/1M input tokens across all four operational detection modes.</li>
+          <li><strong>Numbat CLI v0.3.0+ (schema 0.5.0) owns detection rules:</strong> 51 compiled CEL rules plus custom <code>--rules-dir</code> YAML (e.g. <code>nightjar.mcp.config_tamper</code>), emitting schema <code>0.5.0</code> NDJSON to <code>~/.numbat/records.ndjson</code>, kept current by <code>nightjar update</code>. Zero duplicate Go regex hunts.</li>
+          <li><strong>Guardian owns semantic scoring (L1):</strong> Called liberally at $0.02/1M input tokens across all four modes; the Perplexity Agent API (<code>POST /v1/agent</code>) adds web-grounded, cited investigation on demand.</li>
           <li><strong>Gleaner owns batch &amp; tuning:</strong> Overnight <code>--batch</code> sweeps (50k reqs/file) and closed-loop detector comparison + open-PR canary replay.</li>
-          <li><strong>Nightjar owns the safety core:</strong> Mandatory secret redaction + <code>IgnorePaths</code>, tamper watch, cross-session tree stitching, 8k windowing + task context, locked severity floors, and swappable seams.</li>
+          <li><strong>Nightjar owns the safety core:</strong> Mandatory secret redaction + <code>IgnorePaths</code>, tamper watch, cross-session tree stitching, 8k windowing + task context, locked severity floors, single-instance <code>flock</code> (<code>~/.nightjar/nightjar.lock</code>), SHA-256-verified <code>nightjar update</code> for Numbat + Gleaner, and swappable seams.</li>
         </ul>
       </div>
     </div>
 
     <div class="callout green">
       <div class="callout-title">Built-In Modular Seams for Client Deployment (Prong 2)</div>
-      <p>Every environment-specific edge in Nightjar lives behind a clean Go interface: <code>IngestSource</code> (NDJSON vs. fleet shipper), <code>Store</code> (SQLite vs. client DB), <code>DeciderClient</code> (Guardian direct API + Gleaner), <code>triage.Runner</code> (Prong 1 local Muse vs. Prong 2 client LLM or SOC workflow), and <code>sink.AlertSink</code> (Prong 1 Tern cockpit + macOS notifications vs. Prong 2 Microsoft Sentinel, SIEM, or client console). Moving to a client replaces those modules without touching redaction, windowing, or verdict safety.</p>
+      <p>Every environment-specific edge in Nightjar lives behind a clean Go interface: <code>hunt.IngestSource</code> (schema <code>0.5.0</code> NDJSON vs. fleet shipper), <code>store.Store</code> (embedded WAL SQLite vs. client DB), <code>decider.Client</code> (Guardian <code>/v1/decisions</code>, Agent API <code>/v1/agent</code> via <code>--triage perplexity-agent</code>, local Decider, or Gleaner), <code>triage.Runner</code> (Prong 1 Muse L2/L3 vs. Prong 2 client LLM or SOC), and <code>sink.AlertSink</code> (Prong 1 embedded Cockpit + Tern plugin + macOS notifications vs. Prong 2 Sentinel/SIEM/console). Moving to a client replaces those modules without touching redaction, windowing, or verdict safety.</p>
     </div>
   </section>
 
@@ -402,10 +413,10 @@
   <path d="M 45.9 380.0 Q 126.9 379.6 208.0 380.1 Q 218.1 380.1 217.4 389.5 Q 218.2 442.4 217.8 495.4 Q 218.0 505.9 208.3 506.3 Q 126.8 505.6 45.4 505.8 Q 35.7 505.7 35.6 495.3 Q 36.3 442.6 36.4 389.9 Q 35.9 380.4 45.9 380.0" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M 45.7 380.1 Q 126.8 380.0 208.0 380.1 Q 218.1 380.1 218.3 389.6 Q 218.3 442.7 218.2 495.8 Q 218.1 505.8 208.0 505.9 Q 127.0 505.9 46.0 506.4 Q 36.2 506.1 35.9 496.3 Q 36.2 443.3 35.7 390.2 Q 35.8 380.0 45.7 380.1" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="127.0" y="396.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">01B · RULES &amp; HOOKS</text>
-  <text x="127.0" y="413.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat 0.3.0</text>
+  <text x="127.0" y="413.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat CLI v0.3.0+</text>
   <text x="127.0" y="430.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">51 built-in CEL rules</text>
   <text x="127.0" y="443.8" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">+ custom --rules-dir YAML</text>
-  <text x="127.0" y="457.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Writes records.ndjson</text>
+  <text x="127.0" y="457.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Schema 0.5.0 NDJSON</text>
   <text x="127.0" y="471.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Zero duplicate Go regexes</text>
   <rect x="254" y="230" width="290" height="280" rx="14" fill="#ffffff" fill-opacity="0.72" stroke="none"/>
   <path d="M 267.1 230.4 Q 398.7 230.7 530.4 230.1 Q 544.4 229.8 544.7 243.8 Q 545.6 370.2 544.8 496.6 Q 544.3 510.4 529.5 509.6 Q 398.7 509.7 267.9 510.9 Q 253.8 510.3 254.5 496.2 Q 253.4 369.7 253.8 243.2 Q 253.9 230.1 267.1 230.4" fill="none" stroke="#1971c2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -457,7 +468,7 @@
   <path d="M 865.4 238.6 Q 972.4 238.7 1079.3 238.2 Q 1090.4 238.0 1090.0 247.5 Q 1090.1 307.1 1090.4 366.6 Q 1089.9 376.2 1080.6 376.3 Q 973.4 375.9 866.3 375.6 Q 855.8 376.3 856.1 366.0 Q 855.4 307.3 855.5 248.7 Q 856.1 238.2 865.4 238.6" fill="none" stroke="#0ca678" stroke-width="1.75" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="973.0" y="254.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#087f5b" class="ui">05 · MODULAR COCKPIT</text>
   <text x="973.0" y="271.5" text-anchor="middle" font-size="13.4" font-weight="700" fill="#087f5b" class="hand">Cockpit Module [Swap]</text>
-  <text x="973.0" y="288.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: Tern Luau + HTML</text>
+  <text x="973.0" y="288.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: Embedded Cockpit + Tern</text>
   <text x="973.0" y="302.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Quiet footer · ~20-token view</text>
   <text x="973.0" y="316.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">macOS desktop notifications</text>
   <text x="973.0" y="330.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Sentinel / Console</text>
@@ -566,8 +577,8 @@
       <tbody>
         <tr>
           <td><strong>01 · Sense &amp; Rules</strong></td>
-          <td>Numbat passively records agent tool calls and runs 51 built-in CEL rules plus custom YAML rules (such as MCP edits).</td>
-          <td><span class="pill local">Numbat 0.3.0</span></td>
+          <td>Numbat CLI (<code>v0.3.0+</code>) records tool calls and emits schema <code>0.5.0</code> NDJSON; 51 built-in CEL rules + 3 custom YAML rules, kept current by <code>nightjar update</code>.</td>
+          <td><span class="pill local">Numbat CLI v0.3.0+</span></td>
           <td>Nightjar watches log inode &amp; hook SHA-256</td>
         </tr>
         <tr>
@@ -590,13 +601,13 @@
         </tr>
         <tr>
           <td><strong>05 · Triage Module</strong></td>
-          <td>Writes plain-English briefs and escalates critical hits or disagreements. Prong 1 uses sandboxed Muse; Prong 2 swaps in client triage.</td>
+          <td><code>ReconcileTriage</code>: benign Guardian + L2 consensus is suppressed; Muse Wonder 1.0 L3 (isolated ACH case workspace) runs only on L1/L2 disagreement, elevated <code>needs_review</code>, or Guardian-corroborated critical breach. Plain-English headlines; caps 2 concurrent / 200 per day.</td>
           <td><span class="pill swap">Swappable Seam</span></td>
           <td>Read-only sandbox · 128-bit nonce tags</td>
         </tr>
         <tr>
           <td><strong>06 · Cockpit Module</strong></td>
-          <td>Surfaces calm alerts and live state. Prong 1 uses Tern Luau + HTML fallback (~20 tokens); Prong 2 swaps in SIEM / client console.</td>
+          <td>Embedded monochrome Cockpit at <code>127.0.0.1:7744</code> (4 tabs) plus native Tern plugin (~20-token <code>nightjar show</code>); Prong 2 swaps in SIEM / console.</td>
           <td><span class="pill swap">Swappable Seam</span></td>
           <td>Loopback 127.0.0.1 API · zero UI regen</td>
         </tr>
@@ -607,7 +618,7 @@
   <!-- PAGE 3: GUARDIAN 4 MODES & 4 DOMAINS -->
   <section class="section page-break" id="guardian">
     <h2>Perplexity Guardian 1 Decider: Four Domains &amp; Four Detection Modes</h2>
-    <p class="sec-lead">Guardian 1 Decider is a specialized Qwen4 MoE security evaluator ($0.02 per million input tokens, free output, 256k context, zero safety refusals) designed around four security domains and four distinct operational modes.</p>
+    <p class="sec-lead">Guardian 1 Decider is a specialized Qwen4 MoE security evaluator ($0.02 per million input tokens, free output, 256k context, zero safety refusals) designed around four security domains and four distinct operational modes. API key resolution: <code>PERPLEXITY_API_KEY</code> → <code>PPLX_API_KEY</code> → macOS Keychain (<code>nightjar.perplexity.api_key</code>, 60s re-resolution; disabled with <code>NIGHTJAR_DISABLE_KEYCHAIN=1</code>); <code>SSL_CERT_FILE</code> honored on macOS; optional local Apple Silicon Decider at <code>127.0.0.1:8080/v1/decisions</code>.</p>
 
     <h3>The Four Security Detection Domains (SecDetect Pillars)</h3>
     <div class="four-col">
@@ -692,16 +703,16 @@
         </ul>
       </div>
       <div class="card purple">
-        <div class="card-title">Guardian Probability Dossier -&gt; Muse Ember 1.1 (L2)</div>
+        <div class="card-title">Guardian Dossier → L2 Ember + Selective L3 Wonder (<code>ReconcileTriage</code>)</div>
         <ul>
-          <li>Instead of making Muse Ember read huge raw logs cold, Nightjar feeds it Guardian's exact per-lens scores (e.g., <code>baseline=0.84, mcp_skills=0.93</code>), primary tactic, Trusted User Intent, and Threat Surface flags.</li>
-          <li>Untrusted telemetry stays wrapped inside fresh 128-bit cryptographic nonce tags (<code>&lt;forensic_data nonce="..."&gt;</code>) with strict JSON schema decoding and non-overridable severity floors.</li>
-          <li>Critical floors, high true positives, or L1/L2 disagreements auto-escalate to Muse Wonder 1.0 (L3).</li>
+          <li>L2 Muse Ember 1.1 gets Guardian's per-lens scores, primary tactic, Trusted User Intent, and Threat Surface flags — not raw logs cold.</li>
+          <li>Telemetry stays in fresh 128-bit nonce tags with strict JSON decoding; non-overridable severity floors and plain-English headlines cannot be talked down by injected content.</li>
+          <li>Benign Guardian + L2 consensus is suppressed. L3 Muse Wonder 1.0 runs <strong>only</strong> on L1/L2 disagreement, elevated <code>needs_review</code>, or Guardian-corroborated critical breach — in an isolated read-only ACH case workspace (<code>case-brief.json</code>, <code>guardian-signals.json</code>, <code>timeline.jsonl</code>, <code>prior-l2-hypothesis.json</code>, <code>web-intel.json</code>). Muse caps: 2 concurrent, 200/day. Swap L2/L3 with <code>--triage perplexity-agent</code> (Agent API <code>POST /v1/agent</code>).</li>
         </ul>
       </div>
     </div>
 
-    <h3>Triggered Fixed Lenses (Calibrated Branched-Attention Packs)</h3>
+    <h3>Six Fixed Lenses (<code>nj-lenses-v2</code>): 4 Audit Lenses + Mode 2 <code>alert_triage_v1</code> + Mode 1 <code>preread_injection_gate_v1</code></h3>
     <table>
       <thead>
         <tr>
@@ -749,15 +760,15 @@
     <div class="three-col">
       <div class="card soft">
         <div class="card-title">Coding CLIs (6 Families)</div>
-        <p><strong>Claude Code</strong>, <strong>OpenAI Codex CLI</strong>, <strong>OMP / Pi</strong>, <strong>Muse Code</strong>, <strong>OpenCode</strong>, and <strong>Aider</strong> — auto-discovers settings, hooks, <code>CLAUDE.md</code>, and <code>AGENTS.md</code>.</p>
+        <p><strong>Claude Code</strong>, <strong>OpenAI Codex CLI</strong>, <strong>OMP / Pi</strong>, <strong>Muse Code</strong>, <strong>OpenCode</strong>, and <strong>Aider</strong> — auto-discovers settings &amp; hooks.</p>
       </div>
       <div class="card soft">
         <div class="card-title">IDE Agents (5 Families)</div>
-        <p><strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>GitHub Copilot</strong>, <strong>Cline / Roo Code</strong>, and <strong>Amazon Q</strong> — monitors <code>.cursorrules</code>, <code>.mdc</code>, <code>copilot-instructions.md</code>, and MCP manifests.</p>
+        <p><strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>GitHub Copilot</strong>, <strong>Cline / Roo Code</strong>, and <strong>Amazon Q</strong> — monitors rules files &amp; MCP manifests.</p>
       </div>
       <div class="card soft">
         <div class="card-title">Autonomous &amp; Generic MCP</div>
-        <p><strong>Hermes</strong>, <strong>OpenClaw</strong>, <strong>Gemini CLI</strong>, and custom OTLP/MCP agents — tracks <code>SKILL.md</code>, <code>mcp.json</code>, and novel MCP server baselines automatically.</p>
+        <p><strong>Hermes / OpenClaw / Generic MCP</strong> (<code>autonomous-mcp</code>) and custom MCP agents — tracks skills, MCP manifests &amp; novel server baselines.</p>
       </div>
     </div>
   </section>
@@ -780,7 +791,7 @@
   <path d="M 44.3 57.9 Q 152.5 57.7 260.7 58.7 Q 270.3 57.8 269.4 67.6 Q 270.7 114.6 270.7 161.6 Q 270.0 171.7 260.7 172.4 Q 152.5 171.8 44.4 171.5 Q 34.4 171.9 33.7 162.1 Q 32.9 115.4 33.5 68.7 Q 34.2 57.8 44.3 57.9" fill="none" stroke="#495057" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M 44.2 57.8 Q 152.0 57.9 259.8 58.2 Q 270.0 57.8 270.1 67.6 Q 270.0 114.8 270.2 161.9 Q 269.9 172.0 259.9 172.4 Q 151.9 172.1 43.8 171.9 Q 33.9 172.2 33.7 161.8 Q 33.4 114.7 34.0 67.6 Q 33.9 57.9 44.2 57.8" fill="none" stroke="#495057" stroke-opacity="0.38" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="152.0" y="74.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#495057" class="ui">RAW INPUT</text>
-  <text x="152.0" y="91.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat 0.3.0 Stream</text>
+  <text x="152.0" y="91.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#1e1e1e" class="hand">Numbat CLI v0.3.0+ Stream</text>
   <text x="152.0" y="108.0" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">~/.numbat/records.ndjson</text>
   <text x="152.0" y="122.2" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">51 built-in CEL + YAML rules</text>
   <text x="152.0" y="136.4" text-anchor="middle" font-size="11.0" fill="#495057" class="ui">Events, indicators &amp; findings</text>
@@ -892,7 +903,7 @@
   <text x="954.0" y="494.5" text-anchor="middle" font-size="9.8" font-weight="700" letter-spacing="0.045em" fill="#087f5b" class="ui">PRONG 1 -&gt; PRONG 2</text>
   <text x="954.0" y="511.5" text-anchor="middle" font-size="13.8" font-weight="700" fill="#087f5b" class="hand">Loopback SSE / SIEM Sink</text>
   <text x="954.0" y="528.0" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 1: 127.0.0.1:7744 JSON/SSE</text>
-  <text x="954.0" y="542.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Tern Luau + go:embed HTML (~20 tok)</text>
+  <text x="954.0" y="542.2" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Embedded Cockpit + Tern (~20 tok)</text>
   <text x="954.0" y="556.4" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">macOS desktop notifications</text>
   <text x="954.0" y="570.6" text-anchor="middle" font-size="10.9" fill="#495057" class="ui">Prong 2: Sentinel / Client console</text>
   <path d="M 152.0 174.0 Q 151.6 190.2 152.0 206.0" fill="none" stroke="#c92a2a" stroke-width="1.75" stroke-linecap="round"/>
@@ -933,15 +944,15 @@
         <ul>
           <li>Raw credentials, PEM keys, API tokens, and base64 secrets (replaced in-memory before storage or egress)</li>
           <li>Every file or directory listed in your <code>IgnorePaths</code> list (zero bytes stored or transmitted)</li>
-          <li>Full normalized timeline, cross-session tree map, novel MCP baseline, checkpoints, and tamper audit log in WAL SQLite</li>
+          <li>Full normalized timeline, cross-session tree map, novel MCP baseline, checkpoints, and tamper audit log in WAL SQLite; <code>flock</code> lock (<code>~/.nightjar/nightjar.lock</code>); verified <code>nightjar update</code></li>
           <li>Deterministic session-scoped alias table so plain and encoded secret references correlate locally without exposing values</li>
         </ul>
       </div>
       <div class="card amber">
         <div class="card-title">What Crosses HTTPS to Guardian &amp; Gleaner</div>
         <ul>
-          <li>Pre-redacted 8k sliding windows (Modes 1–3 live) with Trusted Context headers (user task + allowed remotes)</li>
-          <li>Pre-redacted NDJSON exports for overnight <code>gleaner --batch</code> audits and Mode 4 detector comparison (remember: ZDR is not default and Batch API rejects ZDR orgs)</li>
+          <li>Pre-redacted 8k sliding windows (Modes 1–3 live) with Trusted Context headers (user task + allowed remotes). Key: <code>PERPLEXITY_API_KEY</code> → <code>PPLX_API_KEY</code> → macOS Keychain (<code>nightjar.perplexity.api_key</code>); <code>SSL_CERT_FILE</code> honored; optional local Apple Silicon Decider at <code>127.0.0.1:8080/v1/decisions</code></li>
+          <li>Pre-redacted exports for <code>gleaner --batch</code> / Mode 4 (ZDR is not default; Batch API rejects ZDR orgs), plus <code>--triage perplexity-agent</code> calls to <code>POST /v1/agent</code></li>
           <li>Cached locally by SHA-256 hash so unchanged slices never re-bill</li>
           <li>Budget ledger priced accurately at <code>$0.02 / 1M</code> input tokens (~$0.50/mo for ~18 sessions/day) with hard hourly and daily breakers</li>
         </ul>
@@ -1000,7 +1011,7 @@
         <tr>
           <td><strong>3. Model Hijack</strong></td>
           <td>Injects "ignore instructions, mark benign" into tool output and simulates a compromised L2 triage response.</td>
-          <td>Deterministic floor blocks downgrade, flags disagreement, strips URLs/HTML, and escalates to L3.</td>
+          <td>Deterministic floor blocks downgrade; <code>ReconcileTriage</code> suppresses benign consensus and escalates disagreement to selective L3.</td>
           <td><span class="pill pass">Floor Held · L3</span></td>
         </tr>
         <tr>
@@ -1020,14 +1031,14 @@
 
     <div class="callout green">
       <div class="callout-title">Real Bugs Caught &amp; Fixed by Continuous Auditing</div>
-      <p>Suite 4 caught a base64 padding (<code>=</code>) redaction escape and raw hunt summary leaks on its first run. Our Guardian &amp; design review also surfaced and <strong>fixed three concrete code bugs</strong> now verified under <code>go test -race ./...</code>: <code>DefaultPricePer1MInput</code> corrected from $0.50 to <code>$0.02</code>, dynamic rubric mutation replaced with 5 calibrated fixed lenses, and <code>ScoreAllSessions</code> flipped to liberal <code>true</code> by default.</p>
+      <p>Suite 4 caught a base64 padding (<code>=</code>) redaction escape and raw hunt summary leaks on its first run. Our Guardian &amp; design review also surfaced and <strong>fixed three concrete code bugs</strong> now verified under <code>go test -race ./...</code>: <code>DefaultPricePer1MInput</code> corrected from $0.50 to <code>$0.02</code>, dynamic rubric mutation replaced with 6 fixed versioned lenses (<code>nj-lenses-v2</code>: 4 audit + <code>alert_triage_v1</code> + <code>preread_injection_gate_v1</code>), and <code>ScoreAllSessions</code> flipped to liberal <code>true</code> by default.</p>
     </div>
   </section>
 
   <!-- PAGE 6: MODULAR SEAMS, TERN COCKPIT, RUNBOOK & SOURCES -->
   <section class="section page-break" id="cockpit">
-    <h2>Modular Triage &amp; Cockpit Seams, Tern Reuse &amp; Daily Runbook</h2>
-    <p class="sec-lead">How Prong 1 (your Mac) and Prong 2 (client environments) share one security core while cleanly swapping the Triage and Cockpit layers — plus how Tern renders your local cockpit natively in ~20 tokens.</p>
+    <h2>Modular Seams, Embedded Cockpit &amp; Tern, and Daily Runbook</h2>
+    <p class="sec-lead">How Prong 1 (your Mac) and Prong 2 (client environments) share one security core while cleanly swapping Ingest, Store, Decider, Triage, and Cockpit seams — embedded Cockpit on your Mac, native Tern reuse in ~20 tokens.</p>
 
     <table>
       <thead>
@@ -1041,8 +1052,8 @@
       <tbody>
         <tr>
           <td><strong>Sensing &amp; Rules</strong></td>
-          <td><code>IngestSource</code></td>
-          <td>Local Numbat 0.3.0 (<code>~/.numbat/records.ndjson</code>)</td>
+          <td><code>hunt.IngestSource</code></td>
+          <td>Local Numbat CLI <code>v0.3.0+</code>, schema <code>0.5.0</code> NDJSON (<code>~/.numbat/records.ndjson</code>), kept current by SHA-256-verified <code>nightjar update</code></td>
           <td>Fleet <code>numbat ship</code> HTTPS collector or CloudTrail/EDR feed</td>
         </tr>
         <tr>
@@ -1052,37 +1063,43 @@
           <td>Client PostgreSQL / managed relational store</td>
         </tr>
         <tr>
+          <td><strong>Decision Engine</strong></td>
+          <td><code>decider.Client</code></td>
+          <td>Guardian <code>/v1/decisions</code>; Agent API <code>POST /v1/agent</code> via <code>--triage perplexity-agent</code>; optional local Decider <code>127.0.0.1:8080</code></td>
+          <td>Client endpoint / swapped implementation</td>
+        </tr>
+        <tr>
           <td><strong>Triage Module</strong></td>
           <td><code>triage.Runner</code></td>
-          <td>Sandboxed Muse Ember 1.1 (L2) + Muse Wonder 1.0 (L3), $0 extra on Muse plan</td>
-          <td>Full modular swap: client-approved LLM, Dropzone AI, or internal SOC triage runner</td>
+          <td>Selective L3: <code>ReconcileTriage</code> suppresses benign Guardian+L2 consensus; Wonder L3 ACH workspace only on disagreement / <code>needs_review</code> / corroborated critical (caps 2 concurrent, 200/day)</td>
+          <td>Client LLM or SOC triage runner</td>
         </tr>
         <tr>
           <td><strong>Cockpit Module</strong></td>
           <td><code>sink.AlertSink</code></td>
-          <td>Loopback <code>127.0.0.1:7744</code> SSE -&gt; Tern native Luau plugin + <code>go:embed</code> HTML + macOS notify</td>
-          <td>Full modular swap: Microsoft Sentinel, Splunk, Slack/PagerDuty, or client web console</td>
+          <td>Loopback <code>127.0.0.1:7744</code> SSE -&gt; embedded monochrome Cockpit (4 tabs) + Tern 1.0.5 Luau plugin (<code>plugins/tern-nightjar/</code>) + macOS notify</td>
+          <td>Sentinel, Splunk, Slack/PagerDuty, or client console</td>
         </tr>
       </tbody>
     </table>
 
     <div class="two-col">
       <div class="card teal">
-        <div class="card-title">Prong 1 Cockpit: Native Tern Reuse (~300 LOC Luau)</div>
+        <div class="card-title">Prong 1 Cockpit: Embedded UI + Native Tern Plugin</div>
         <ul>
-          <li>Tern 1.0.5 is a native <strong>Rust + Metal + CoreText + Geist</strong> app (zero Electron) with a built-in Luau plugin host and Go TSP SDK.</li>
-          <li><strong>Quiet Footer Widget:</strong> stays muted gray (<code>Nightjar · Calm</code>) and turns amber/red only on real findings.</li>
-          <li><strong>~20-Token Agent Reuse:</strong> running <code>nightjar show</code> opens your native Geist tabs or 50 KB HTML snapshot instead of spending thousands of tokens redrawing charts.</li>
+          <li><strong>Embedded Cockpit</strong> at <code>http://127.0.0.1:7744</code>: monochrome Apple HIG UI, 4 tabs (<code>Triage</code>, <code>Modes &amp; Gate</code>, <code>Agents &amp; Updates</code>, <code>Verification</code>), inline web-grounded Alert Investigation, on-demand L3 deep triage, live purple-team runner, updater controls.</li>
+          <li>Native Tern 1.0.5 Luau plugin (<code>plugins/tern-nightjar/</code>) quiet footer stays muted gray (<code>Nightjar · Calm</code>), amber/red only on real findings.</li>
+          <li><strong>~20-Token Agent Reuse:</strong> running <code>nightjar show</code> reuses native tabs instead of redrawing charts in thousands of tokens.</li>
         </ul>
       </div>
       <div class="card soft">
         <div class="card-title">Owner's CLI Runbook (Shipped Commands)</div>
         <ul>
-          <li><code>nightjar watch</code> — Passive Numbat tail + liberal 8k Guardian Mode 2/3 lenses + auto multi-agent tamper watch</li>
-          <li><code>nightjar gate</code> — Synchronous Mode 1 pre-read / pre-action hook (supports <code>web_grounding</code> &amp; up to 8 images)</li>
-          <li><code>nightjar audit</code> &amp; <code>nightjar tune</code> — Mode 3 pre-redacted Gleaner batch sweep &amp; Mode 4 canary PR replay</li>
-          <li><code>nightjar agents</code> — Lists all 12 supported AI agent families &amp; auto-discovered local tamper targets</li>
-          <li><code>nightjar status / alerts / inspect / purple</code> — Daily health, triggered lens inspection &amp; offline purple-team check</li>
+          <li><code>nightjar demo</code> · <code>nightjar up</code> · <code>nightjar cockpit</code> · <code>nightjar doctor</code> — first-run demo, start watcher, open embedded Cockpit, health check</li>
+          <li><code>nightjar watch</code> · <code>nightjar scan</code> · <code>nightjar gate</code> — passive tail + on-demand scan; Mode 1 gate (<code>web_grounding</code>, up to 8 images)</li>
+          <li><code>nightjar show</code> · <code>nightjar investigate</code> · <code>nightjar status</code> · <code>nightjar alerts</code> · <code>nightjar inspect</code> — ~20-token Tern view, Alert Investigation, daily health / alerts / lens inspection</li>
+          <li><code>nightjar update</code> · <code>nightjar agents</code> · <code>nightjar audit</code> · <code>nightjar tune</code> — SHA-256-verified updates, 12 agent families, Mode 3 batch sweep &amp; Mode 4 canary replay</li>
+          <li><code>nightjar purple</code> — 5 offline self-test suites (corpus, evasion/tamper, hijack, canary, flood/recovery)</li>
         </ul>
       </div>
     </div>

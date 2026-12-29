@@ -2,7 +2,7 @@
 
 Synthetic Numbat 0.5.0 records for tests and evaluations. Every
 session is generated — no real session content from any machine is
-included (see `docs/adr/0009-fixture-corpus-synthetic.md`). Hosts,
+included (see `docs/archive/phase1/adr/0009-fixture-corpus-synthetic.md`). Hosts,
 users, paths and prompts are invented; secret-looking material is
 always redacted placeholders.
 
