@@ -17,16 +17,20 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,7 +49,97 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
 
+// rotatingLogWriter is a mutex-guarded append writer that rolls the log
+// file when it grows past maxBytes, keeping a rename chain of 3 backups
+// (<path>.1, <path>.2, <path>.3; the oldest is discarded). Size is
+// checked on every Write.
+type rotatingLogWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	file     *os.File
+	size     int64
+}
+
+func (w *rotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+		w.rotateLocked()
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingLogWriter) rotateLocked() {
+	if w.file != nil {
+		_ = w.file.Close()
+	}
+	_ = os.Remove(w.path + ".3")
+	for i := 2; i >= 1; i-- {
+		_ = os.Rename(w.path+"."+strconv.Itoa(i), w.path+"."+strconv.Itoa(i+1))
+	}
+	_ = os.Rename(w.path, w.path+".1")
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		// Keep logging to a fresh file best-effort; never fail the write path.
+		f, _ = os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if f == nil {
+			return
+		}
+	}
+	w.file = f
+	w.size = 0
+}
+
+// setupLogRotation redirects stdout/stderr through a rotating log file
+// when NIGHTJAR_LOG_FILE is set (NIGHTJAR_LOG_MAX_MB caps the file in MiB,
+// default 10). Unset env keeps the current behaviour exactly.
+func setupLogRotation() {
+	path := strings.TrimSpace(os.Getenv("NIGHTJAR_LOG_FILE"))
+	if path == "" {
+		return
+	}
+	maxMB := int64(10)
+	if raw := strings.TrimSpace(os.Getenv("NIGHTJAR_LOG_MAX_MB")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			maxMB = v
+		}
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "nightjar: log file dir: %v\n", err)
+			return
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nightjar: log file: %v\n", err)
+		return
+	}
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	w := &rotatingLogWriter{path: path, maxBytes: maxMB * 1024 * 1024, file: f, size: size}
+	// os.Stdout/os.Stderr are *os.File, so route them through a pipe whose
+	// reader copies into the rotating writer (which itself sees every chunk).
+	r, pipeW, err := os.Pipe()
+	if err != nil {
+		_ = f.Close()
+		return
+	}
+	os.Stdout = pipeW
+	os.Stderr = pipeW
+	go func() { _, _ = io.Copy(w, r) }()
+}
+
 func main() {
+	setupLogRotation()
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(2)
@@ -138,6 +232,20 @@ func buildDeciderClient(st store.Store, baseURL, apiKey, model string, webGround
 	if baseURL == "" && apiKey == "" {
 		return nil // deterministic local-only mode when no decider endpoint/key is configured
 	}
+	// An empty key against the default remote Perplexity API can never
+	// succeed: return nil so the engine's rebuild loop retries it as a
+	// key that may appear later. A custom/local URL (e.g.
+	// http://127.0.0.1:8080) with an empty key is an intentional keyless
+	// local decider and must still build. An empty baseURL resolves to
+	// the default remote inside decider.NewHTTPClient, so it counts as
+	// remote here too.
+	resolved := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if resolved == "" {
+		resolved = decider.DefaultBaseURL
+	}
+	if resolved == decider.DefaultBaseURL && strings.TrimSpace(apiKey) == "" {
+		return nil
+	}
 	return decider.NewHTTPClient(decider.HTTPConfig{
 		BaseURL:         baseURL,
 		APIKey:          apiKey,
@@ -163,6 +271,53 @@ func buildAgentAPIClient(st store.Store, apiKey string, zdr bool) *agentapi.Clie
 		ZDRMode: zdr,
 		Store:   st,
 	})
+}
+
+// wireTriageExecStore installs the persistent per-day exec counter on a
+// triage runner that supports it (e.g. *triage.MuseRunner.SetExecStore),
+// when the store implements triage.ExecCounterStore. Nil-safe no-op otherwise.
+func wireTriageExecStore(runner triage.Runner, st store.Store) {
+	if runner == nil || st == nil {
+		return
+	}
+	setter, ok := runner.(interface{ SetExecStore(triage.ExecCounterStore) })
+	if !ok {
+		return
+	}
+	ecs, ok := any(st).(triage.ExecCounterStore)
+	if !ok {
+		return
+	}
+	setter.SetExecStore(ecs)
+}
+
+// bindCockpitListener binds addr synchronously, retrying bind failures
+// (notably EADDRINUSE) with exponential backoff from 5s capped at 5m and
+// logging once per retry run. It never returns a bind error: the only
+// error path is ctx cancellation, so a busy port keeps the process alive
+// until the port frees or shutdown is signalled.
+func bindCockpitListener(ctx context.Context, addr string) (net.Listener, error) {
+	backoff := 5 * time.Second
+	logged := false
+	for {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, nil
+		}
+		if !logged {
+			fmt.Fprintf(os.Stderr, "cockpit port busy, retrying: %v\n", err)
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > 5*time.Minute {
+			backoff = 5 * time.Minute
+		}
+	}
 }
 
 func buildTriageRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client) triage.Runner {
@@ -319,6 +474,7 @@ func cmdWatch(args []string) error {
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
 	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
+	wireTriageExecStore(tri, st)
 	sinks := []sink.AlertSink{
 		&sink.SQLiteSink{Store: st},
 		&sink.JSONLSink{Path: *alertsPath},
@@ -327,9 +483,10 @@ func cmdWatch(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// Derived cancellable context: a fatal cockpit startup fault cancels the
-	// whole run so cmdWatch returns the cockpit error and exits non-zero
-	// (launchd KeepAlive can then restart us) instead of running headless.
+	// Derived cancellable context: a fatal cockpit serve fault (never a
+	// bind conflict, which retries forever below) cancels the whole run
+	// so cmdWatch returns the cockpit error and exits non-zero (launchd
+	// KeepAlive can then restart us) instead of running headless.
 	ctx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	cockpitErrCh := make(chan error, 1)
@@ -370,12 +527,41 @@ func cmdWatch(args []string) error {
 		}
 		ckServer = ck
 		sinks = append(sinks, ck.AlertSink())
+		// Bind synchronously BEFORE the engine Watch starts, retrying a
+		// busy port with backoff instead of exiting, so a stale listener
+		// cannot kill the watcher; when the port frees we serve on the
+		// pre-bound listener (cockpit.Server.Handler is the seam, since
+		// ListenAndServe does not accept a pre-bound listener).
+		ln, bindErr := bindCockpitListener(ctx, *cockpitAddr)
+		if bindErr != nil {
+			return nil // shutdown signalled while waiting for the port
+		}
+		srv := &http.Server{Handler: ck.Handler(), ReadHeaderTimeout: 10 * time.Second}
+		cockpitDone := make(chan struct{})
 		go func() {
-			if err := ck.ListenAndServe(ctx, *cockpitAddr); err != nil {
-				fmt.Fprintf(os.Stderr, "cockpit server error: %v\n", err)
-				cockpitErrCh <- err
+			defer close(cockpitDone)
+			go func() {
+				<-ctx.Done()
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer shutCancel()
+				_ = srv.Shutdown(shutCtx)
+			}()
+			serveErr := srv.Serve(ln)
+			// Shutdown-driven errors are not faults: if the run context
+			// is cancelled, Serve/Shutdown results are ignored so a clean
+			// SIGTERM exits 0 with no fatal log.
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "cockpit server error: %v\n", serveErr)
+				cockpitErrCh <- serveErr
 				cancelRun()
 			}
+		}()
+		// Registered after `defer st.Close()`, so LIFO order runs this
+		// first at return: cancel the run and wait for the cockpit
+		// goroutine to finish before the deferred store Close runs.
+		defer func() {
+			cancelRun()
+			<-cockpitDone
 		}()
 		fmt.Printf("nightjar cockpit listening at http://%s\n", *cockpitAddr)
 		if *openBrowser {
@@ -406,9 +592,23 @@ func cmdWatch(args []string) error {
 		IgnorePaths:      splitCSV(*ignoreCSV),
 		ScoreAllSessions: !*flaggedOnly,
 		TriageCooldown:   2 * time.Minute,
-		// Periodic nil-client rebuild (engine throttles to once/60s): picks
-		// up a Perplexity key added to env/keychain after startup without a
-		// restart (agentapi re-checks the keychain after its 60s negative TTL).
+		// Periodic nil-client rebuild (engine throttles to once/60s after
+		// the previous attempt returns): picks up a Perplexity key added to
+		// env/keychain after startup without a restart (agentapi re-checks
+		// the keychain after its 45s negative TTL; worst-case recovery
+		// ~60s rebuild cadence + 45s TTL = ~105s). Expected-client gating:
+		// the decider counts as expected only when its URL resolves to
+		// the default remote API (retryable empty-key case); a keyless
+		// local decider URL builds non-nil above so it never loops.
+		// AgentAPI counts as expected when a key already configured it or
+		// the triage mode actually consumes the Agent API; in plain muse
+		// mode with no key it is intentionally nil and is not rebuilt.
+		ExpectDecider: func() bool {
+			resolved := strings.TrimRight(strings.TrimSpace(url), "/")
+			return resolved == decider.DefaultBaseURL
+		}(),
+		ExpectAgentAPI:   agentCli != nil || *triageMode == "perplexity-agent" || *triageMode == "agent-api" || *triageMode == "auto",
+		RebuildExpectSet: true,
 		RebuildClients: func() (decider.Client, *agentapi.Client) {
 			key := agentapi.ResolveAPIKey()
 			u := *deciderURL

@@ -217,5 +217,11 @@ type Store interface {
 	RecordTamper(ctx context.Context, ev TamperEvent) error
 	ListTamperEvents(ctx context.Context, limit int) ([]TamperEvent, error)
 
+	// IncrTriageExecs atomically increments and returns the persisted
+	// muse triage exec count for day (YYYY-MM-DD, local). GetTriageExecs
+	// returns the current count for day (0 when none recorded).
+	IncrTriageExecs(day string) (int, error)
+	GetTriageExecs(day string) (int, error)
+
 	Coverage(ctx context.Context, now time.Time) (CoverageStats, error)
 }

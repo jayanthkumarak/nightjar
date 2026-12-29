@@ -45,7 +45,7 @@ var ErrMissingAPIKey = errors.New("Perplexity API key is not configured; save it
 // cached. A locked keychain or not-yet-created item must not disable key
 // resolution for the life of the process (e.g. in the long-running watcher,
 // where the user may unlock/create the item without restarting).
-const keychainNegativeTTL = 60 * time.Second
+const keychainNegativeTTL = 45 * time.Second
 
 var (
 	keychainMu      sync.Mutex

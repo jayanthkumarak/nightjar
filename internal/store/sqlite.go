@@ -182,6 +182,11 @@ CREATE TABLE IF NOT EXISTS tool_updates (
 	created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tool_updates_tool ON tool_updates(tool, id DESC);
+
+CREATE TABLE IF NOT EXISTS triage_exec_counters (
+	day   TEXT PRIMARY KEY,
+	execs INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -881,6 +886,34 @@ func (s *SQLiteStore) UsageSince(ctx context.Context, provider string, since tim
 		provider, fmtTS(since)).
 		Scan(&sum.Calls, &sum.InputTokens, &sum.OutputTokens, &sum.CostUSD)
 	return sum, err
+}
+
+// IncrTriageExecs atomically increments the persisted muse triage exec
+// count for day (YYYY-MM-DD, local) and returns the post-increment count.
+func (s *SQLiteStore) IncrTriageExecs(day string) (int, error) {
+	var execs int
+	err := s.db.QueryRow(`
+		INSERT INTO triage_exec_counters (day, execs) VALUES (?, 1)
+		ON CONFLICT(day) DO UPDATE SET execs = execs + 1
+		RETURNING execs`, day).Scan(&execs)
+	if err != nil {
+		return 0, fmt.Errorf("incr triage execs for %s: %w", day, err)
+	}
+	return execs, nil
+}
+
+// GetTriageExecs returns the persisted muse triage exec count for day
+// (0 when no exec has been charged that day).
+func (s *SQLiteStore) GetTriageExecs(day string) (int, error) {
+	var execs int
+	err := s.db.QueryRow(`SELECT execs FROM triage_exec_counters WHERE day = ?`, day).Scan(&execs)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get triage execs for %s: %w", day, err)
+	}
+	return execs, nil
 }
 
 func (s *SQLiteStore) GetCheckpoint(ctx context.Context, sourcePath string) (Checkpoint, bool, error) {

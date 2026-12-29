@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,10 +38,17 @@ type MuseConfig struct {
 	MaxStepsL2 int
 	MaxStepsL3 int
 	// MaxConcurrentExecs bounds simultaneous `muse exec` processes from
-	// one runner. Zero means DefaultMaxConcurrentExecs (2).
+	// one runner; it is the total slot count shared by L2 and L3.
+	// Zero means DefaultMaxConcurrentExecs (2). When the cap is >= 2, L2
+	// may hold at most cap-1 slots so at least one slot always remains
+	// available for an L3 escalation; when the cap is 1, L2 may use the
+	// only slot.
 	MaxConcurrentExecs int
 	// MaxExecsPerDay bounds `muse exec` processes started per local
-	// calendar day (process-local counter, resets at local midnight).
+	// calendar day (resets at local midnight). The count is charged only
+	// after a process successfully starts. When an ExecCounterStore is
+	// set via SetExecStore the count is persisted and survives runner
+	// recreation; otherwise it is process-local.
 	// Zero means DefaultMaxExecsPerDay (200).
 	MaxExecsPerDay int
 }
@@ -81,14 +89,50 @@ func normalizeMuseConfig(cfg MuseConfig) MuseConfig {
 //
 // The zero value is usable: safe defaults (binary, models, timeouts, steps,
 // concurrency and daily caps) are applied lazily on first use.
+// ExecCounterStore persists the per-day `muse exec` charge count so the
+// daily cap survives runner (and process) recreation. IncrTriageExecs must
+// atomically increment the count for day (YYYY-MM-DD, local) and return the
+// post-increment count.
+type ExecCounterStore interface {
+	IncrTriageExecs(day string) (int, error)
+}
+
+// execCounterGetter is an optional ExecCounterStore extension used to seed
+// the in-memory count for a day before any charge in this runner. Stores
+// implementing only IncrTriageExecs are seeded by adopting the count
+// returned by their first IncrTriageExecs of the day.
+type execCounterGetter interface {
+	GetTriageExecs(day string) (int, error)
+}
+
 type MuseRunner struct {
 	cfg MuseConfig
 
 	mu         sync.Mutex
-	sem        chan struct{}
-	semCap     int
-	execDay    time.Time // local-midnight start of the counted day
+	activeTotal int // in-flight execs across L2+L3
+	activeL2    int // in-flight L2 execs (subset of activeTotal)
+	execStore   ExecCounterStore
+	// execDay is the local calendar day (YYYY-MM-DD) execsToday counts.
+	execDay string
+	// execsToday is the last known charged count for execDay: authoritative
+	// store count when a store is set, otherwise the in-memory count.
 	execsToday int
+	// execStoreSeededDay is the day execsToday was last seeded from the
+	// store's getter (empty when not yet seeded for execDay).
+	execStoreSeededDay string
+	lastExhaustedLog   time.Time
+}
+
+// SetExecStore installs the persistent daily-exec counter (nil clears it).
+// It is safe to call on a nil receiver and concurrent with RunL2/RunL3.
+func (m *MuseRunner) SetExecStore(s ExecCounterStore) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.execStore = s
+	m.execStoreSeededDay = ""
 }
 
 // NewMuseRunner builds a MuseRunner with safe hardened defaults.
@@ -101,35 +145,107 @@ func (m *MuseRunner) config() MuseConfig {
 	return normalizeMuseConfig(m.cfg)
 }
 
-// acquireExec non-blockingly takes a concurrency slot and charges the daily
-// cap. Excess calls fail fast with ErrTriageUnavailable (no queueing).
-// The returned release func must be called when the exec finishes.
-func (m *MuseRunner) acquireExec() (func(), error) {
+// logExhaustedLocked emits at most one TRIAGE_EXHAUSTED line per 60s.
+// Callers must hold m.mu.
+func (m *MuseRunner) logExhaustedLocked(reason string) {
+	now := time.Now()
+	if !m.lastExhaustedLog.IsZero() && now.Sub(m.lastExhaustedLog) < 60*time.Second {
+		return
+	}
+	m.lastExhaustedLog = now
+	log.Printf("TRIAGE_EXHAUSTED %s", reason)
+}
+
+// acquireExec non-blockingly takes a concurrency slot for tier ("L2" or
+// "L3") if the last known daily charged count is below the daily cap.
+// The daily cap is NOT charged here; it is charged by chargeExec only
+// after the process successfully starts, so a spawn failure or a refusal
+// never consumes quota. Excess calls fail fast with ErrTriageUnavailable
+// (no queueing). The returned release func must be called when the exec
+// finishes; it releases the slot exactly once on every exit path.
+//
+// Admission matrix (cap = MaxConcurrentExecs):
+//   - L3 admits iff activeTotal < cap.
+//   - L2 admits iff activeTotal < cap AND activeL2 < l2Limit, where
+//     l2Limit = cap-1 when cap >= 2 (reserving >= 1 slot for L3) and
+//     l2Limit = 1 when cap == 1 (L2 may use the only slot).
+func (m *MuseRunner) acquireExec(tier string) (func(), error) {
 	cfg := m.config()
+	isL3 := strings.EqualFold(tier, "L3")
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.sem == nil || (m.semCap != cfg.MaxConcurrentExecs && len(m.sem) == 0) {
-		m.sem = make(chan struct{}, cfg.MaxConcurrentExecs)
-		m.semCap = cfg.MaxConcurrentExecs
-	}
-	now := time.Now()
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	if !m.execDay.Equal(day) {
+	day := time.Now().Format("2006-01-02")
+	if m.execDay != day {
 		m.execDay = day
 		m.execsToday = 0
+		m.execStoreSeededDay = ""
+	}
+	// Seed the last known count from the store on first use per day so a
+	// recreated runner still enforces a persisted count.
+	if m.execStore != nil && m.execStoreSeededDay != day {
+		if g, ok := m.execStore.(execCounterGetter); ok {
+			if n, err := g.GetTriageExecs(day); err == nil {
+				m.execsToday = n
+				m.execStoreSeededDay = day
+			}
+		}
 	}
 	if m.execsToday >= cfg.MaxExecsPerDay {
-		return nil, fmt.Errorf("%w: daily muse exec cap of %d reached", ErrTriageUnavailable, cfg.MaxExecsPerDay)
+		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d cap=%d", tier, day, m.execsToday, cfg.MaxExecsPerDay)
+		m.logExhaustedLocked(reason)
+		return nil, fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
 	}
-	select {
-	case m.sem <- struct{}{}:
-		m.execsToday++
-		sem := m.sem
-		var once sync.Once
-		return func() { once.Do(func() { <-sem }) }, nil
-	default:
-		return nil, fmt.Errorf("%w: max concurrent muse execs (%d) reached", ErrTriageUnavailable, cfg.MaxConcurrentExecs)
+	l2Limit := cfg.MaxConcurrentExecs - 1
+	if l2Limit < 1 {
+		l2Limit = 1
 	}
+	if m.activeTotal >= cfg.MaxConcurrentExecs || (!isL3 && m.activeL2 >= l2Limit) {
+		reason := fmt.Sprintf("reason=slot tier=%s active_total=%d active_l2=%d cap=%d", tier, m.activeTotal, m.activeL2, cfg.MaxConcurrentExecs)
+		m.logExhaustedLocked(reason)
+		return nil, fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
+	}
+	m.activeTotal++
+	if !isL3 {
+		m.activeL2++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.activeTotal > 0 {
+				m.activeTotal--
+			}
+			if !isL3 && m.activeL2 > 0 {
+				m.activeL2--
+			}
+		})
+	}, nil
+}
+
+// chargeExec charges one exec against the daily cap. It must be called
+// only after the exec process has successfully started. With a store set,
+// the store's post-increment count is authoritative and adopted as the
+// last known count (on the first charge of a day this also seeds the
+// in-memory count from any persisted value); on store error it falls back
+// to the in-memory counter so the already-started exec is still counted.
+func (m *MuseRunner) chargeExec() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	day := time.Now().Format("2006-01-02")
+	if m.execDay != day {
+		m.execDay = day
+		m.execsToday = 0
+		m.execStoreSeededDay = ""
+	}
+	if m.execStore != nil {
+		if n, err := m.execStore.IncrTriageExecs(day); err == nil {
+			m.execsToday = n
+			m.execStoreSeededDay = day
+			return
+		}
+	}
+	m.execsToday++
 }
 
 // BuildMuseArgs constructs the hardened CLI argument vector for L2 `muse exec`.
@@ -259,7 +375,7 @@ func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort st
 }
 
 func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, args []string, timeout time.Duration) (Report, error) {
-	release, err := m.acquireExec()
+	release, err := m.acquireExec(tier)
 	if err != nil {
 		return Report{}, err
 	}
@@ -277,7 +393,17 @@ func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := runCtx.Err(); err != nil {
+		// Cancelled before start: slot released above, no daily charge.
+		return Report{}, fmt.Errorf("muse %s exec failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
+	}
+	if err := cmd.Start(); err != nil {
+		// Slot is released by the deferred release above; no daily charge.
+		return Report{}, fmt.Errorf("muse %s exec failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
+	}
+	// Charge the daily cap only now that the process has started.
+	m.chargeExec()
+	if err := cmd.Wait(); err != nil {
 		return Report{}, fmt.Errorf("muse %s exec failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
 	}
 

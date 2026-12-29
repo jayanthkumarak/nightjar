@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
@@ -40,11 +41,24 @@ type Config struct {
 	TriageCooldown   time.Duration
 	MaxTriageWorkers int
 	Now              func() time.Time
-	// RebuildClients, when set, is called by Watch (at most once per 60s)
-	// while Decider or AgentAPI is nil, e.g. to pick up an API key that
-	// appears after startup. Returned non-nil clients replace only the
-	// clients that are still nil; non-nil clients are never rebuilt.
+	// RebuildClients, when set, is called by Watch (at most once per 60s
+	// after the previous call returned) while an expected Decider or
+	// AgentAPI client is nil, e.g. to pick up an API key that appears
+	// after startup. Returned non-nil clients replace only the clients
+	// that are still nil; non-nil clients are never rebuilt.
 	RebuildClients func() (decider.Client, *agentapi.Client)
+	// ExpectDecider / ExpectAgentAPI gate rebuild attempts: a nil client
+	// is only rebuilt when it was expected. This stops the 60s rebuild
+	// loop for intentionally-nil clients (e.g. a keyless local decider,
+	// which buildDeciderClient now builds non-nil anyway, or AgentAPI
+	// excluded by the chosen triage mode). If both are false (the zero
+	// value, used by constructors predating these fields), both clients
+	// are treated as expected for backward compatibility.
+	// RebuildExpectSet distinguishes that legacy zero value from an
+	// explicit both-false expectation.
+	ExpectDecider    bool
+	ExpectAgentAPI   bool
+	RebuildExpectSet bool
 	// Logf, when set, receives one-line lifecycle notices (e.g. a client
 	// transitioning nil -> built). Defaults to fmt.Printf when nil.
 	Logf func(format string, args ...any)
@@ -77,6 +91,27 @@ type Pipeline struct {
 	cfg      Config
 	cooldown *triage.CooldownGuard
 	now      func() time.Time
+	// cfgMu guards only cfg.Decider and cfg.AgentAPI, the two Config
+	// fields Watch's rebuild path mutates after construction. All other
+	// cfg fields are immutable after New. Readers snapshot the clients
+	// via deciderClient/agentAPIClient; the sole writer is
+	// maybeRebuildClients inside Watch. This matters because PollOnce /
+	// EvaluateSession can also be invoked outside the Watch goroutine
+	// (e.g. demo scenario triggers via the Cockpit), so confinement to
+	// the Watch goroutine alone cannot be assumed at the type level.
+	cfgMu sync.RWMutex
+}
+
+func (p *Pipeline) deciderClient() decider.Client {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+	return p.cfg.Decider
+}
+
+func (p *Pipeline) agentAPIClient() *agentapi.Client {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+	return p.cfg.AgentAPI
 }
 
 // New creates a Pipeline from cfg.
@@ -163,31 +198,49 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	// Monotonic wall-clock bookkeeping (time.Now, not p.now which may be a
-	// fake/UTC clock): lastPoll for post-wake detection, lastRebuild to
-	// throttle nil-client rebuild attempts to at most once per 60s. Seeded
-	// at Watch entry because the caller just attempted an initial build.
-	lastPoll := time.Now()
-	lastRebuild := lastPoll
+	// Real-clock bookkeeping (time.Now, not p.now which may be a
+	// fake/UTC clock): lastWall (monotonic reading stripped via Round(0))
+	// and lastMono (monotonic) for post-wake detection, lastRebuild to
+	// throttle nil-client rebuild attempts. Seeded at Watch entry because
+	// the caller just attempted an initial build.
+	lastWall := time.Now().Round(0)
+	lastMono := time.Now()
+	lastRebuild := lastMono
 
 	maybeRebuildClients := func(now time.Time) {
-		if p.cfg.RebuildClients == nil || (p.cfg.Decider != nil && p.cfg.AgentAPI != nil) {
+		if p.cfg.RebuildClients == nil {
+			return
+		}
+		// Expected-client gating (see Config). Without
+		// RebuildExpectSet, both clients are treated as expected.
+		wantDecider := p.cfg.ExpectDecider || !p.cfg.RebuildExpectSet
+		wantAgent := p.cfg.ExpectAgentAPI || !p.cfg.RebuildExpectSet
+		p.cfgMu.RLock()
+		needDecider := wantDecider && p.cfg.Decider == nil
+		needAgent := wantAgent && p.cfg.AgentAPI == nil
+		p.cfgMu.RUnlock()
+		if !needDecider && !needAgent {
 			return
 		}
 		if now.Sub(lastRebuild) < 60*time.Second {
 			return
 		}
-		lastRebuild = now
 		dec, agent := p.cfg.RebuildClients()
+		// Record the attempt only AFTER RebuildClients returns, so the
+		// >=60s cadence is measured from completion, not from invocation
+		// (a slow keychain/network probe must not compress the interval).
+		lastRebuild = time.Now()
 		var built []string
-		if p.cfg.Decider == nil && dec != nil {
+		p.cfgMu.Lock()
+		if needDecider && p.cfg.Decider == nil && dec != nil {
 			p.cfg.Decider = dec
 			built = append(built, "decider")
 		}
-		if p.cfg.AgentAPI == nil && agent != nil {
+		if needAgent && p.cfg.AgentAPI == nil && agent != nil {
 			p.cfg.AgentAPI = agent
 			built = append(built, "agent_api")
 		}
+		p.cfgMu.Unlock()
 		if len(built) > 0 {
 			msg := "engine: client(s) built after startup (key now available): " + strings.Join(built, ", ")
 			if p.cfg.Logf != nil {
@@ -201,7 +254,8 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 	poll := func() {
 		maybeRebuildClients(time.Now())
 		st, err := p.PollOnce(ctx)
-		lastPoll = time.Now()
+		lastWall = time.Now().Round(0)
+		lastMono = time.Now()
 		if onCycle != nil {
 			onCycle(st, err)
 		}
@@ -214,10 +268,17 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			// Post-wake grace: a >30s gap since the last poll means the
-			// machine likely slept; wait 5s once for networking to come
-			// back before polling. Normal ticks are unaffected.
-			if gap := time.Since(lastPoll); gap > 30*time.Second {
+			// Post-wake grace via wall-vs-monotonic divergence: macOS
+			// sleep pauses the monotonic clock but not the wall clock,
+			// so a plain monotonic gap (time.Since) never fires after
+			// sleep, while a long PollOnce advances both clocks equally.
+			// Only when wall time raced >15s ahead of monotonic time
+			// over a >30s wall gap do we treat it as a wake and wait 5s
+			// once for networking to return. poll() re-seeds both
+			// clocks, so the pause fires exactly once per wake.
+			wallGap := time.Now().Round(0).Sub(lastWall)
+			monoGap := time.Since(lastMono)
+			if wallGap > 30*time.Second && wallGap-monoGap > 15*time.Second {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -286,9 +347,10 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	var decResp *decider.Response
 	var decErr error
 	unscoredReason := ""
-	needDecider := p.cfg.Decider != nil && (len(hits) > 0 || len(signals) > 0 || p.cfg.ScoreAllSessions)
+	deciderCli := p.deciderClient()
+	needDecider := deciderCli != nil && (len(hits) > 0 || len(signals) > 0 || p.cfg.ScoreAllSessions)
 	if needDecider {
-		r, err := p.cfg.Decider.Score(ctx, slice, hits)
+		r, err := deciderCli.Score(ctx, slice, hits)
 		if err != nil {
 			decErr = err
 			if errors.Is(err, decider.ErrBudgetExceeded) {
@@ -445,7 +507,8 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 // Wonder L3 receives verified reputation context in web-intel.json without
 // holding direct outbound internet permissions.
 func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.AgentEvent, sliceContent string) string {
-	if p.cfg.AgentAPI == nil || !p.cfg.AgentAPI.IsConfigured() {
+	agentCli := p.agentAPIClient()
+	if agentCli == nil || !agentCli.IsConfigured() {
 		return ""
 	}
 	indicators := triage.ExtractExternalIndicators(events, sliceContent)
@@ -455,7 +518,7 @@ func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.Ag
 	q := "Briefly verify the security reputation of these external URLs/domains observed in an AI coding-agent session (official vendor tooling vs known malicious/suspicious, plus any recent supply-chain advisories): " + strings.Join(indicators, ", ")
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	ans, err := p.cfg.AgentAPI.AskWebGrounded(reqCtx, agentapi.AskOptions{
+	ans, err := agentCli.AskWebGrounded(reqCtx, agentapi.AskOptions{
 		Question: q,
 		Effort:   "fast",
 		Tools:    []agentapi.Tool{{Type: "web_search"}},
