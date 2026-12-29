@@ -56,6 +56,14 @@ var (
 	keychainEmptyAt time.Time
 )
 
+// Test seams (unexported; production defaults unchanged).
+var (
+	keychainNow  = time.Now
+	keychainExec = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, binary, args...).Output()
+	}
+)
+
 // ResetKeychainCache clears the in-process macOS Keychain lookup cache (primarily for tests).
 func ResetKeychainCache() {
 	keychainMu.Lock()
@@ -572,11 +580,11 @@ func (c *Client) Create(ctx context.Context, req Request) (*Response, error) {
 type AskOptions struct {
 	Question           string
 	Instructions       string
-	Effort             string   // defaults to "low" when Model is empty
-	Model              string   // optional explicit model override (e.g. "openai/gpt-6-luna")
-	PreviousResponseID string   // optional multi-turn continuation ID
+	Effort             string // defaults to "low" when Model is empty
+	Model              string // optional explicit model override (e.g. "openai/gpt-6-luna")
+	PreviousResponseID string // optional multi-turn continuation ID
 	PriorTurns         []InputMessage
-	Tools              []Tool   // defaults to [{"type":"web_search"}] when Model set without Effort
+	Tools              []Tool // defaults to [{"type":"web_search"}] when Model set without Effort
 	MaxSteps           int
 	MaxOutputTokens    int
 	ResponseFormat     *ResponseFormat
