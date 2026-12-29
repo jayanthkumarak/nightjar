@@ -83,7 +83,11 @@ func (s *MacOSNotifySink) Emit(ctx context.Context, alert store.AlertRecord) err
 	script := `on run argv
 display notification (item 2 of argv) with title (item 1 of argv)
 end run`
-	cmd := exec.CommandContext(ctx, "osascript", "-e", script, title, body)
+	osascript := "osascript"
+	if _, err := os.Stat("/usr/bin/osascript"); err == nil {
+		osascript = "/usr/bin/osascript"
+	}
+	cmd := exec.CommandContext(ctx, osascript, "-e", script, title, body)
 	_ = cmd.Run() // best-effort desktop notification
 	return nil
 }

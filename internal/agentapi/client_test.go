@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,5 +232,51 @@ func TestResolveAPIKeyWithSourcePrecedence(t *testing.T) {
 	t.Setenv("PERPLEXITY_API_KEY", "primary-test-key")
 	if k, src := ResolveAPIKeyWithSource(); k != "primary-test-key" || src != "env:PERPLEXITY_API_KEY" {
 		t.Fatalf("expected primary env precedence, got src=%q", src)
+	}
+}
+
+func TestKeychainNegativeCacheExpiresAndSuccessIsCachedForLife(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("keychain lookup is darwin-only")
+	}
+	t.Setenv("NIGHTJAR_DISABLE_KEYCHAIN", "")
+	ResetKeychainCache()
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	calls := 0
+	var gotBinary string
+	origNow, origExec := keychainNow, keychainExec
+	keychainNow = func() time.Time { return now }
+	keychainExec = func(_ context.Context, binary string, _ ...string) ([]byte, error) {
+		calls++
+		gotBinary = binary
+		if calls == 1 {
+			return nil, errors.New("keychain locked")
+		}
+		return []byte("pplx-from-keychain\n"), nil
+	}
+	t.Cleanup(func() { keychainNow, keychainExec = origNow, origExec; ResetKeychainCache() })
+
+	if k := readMacOSKeychainKey(); k != "" || calls != 1 {
+		t.Fatalf("locked keychain: k=%q calls=%d", k, calls)
+	}
+	now = now.Add(30 * time.Second)
+	if k := readMacOSKeychainKey(); k != "" || calls != 1 {
+		t.Fatalf("within negative TTL must not re-exec: k=%q calls=%d", k, calls)
+	}
+	now = now.Add(31 * time.Second) // 61s after miss
+	if k := readMacOSKeychainKey(); k != "pplx-from-keychain" || calls != 2 {
+		t.Fatalf("after negative TTL must re-exec: k=%q calls=%d", k, calls)
+	}
+	now = now.Add(time.Hour)
+	if k := readMacOSKeychainKey(); k != "pplx-from-keychain" || calls != 2 {
+		t.Fatalf("successful key must be cached for process life: k=%q calls=%d", k, calls)
+	}
+	if _, err := filepath.Abs(gotBinary); err != nil || (gotBinary != "security" && !filepath.IsAbs(gotBinary)) {
+		t.Fatalf("unexpected security binary %q", gotBinary)
+	}
+	// On a normal macOS host the absolute system path must be preferred.
+	if _, err := os.Stat("/usr/bin/security"); err == nil && gotBinary != "/usr/bin/security" {
+		t.Fatalf("expected /usr/bin/security when present, got %q", gotBinary)
 	}
 }

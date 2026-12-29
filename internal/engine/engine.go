@@ -40,6 +40,14 @@ type Config struct {
 	TriageCooldown   time.Duration
 	MaxTriageWorkers int
 	Now              func() time.Time
+	// RebuildClients, when set, is called by Watch (at most once per 60s)
+	// while Decider or AgentAPI is nil, e.g. to pick up an API key that
+	// appears after startup. Returned non-nil clients replace only the
+	// clients that are still nil; non-nil clients are never rebuilt.
+	RebuildClients func() (decider.Client, *agentapi.Client)
+	// Logf, when set, receives one-line lifecycle notices (e.g. a client
+	// transitioning nil -> built). Defaults to fmt.Printf when nil.
+	Logf func(format string, args ...any)
 }
 
 // RunStats reports outcomes from one PollAndEvaluate pass.
@@ -155,20 +163,68 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	// Run immediately once on startup.
-	st, err := p.PollOnce(ctx)
-	if onCycle != nil {
-		onCycle(st, err)
+	// Monotonic wall-clock bookkeeping (time.Now, not p.now which may be a
+	// fake/UTC clock): lastPoll for post-wake detection, lastRebuild to
+	// throttle nil-client rebuild attempts to at most once per 60s. Seeded
+	// at Watch entry because the caller just attempted an initial build.
+	lastPoll := time.Now()
+	lastRebuild := lastPoll
+
+	maybeRebuildClients := func(now time.Time) {
+		if p.cfg.RebuildClients == nil || (p.cfg.Decider != nil && p.cfg.AgentAPI != nil) {
+			return
+		}
+		if now.Sub(lastRebuild) < 60*time.Second {
+			return
+		}
+		lastRebuild = now
+		dec, agent := p.cfg.RebuildClients()
+		var built []string
+		if p.cfg.Decider == nil && dec != nil {
+			p.cfg.Decider = dec
+			built = append(built, "decider")
+		}
+		if p.cfg.AgentAPI == nil && agent != nil {
+			p.cfg.AgentAPI = agent
+			built = append(built, "agent_api")
+		}
+		if len(built) > 0 {
+			msg := "engine: client(s) built after startup (key now available): " + strings.Join(built, ", ")
+			if p.cfg.Logf != nil {
+				p.cfg.Logf("%s", msg)
+			} else {
+				fmt.Printf("%s\n", msg)
+			}
+		}
 	}
+
+	poll := func() {
+		maybeRebuildClients(time.Now())
+		st, err := p.PollOnce(ctx)
+		lastPoll = time.Now()
+		if onCycle != nil {
+			onCycle(st, err)
+		}
+	}
+
+	// Run immediately once on startup.
+	poll()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			st, err := p.PollOnce(ctx)
-			if onCycle != nil {
-				onCycle(st, err)
+			// Post-wake grace: a >30s gap since the last poll means the
+			// machine likely slept; wait 5s once for networking to come
+			// back before polling. Normal ticks are unaffected.
+			if gap := time.Since(lastPoll); gap > 30*time.Second {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+				}
 			}
+			poll()
 		}
 	}
 }

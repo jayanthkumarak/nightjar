@@ -41,10 +41,19 @@ const (
 // ErrMissingAPIKey indicates neither PERPLEXITY_API_KEY, PPLX_API_KEY, nor macOS Keychain has a key.
 var ErrMissingAPIKey = errors.New("Perplexity API key is not configured; save it to macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY")
 
+// keychainNegativeTTL bounds how long an empty/miss keychain result is
+// cached. A locked keychain or not-yet-created item must not disable key
+// resolution for the life of the process (e.g. in the long-running watcher,
+// where the user may unlock/create the item without restarting).
+const keychainNegativeTTL = 60 * time.Second
+
 var (
 	keychainMu      sync.Mutex
 	keychainChecked bool
 	keychainCached  string
+	// keychainEmptyAt is when the last empty/miss result was recorded;
+	// it is only meaningful when keychainChecked && keychainCached == "".
+	keychainEmptyAt time.Time
 )
 
 // ResetKeychainCache clears the in-process macOS Keychain lookup cache (primarily for tests).
@@ -52,7 +61,17 @@ func ResetKeychainCache() {
 	keychainMu.Lock()
 	keychainChecked = false
 	keychainCached = ""
+	keychainEmptyAt = time.Time{}
 	keychainMu.Unlock()
+}
+
+// securityBinary returns the absolute system path when present so a
+// trojaned/missing PATH entry cannot redirect the credential lookup.
+func securityBinary() string {
+	if _, err := os.Stat("/usr/bin/security"); err == nil {
+		return "/usr/bin/security"
+	}
+	return "security"
 }
 
 // APIError wraps a non-200 HTTP response from POST /v1/agent without ever
@@ -109,9 +128,15 @@ func readMacOSKeychainKey() string {
 	keychainMu.Lock()
 	defer keychainMu.Unlock()
 	if keychainChecked {
-		return keychainCached
+		if keychainCached != "" {
+			// Successful key: cached for process life.
+			return keychainCached
+		}
+		if keychainNow().Sub(keychainEmptyAt) < keychainNegativeTTL {
+			// Empty/miss: cached only briefly, then re-attempted.
+			return ""
+		}
 	}
-	keychainChecked = true
 
 	account := strings.TrimSpace(os.Getenv("USER"))
 	if account == "" {
@@ -123,13 +148,21 @@ func readMacOSKeychainKey() string {
 	if account != "" {
 		args = []string{"find-generic-password", "-a", account, "-s", KeychainService, "-w"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "security", args...).Output()
+	out, err := keychainExec(ctx, securityBinary(), args...)
+	keychainChecked = true
 	if err != nil {
+		keychainCached = ""
+		keychainEmptyAt = keychainNow()
 		return ""
 	}
 	keychainCached = strings.TrimSpace(string(out))
+	if keychainCached == "" {
+		keychainEmptyAt = keychainNow()
+	} else {
+		keychainEmptyAt = time.Time{}
+	}
 	return keychainCached
 }
 

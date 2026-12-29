@@ -5,13 +5,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+)
+
+// ErrTriageUnavailable is returned (wrapped) when triage cannot run because
+// the concurrency semaphore or the daily exec cap is exhausted. Existing
+// callers already treat any RunL2/RunL3 error as triage-unavailable.
+var ErrTriageUnavailable = errors.New("triage unavailable")
+
+// Defaults applied when the corresponding MuseConfig field is zero.
+const (
+	DefaultMaxConcurrentExecs = 2
+	DefaultMaxExecsPerDay     = 200
 )
 
 // MuseConfig configures the headless Muse Code L2/L3 triage runner.
@@ -23,16 +36,16 @@ type MuseConfig struct {
 	TimeoutL3  time.Duration
 	MaxStepsL2 int
 	MaxStepsL3 int
+	// MaxConcurrentExecs bounds simultaneous `muse exec` processes from
+	// one runner. Zero means DefaultMaxConcurrentExecs (2).
+	MaxConcurrentExecs int
+	// MaxExecsPerDay bounds `muse exec` processes started per local
+	// calendar day (process-local counter, resets at local midnight).
+	// Zero means DefaultMaxExecsPerDay (200).
+	MaxExecsPerDay int
 }
 
-// MuseRunner runs sandboxed, tool-disabled, no-session-log `muse exec` calls
-// for L2 (Muse Ember 1.1) and L3 (Muse Wonder 1.0).
-type MuseRunner struct {
-	cfg MuseConfig
-}
-
-// NewMuseRunner builds a MuseRunner with safe hardened defaults.
-func NewMuseRunner(cfg MuseConfig) *MuseRunner {
+func normalizeMuseConfig(cfg MuseConfig) MuseConfig {
 	if cfg.Binary == "" {
 		cfg.Binary = "muse"
 	}
@@ -54,7 +67,69 @@ func NewMuseRunner(cfg MuseConfig) *MuseRunner {
 	if cfg.MaxStepsL3 <= 0 {
 		cfg.MaxStepsL3 = 10
 	}
-	return &MuseRunner{cfg: cfg}
+	if cfg.MaxConcurrentExecs <= 0 {
+		cfg.MaxConcurrentExecs = DefaultMaxConcurrentExecs
+	}
+	if cfg.MaxExecsPerDay <= 0 {
+		cfg.MaxExecsPerDay = DefaultMaxExecsPerDay
+	}
+	return cfg
+}
+
+// MuseRunner runs sandboxed, tool-disabled, no-session-log `muse exec` calls
+// for L2 (Muse Ember 1.1) and L3 (Muse Wonder 1.0).
+//
+// The zero value is usable: safe defaults (binary, models, timeouts, steps,
+// concurrency and daily caps) are applied lazily on first use.
+type MuseRunner struct {
+	cfg MuseConfig
+
+	mu         sync.Mutex
+	sem        chan struct{}
+	semCap     int
+	execDay    time.Time // local-midnight start of the counted day
+	execsToday int
+}
+
+// NewMuseRunner builds a MuseRunner with safe hardened defaults.
+func NewMuseRunner(cfg MuseConfig) *MuseRunner {
+	return &MuseRunner{cfg: normalizeMuseConfig(cfg)}
+}
+
+// config returns the effective config with all zero fields defaulted.
+func (m *MuseRunner) config() MuseConfig {
+	return normalizeMuseConfig(m.cfg)
+}
+
+// acquireExec non-blockingly takes a concurrency slot and charges the daily
+// cap. Excess calls fail fast with ErrTriageUnavailable (no queueing).
+// The returned release func must be called when the exec finishes.
+func (m *MuseRunner) acquireExec() (func(), error) {
+	cfg := m.config()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sem == nil || (m.semCap != cfg.MaxConcurrentExecs && len(m.sem) == 0) {
+		m.sem = make(chan struct{}, cfg.MaxConcurrentExecs)
+		m.semCap = cfg.MaxConcurrentExecs
+	}
+	now := time.Now()
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if !m.execDay.Equal(day) {
+		m.execDay = day
+		m.execsToday = 0
+	}
+	if m.execsToday >= cfg.MaxExecsPerDay {
+		return nil, fmt.Errorf("%w: daily muse exec cap of %d reached", ErrTriageUnavailable, cfg.MaxExecsPerDay)
+	}
+	select {
+	case m.sem <- struct{}{}:
+		m.execsToday++
+		sem := m.sem
+		var once sync.Once
+		return func() { once.Do(func() { <-sem }) }, nil
+	default:
+		return nil, fmt.Errorf("%w: max concurrent muse execs (%d) reached", ErrTriageUnavailable, cfg.MaxConcurrentExecs)
+	}
 }
 
 // BuildMuseArgs constructs the hardened CLI argument vector for L2 `muse exec`.
@@ -121,11 +196,13 @@ func BuildMuseL3CaseArgs(model, reasoningEffort, caseDir, schemaPath, promptPath
 }
 
 func (m *MuseRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
-	return m.runL2(ctx, pkt, m.cfg.L2Model, "low", m.cfg.TimeoutL2, m.cfg.MaxStepsL2)
+	cfg := m.config()
+	return m.runL2(ctx, pkt, cfg.L2Model, "low", cfg.TimeoutL2, cfg.MaxStepsL2)
 }
 
 func (m *MuseRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, escalationReason string) (Report, error) {
-	return m.runL3Case(ctx, pkt, m.cfg.L3Model, "high", m.cfg.TimeoutL3, m.cfg.MaxStepsL3, l2, escalationReason)
+	cfg := m.config()
+	return m.runL3Case(ctx, pkt, cfg.L3Model, "high", cfg.TimeoutL3, cfg.MaxStepsL3, l2, escalationReason)
 }
 
 func (m *MuseRunner) runL2(ctx context.Context, pkt Packet, model, effort string, timeout time.Duration, maxSteps int) (Report, error) {
@@ -182,10 +259,19 @@ func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort st
 }
 
 func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, args []string, timeout time.Duration) (Report, error) {
+	release, err := m.acquireExec()
+	if err != nil {
+		return Report{}, err
+	}
+	defer release()
+
+	if timeout <= 0 {
+		timeout = m.config().TimeoutL2
+	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, m.cfg.Binary, args...)
+	cmd := exec.CommandContext(runCtx, m.config().Binary, args...)
 	cmd.Dir = workDir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

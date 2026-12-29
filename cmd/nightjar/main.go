@@ -203,6 +203,30 @@ func splitCSV(v string) []string {
 	return out
 }
 
+// acquireSingleInstanceLock takes a non-blocking exclusive flock on
+// <dbDir>/nightjar.lock so only one `watch`/`up` process runs per database
+// directory. The returned file must be kept open for the process lifetime;
+// closing it (process exit or the deferred close) releases the lock.
+func acquireSingleInstanceLock(dbPath string) (*os.File, error) {
+	if dbPath == "" || dbPath == ":memory:" {
+		return nil, nil
+	}
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create db directory %s for lock: %w", dir, err)
+	}
+	lockPath := filepath.Join(dir, "nightjar.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open single-instance lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another nightjar watch instance is already running (lock held: %s): %w", lockPath, err)
+	}
+	return f, nil
+}
+
 func cmdWatch(args []string) error {
 	defFile, defDB, defJSONL := defaultPaths()
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
@@ -242,6 +266,14 @@ func cmdWatch(args []string) error {
 	parsedUpdInterval, err := updater.ParseInterval(*updateInterval)
 	if err != nil {
 		return err
+	}
+
+	lockFile, err := acquireSingleInstanceLock(*dbPath)
+	if err != nil {
+		return err // main() prints it to stderr and exits 1
+	}
+	if lockFile != nil {
+		defer lockFile.Close() // releases the flock; held for process lifetime
 	}
 
 	st, err := store.OpenSQLite(*dbPath)
@@ -295,6 +327,12 @@ func cmdWatch(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Derived cancellable context: a fatal cockpit startup fault cancels the
+	// whole run so cmdWatch returns the cockpit error and exits non-zero
+	// (launchd KeepAlive can then restart us) instead of running headless.
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	cockpitErrCh := make(chan error, 1)
 
 	var onHooksRefreshed func() error
 	if tm != nil {
@@ -335,6 +373,8 @@ func cmdWatch(args []string) error {
 		go func() {
 			if err := ck.ListenAndServe(ctx, *cockpitAddr); err != nil {
 				fmt.Fprintf(os.Stderr, "cockpit server error: %v\n", err)
+				cockpitErrCh <- err
+				cancelRun()
 			}
 		}()
 		fmt.Printf("nightjar cockpit listening at http://%s\n", *cockpitAddr)
@@ -366,6 +406,24 @@ func cmdWatch(args []string) error {
 		IgnorePaths:      splitCSV(*ignoreCSV),
 		ScoreAllSessions: !*flaggedOnly,
 		TriageCooldown:   2 * time.Minute,
+		// Periodic nil-client rebuild (engine throttles to once/60s): picks
+		// up a Perplexity key added to env/keychain after startup without a
+		// restart (agentapi re-checks the keychain after its 60s negative TTL).
+		RebuildClients: func() (decider.Client, *agentapi.Client) {
+			key := agentapi.ResolveAPIKey()
+			u := *deciderURL
+			if u == "" && key != "" {
+				u = decider.DefaultBaseURL
+			}
+			var dc decider.Client
+			if httpDec := buildDeciderClient(st, u, key, *deciderModel, *webGround, *maxHr, *maxDay, *maxUSD); httpDec != nil {
+				dc = httpDec
+			}
+			return dc, buildAgentAPIClient(st, key, zdrMode)
+		},
+		Logf: func(format string, a ...any) {
+			fmt.Printf("[%s] "+format+"\n", append([]any{time.Now().Format(time.Kitchen)}, a...)...)
+		},
 	})
 	if err != nil {
 		return err
@@ -384,6 +442,15 @@ func cmdWatch(args []string) error {
 				rs.AlertsEmitted, rs.Disagreements, rs.TamperDetected)
 		}
 	})
+	// A cockpit fault cancels the run context; surface it as fatal (non-zero
+	// exit) rather than treating it as a clean signal-driven shutdown. The
+	// goroutine sends on the buffered channel before cancelling, so the error
+	// is already available here.
+	select {
+	case cockErr := <-cockpitErrCh:
+		return fmt.Errorf("cockpit server: %w", cockErr)
+	default:
+	}
 	if err == context.Canceled {
 		return nil
 	}
@@ -1277,7 +1344,11 @@ func openLocalURL(u string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", u)
+		openBin := "open"
+		if _, err := os.Stat("/usr/bin/open"); err == nil {
+			openBin = "/usr/bin/open"
+		}
+		cmd = exec.Command(openBin, u)
 	case "linux":
 		cmd = exec.Command("xdg-open", u)
 	default:
