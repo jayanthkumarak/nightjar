@@ -108,7 +108,7 @@ type execCounterGetter interface {
 type MuseRunner struct {
 	cfg MuseConfig
 
-	mu         sync.Mutex
+	mu          sync.Mutex
 	activeTotal int // in-flight execs across L2+L3
 	activeL2    int // in-flight L2 execs (subset of activeTotal)
 	execStore   ExecCounterStore
