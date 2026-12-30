@@ -26,7 +26,25 @@ var ErrTriageUnavailable = errors.New("triage unavailable")
 const (
 	DefaultMaxConcurrentExecs = 2
 	DefaultMaxExecsPerDay     = 200
+	// DailyExecSoftCapReserve is held back from non-critical packets so
+	// critical-floor escalations always have daily-cap headroom.
+	DailyExecSoftCapReserve = 20
 )
+
+// isCriticalFloor reports whether pkt's mechanical severity floor is critical.
+func isCriticalFloor(pkt Packet) bool {
+	return strings.EqualFold(pkt.Decision.SeverityFloor, "critical")
+}
+
+// dailyCapLimit returns the effective daily limit for a packet: critical
+// packets may use the full cap; others stop DailyExecSoftCapReserve short
+// (only when the cap exceeds the reserve, so small test caps are unaffected).
+func dailyCapLimit(capPerDay int, critical bool) int {
+	if critical || capPerDay <= DailyExecSoftCapReserve {
+		return capPerDay
+	}
+	return capPerDay - DailyExecSoftCapReserve
+}
 
 // MuseConfig configures the headless Muse Code L2/L3 triage runner.
 type MuseConfig struct {
@@ -169,7 +187,7 @@ func (m *MuseRunner) logExhaustedLocked(reason string) {
 //   - L2 admits iff activeTotal < cap AND activeL2 < l2Limit, where
 //     l2Limit = cap-1 when cap >= 2 (reserving >= 1 slot for L3) and
 //     l2Limit = 1 when cap == 1 (L2 may use the only slot).
-func (m *MuseRunner) acquireExec(tier string) (func(), error) {
+func (m *MuseRunner) acquireExec(tier string, critical bool) (func(), error) {
 	cfg := m.config()
 	isL3 := strings.EqualFold(tier, "L3")
 	m.mu.Lock()
@@ -190,8 +208,8 @@ func (m *MuseRunner) acquireExec(tier string) (func(), error) {
 			}
 		}
 	}
-	if m.execsToday >= cfg.MaxExecsPerDay {
-		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d cap=%d", tier, day, m.execsToday, cfg.MaxExecsPerDay)
+	if limit := dailyCapLimit(cfg.MaxExecsPerDay, critical); m.execsToday >= limit {
+		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d cap=%d limit=%d critical=%v", tier, day, m.execsToday, cfg.MaxExecsPerDay, limit, critical)
 		m.logExhaustedLocked(reason)
 		return nil, fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
 	}
@@ -342,7 +360,7 @@ func (m *MuseRunner) runL2(ctx context.Context, pkt Packet, model, effort string
 	}
 
 	args := BuildMuseArgs(model, effort, schemaPath, promptPath, maxSteps)
-	return m.execMuse(ctx, "L2", model, tmpDir, args, timeout)
+	return m.execMuse(ctx, "L2", model, tmpDir, args, timeout, pkt)
 }
 
 func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort string, timeout time.Duration, maxSteps int, l2 *Report, escalationReason string) (Report, error) {
@@ -375,11 +393,11 @@ func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort st
 	}
 
 	args := BuildMuseL3CaseArgs(model, effort, caseDir, schemaPath, promptPath, maxSteps)
-	return m.execMuse(ctx, "L3", model, caseDir, args, timeout)
+	return m.execMuse(ctx, "L3", model, caseDir, args, timeout, pkt)
 }
 
-func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, args []string, timeout time.Duration) (Report, error) {
-	release, err := m.acquireExec(tier)
+func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, args []string, timeout time.Duration, pkt Packet) (Report, error) {
+	release, err := m.acquireExec(tier, isCriticalFloor(pkt))
 	if err != nil {
 		return Report{}, err
 	}
@@ -423,13 +441,23 @@ func (m *MuseRunner) execMuse(ctx context.Context, tier, model, workDir string, 
 }
 
 // extractMuseJSONLFinalText extracts the final assistant text payload from
-// `muse exec --json` JSONL events (or falls back to raw stdout if plain JSON).
+// `muse exec --json` JSONL events (or falls back to a single plain JSON
+// object if stdout is not JSONL).
+//
+// Terminal-event parsing only: a line is a candidate only if the line
+// itself parses as a complete JSON object — lines merely containing JSON
+// text in prose are ignored, so embedded objects cannot hijack the
+// disposition. Candidates are (a) the LAST line that is itself a report
+// object containing triage_disposition, and (b) the text payload of a
+// terminal event (e.g. payload_type "run.terminal.completed" / payload
+// kind "run_terminal", or type "result") whose text strictly parses as a
+// single report object. The last candidate in stream order wins.
 func extractMuseJSONLFinalText(out []byte) string {
 	trimmed := bytes.TrimSpace(out)
 	if len(trimmed) == 0 {
 		return ""
 	}
-	var lastText string
+	var last string
 	sc := bufio.NewScanner(bytes.NewReader(trimmed))
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for sc.Scan() {
@@ -441,33 +469,107 @@ func extractMuseJSONLFinalText(out []byte) string {
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
 		}
-		// Direct report JSON object.
+		// (a) Direct report JSON object on this line itself.
 		if _, ok := ev["triage_disposition"]; ok {
-			return string(line)
+			last = string(line)
+			continue
 		}
-		// Muse Code 1.5+ emits {"payload_type":"run.terminal.completed","payload":{"text":"..."}}.
-		if payload, ok := ev["payload"].(map[string]any); ok {
-			for _, key := range []string{"text", "final_text", "content", "output"} {
-				if s, ok := payload[key].(string); ok && strings.Contains(s, "triage_disposition") {
-					lastText = s
+		// (b) Terminal event carrying the report as a text/object payload.
+		//     Non-terminal (streaming/lifecycle) text is ignored.
+		if !isTerminalMuseEvent(ev) {
+			continue
+		}
+		if cand, ok := terminalReportCandidate(ev); ok {
+			last = cand
+		}
+	}
+	if last != "" {
+		return last
+	}
+	// Fallback: stdout as a whole is a single (possibly pretty-printed)
+	// report object. Require a strict whole-object parse containing the
+	// disposition — never substring-scan prose for an embedded object.
+	var whole map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &whole); err == nil {
+		if _, ok := whole["triage_disposition"]; ok {
+			return string(trimmed)
+		}
+	}
+	return ""
+}
+
+// isTerminalMuseEvent reports whether ev is a final/terminal event:
+// payload_type "run.terminal.completed", payload kind "run_terminal" /
+// terminal "completed", or type "result".
+func isTerminalMuseEvent(ev map[string]any) bool {
+	for _, key := range []string{"payload_type", "type"} {
+		if s, ok := ev[key].(string); ok {
+			if s == "result" || strings.Contains(s, "terminal") {
+				return true
+			}
+		}
+	}
+	if payload, ok := ev["payload"].(map[string]any); ok {
+		if s, ok := payload["kind"].(string); ok && s == "run_terminal" {
+			return true
+		}
+		if s, ok := payload["terminal"].(string); ok && s == "completed" {
+			return true
+		}
+		if s, ok := payload["type"].(string); ok && (s == "result" || strings.Contains(s, "terminal")) {
+			return true
+		}
+	}
+	return false
+}
+
+// terminalReportCandidate extracts a strict report object from a terminal
+// event's text/result/message payloads, in payload-then-top-level order.
+func terminalReportCandidate(ev map[string]any) (string, bool) {
+	maps := []map[string]any{ev}
+	if payload, ok := ev["payload"].(map[string]any); ok {
+		maps = []map[string]any{payload, ev}
+	}
+	for _, m := range maps {
+		for _, key := range []string{"text", "final_text", "content", "output", "result"} {
+			switch v := m[key].(type) {
+			case string:
+				if cand, ok := strictReportObject(v); ok {
+					return cand, true
+				}
+			case map[string]any:
+				if _, has := v["triage_disposition"]; has {
+					if b, err := json.Marshal(v); err == nil {
+						return string(b), true
+					}
 				}
 			}
 		}
-		for _, key := range []string{"final_text", "text", "content", "output", "message"} {
-			if s, ok := ev[key].(string); ok && strings.Contains(s, "triage_disposition") {
-				lastText = s
-			}
-		}
-		if msg, ok := ev["message"].(map[string]any); ok {
-			if s, ok := msg["content"].(string); ok && strings.Contains(s, "triage_disposition") {
-				lastText = s
-			}
+	}
+	if msg, ok := ev["message"].(map[string]any); ok {
+		if s, ok := msg["content"].(string); ok {
+			return strictReportObject(s)
 		}
 	}
-	if lastText != "" {
-		return lastText
+	return "", false
+}
+
+// strictReportObject strictly extracts exactly one JSON object from s (via
+// extractJSONObject, rejecting trailing content) and reports whether it
+// contains triage_disposition.
+func strictReportObject(s string) (string, bool) {
+	obj, err := extractJSONObject(s)
+	if err != nil {
+		return "", false
 	}
-	return string(trimmed)
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(obj), &m); err != nil {
+		return "", false
+	}
+	if _, ok := m["triage_disposition"]; !ok {
+		return "", false
+	}
+	return obj, true
 }
 
 // OMPRunner is the Prong-2 fallback adapter invoking headless `omp` when Muse
@@ -522,11 +624,12 @@ func ompDailyCountLocked() int {
 // the daily cap is already reached. The cap is checked again after the
 // slot is acquired (callers may have blocked on the semaphore while the
 // count reached the cap); on cap error the slot is released.
-func acquireOMP(ctx context.Context) (func(), error) {
+func acquireOMP(ctx context.Context, critical bool) (func(), error) {
+	limit := dailyCapLimit(ompMaxPerDay, critical)
 	ompDaily.mu.Lock()
 	n := ompDailyCountLocked()
 	ompDaily.mu.Unlock()
-	if n >= ompMaxPerDay {
+	if n >= limit {
 		return nil, fmt.Errorf("omp daily triage cap reached")
 	}
 	select {
@@ -537,7 +640,7 @@ func acquireOMP(ctx context.Context) (func(), error) {
 	ompDaily.mu.Lock()
 	n = ompDailyCountLocked()
 	ompDaily.mu.Unlock()
-	if n >= ompMaxPerDay {
+	if n >= limit {
 		<-ompSem
 		return nil, fmt.Errorf("omp daily triage cap reached")
 	}
@@ -548,10 +651,10 @@ func acquireOMP(ctx context.Context) (func(), error) {
 // chargeOMP atomically checks and increments the daily count under
 // ompDaily.mu. It reports false (without incrementing) when the cap has
 // already been reached, so concurrent starters cannot overshoot it.
-func chargeOMP() bool {
+func chargeOMP(critical bool) bool {
 	ompDaily.mu.Lock()
 	defer ompDaily.mu.Unlock()
-	if ompDailyCountLocked() >= ompMaxPerDay {
+	if ompDailyCountLocked() >= dailyCapLimit(ompMaxPerDay, critical) {
 		return false
 	}
 	ompDaily.count++
@@ -562,7 +665,7 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	if o == nil {
 		o = &OMPRunner{}
 	}
-	release, err := acquireOMP(ctx)
+	release, err := acquireOMP(ctx, isCriticalFloor(pkt))
 	if err != nil {
 		return Report{}, err
 	}
@@ -598,7 +701,7 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	// Charge the daily cap only now that the process has started;
 	// chargeOMP re-checks the cap under ompDaily.mu so concurrent
 	// starters cannot overshoot it. On rejection, stop the process.
-	if !chargeOMP() {
+	if !chargeOMP(isCriticalFloor(pkt)) {
 		cancel()
 		_ = cmd.Wait()
 		return Report{}, fmt.Errorf("omp daily triage cap reached")

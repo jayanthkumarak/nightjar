@@ -1,6 +1,7 @@
 package triage
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -61,5 +62,32 @@ func SanitizeReport(r Report) Report {
 		}
 	}
 	r.RecommendedActions = actions
+	r.Citations = sanitizeCitations(r.Citations)
 	return r
+}
+
+// maxCitations caps the number of citations kept on a report.
+const maxCitations = 20
+
+// sanitizeCitations keeps only https citations with a non-empty host, up to
+// maxCitations. All other entries (http, javascript:, non-URLs, hostless)
+// are dropped, never surfaced to consumers.
+func sanitizeCitations(in []Citation) []Citation {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]Citation, 0, len(in))
+	for _, c := range in {
+		if len(out) >= maxCitations {
+			break
+		}
+		raw := strings.TrimSpace(c.URL)
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			continue
+		}
+		c.URL = raw
+		out = append(out, c)
+	}
+	return out
 }

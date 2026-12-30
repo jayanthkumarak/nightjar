@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -296,7 +297,10 @@ func BuildL3CasePromptWithNonce(pkt Packet, l2 *Report, escalationReason string,
 // ParseStrictReport strictly parses raw LLM JSON (rejecting unknown keys),
 // validates enums and bounds, and runs SanitizeReport before returning.
 func ParseStrictReport(rawJSON string) (Report, error) {
-	trimmed := extractJSONObject(rawJSON)
+	trimmed, err := extractJSONObject(rawJSON)
+	if err != nil {
+		return Report{}, fmt.Errorf("triage output contained no valid JSON object: %w", err)
+	}
 	if trimmed == "" {
 		return Report{}, fmt.Errorf("triage output contained no JSON object")
 	}
@@ -319,10 +323,33 @@ func ParseStrictReport(rawJSON string) (Report, error) {
 	if r.Confidence < 0 || r.Confidence > 1 {
 		return Report{}, fmt.Errorf("triage confidence %v out of [0,1]", r.Confidence)
 	}
+	r.Headline = truncateRunes(r.Headline, 200)
+	r.Summary = truncateRunes(r.Summary, 4000)
+	r.Citations = sanitizeCitations(r.Citations)
 	return SanitizeReport(r), nil
 }
 
-func extractJSONObject(s string) string {
+// truncateRunes truncates s to at most maxRunes runes (rune-safe).
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// extractJSONObject extracts exactly one JSON object from s. It first tries
+// the whole (optionally fenced) trimmed string; otherwise it decodes the
+// single object starting at the first '{' via json.Decoder and requires
+// nothing but whitespace after it. Trailing prose/content is an error, so
+// an injected suffix cannot ride along with a smuggled object.
+func extractJSONObject(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "```") {
 		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
@@ -333,51 +360,149 @@ func extractJSONObject(s string) string {
 		}
 		s = strings.TrimSpace(s)
 	}
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
-		return ""
+	if s == "" {
+		return "", fmt.Errorf("empty input")
 	}
-	return s[start : end+1]
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &probe); err == nil {
+		return s, nil
+	}
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return "", fmt.Errorf("no JSON object found")
+	}
+	rest := s[start:]
+	dec := json.NewDecoder(strings.NewReader(rest))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return "", fmt.Errorf("invalid JSON object: %w", err)
+	}
+	if trailing := strings.TrimSpace(rest[dec.InputOffset():]); trailing != "" {
+		return "", fmt.Errorf("trailing content after JSON object: %q", trailing)
+	}
+	return string(raw), nil
 }
 
 // CooldownGuard prevents L2/L3 storms by enforcing per-session cooldowns and
 // bounded concurrency.
 type CooldownGuard struct {
-	mu       sync.Mutex
-	cooldown time.Duration
-	lastRun  map[string]time.Time
-	sem      chan struct{}
+	mu            sync.Mutex
+	cooldown      time.Duration
+	lastRun       map[string]time.Time
+	sem           chan struct{}
+	prioritySem   chan struct{}
+	reservedSlots int
 }
 
 // NewCooldownGuard creates a per-session cooldown + concurrency guard.
+// reservedSlots = max(1, maxConcurrent/2) priority slots sit alongside the
+// regular semaphore so priority (critical-floor) triage always has headroom
+// even when non-priority callers occupy every regular slot.
 func NewCooldownGuard(cooldown time.Duration, maxConcurrent int) *CooldownGuard {
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
 	}
+	reserved := maxConcurrent / 2
+	if reserved < 1 {
+		reserved = 1
+	}
 	return &CooldownGuard{
-		cooldown: cooldown,
-		lastRun:  make(map[string]time.Time),
-		sem:      make(chan struct{}, maxConcurrent),
+		cooldown:      cooldown,
+		lastRun:       make(map[string]time.Time),
+		sem:           make(chan struct{}, maxConcurrent),
+		prioritySem:   make(chan struct{}, reserved),
+		reservedSlots: reserved,
 	}
 }
 
-// Acquire returns (release, true) if sessionKey is allowed to run triage now.
+// Acquire is the non-priority path, kept for existing callers.
 func (g *CooldownGuard) Acquire(ctx context.Context, sessionKey string, now time.Time) (func(), bool) {
+	return g.AcquirePriority(ctx, sessionKey, now, false)
+}
+
+// AcquirePriority returns (release, true) if sessionKey is allowed to run
+// triage now. The per-session cooldown is checked first (fast reject, no
+// stamp) and stamped only AFTER a concurrency slot is held, so a queued or
+// cancelled acquire never burns the cooldown. Priority callers may take a
+// reserved slot (prioritySem) in addition to the regular semaphore;
+// non-priority callers use only the regular semaphore. Release returns the
+// slot to the channel it came from and does not clear the stamp.
+func (g *CooldownGuard) AcquirePriority(ctx context.Context, sessionKey string, now time.Time, priority bool) (func(), bool) {
 	if g == nil {
 		return func() {}, true
 	}
 	g.mu.Lock()
+	if g.lastRun == nil {
+		g.lastRun = make(map[string]time.Time)
+	}
+	if g.sem == nil {
+		g.sem = make(chan struct{}, 2)
+	}
+	if g.prioritySem == nil {
+		reserved := g.reservedSlots
+		if reserved < 1 {
+			reserved = 1
+		}
+		g.prioritySem = make(chan struct{}, reserved)
+	}
 	if last, ok := g.lastRun[sessionKey]; ok && g.cooldown > 0 && now.Sub(last) < g.cooldown {
 		g.mu.Unlock()
 		return nil, false
 	}
-	g.lastRun[sessionKey] = now
 	g.mu.Unlock()
 
+	slot, ok := g.acquireSlot(ctx, priority)
+	if !ok {
+		return nil, false
+	}
+	release := func() {}
+	var once sync.Once
+	release = func() { once.Do(func() { <-slot }) }
+
+	// Re-check under mu: another run may have stamped while we waited.
+	g.mu.Lock()
+	if last, stamped := g.lastRun[sessionKey]; stamped && g.cooldown > 0 && now.Sub(last) < g.cooldown {
+		g.mu.Unlock()
+		release()
+		return nil, false
+	}
+	g.lastRun[sessionKey] = now
+	g.mu.Unlock()
+	return release, true
+}
+
+// acquireSlot takes a slot from prioritySem (priority only, tried first) or
+// sem, blocking until ctx is done. It never stamps the cooldown.
+func (g *CooldownGuard) acquireSlot(ctx context.Context, priority bool) (chan struct{}, bool) {
+	if priority {
+		select {
+		case g.prioritySem <- struct{}{}:
+			return g.prioritySem, true
+		default:
+		}
+		select {
+		case g.sem <- struct{}{}:
+			return g.sem, true
+		default:
+		}
+		cases := []reflect.SelectCase{
+			{Dir: reflect.SelectSend, Chan: reflect.ValueOf(g.prioritySem), Send: reflect.ValueOf(struct{}{})},
+			{Dir: reflect.SelectSend, Chan: reflect.ValueOf(g.sem), Send: reflect.ValueOf(struct{}{})},
+			{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())},
+		}
+		chosen, _, _ := reflect.Select(cases)
+		switch chosen {
+		case 0:
+			return g.prioritySem, true
+		case 1:
+			return g.sem, true
+		default:
+			return nil, false
+		}
+	}
 	select {
 	case g.sem <- struct{}{}:
-		return func() { <-g.sem }, true
+		return g.sem, true
 	case <-ctx.Done():
 		return nil, false
 	}

@@ -51,6 +51,43 @@ func TestBatchExportRedactsSecretsAndRespectsZDR(t *testing.T) {
 	}
 }
 
+func TestExportRedactedNDJSONRefusesPreexistingFile(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "records.ndjson")
+	if err := os.WriteFile(src, []byte("{\"record_type\":\"event\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing destination file must be rejected, never truncated.
+	dst := filepath.Join(tmp, "redacted.ndjson")
+	sentinel := "pre-existing sentinel\n"
+	if err := os.WriteFile(dst, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ExportRedactedNDJSON(src, dst, nil); err == nil {
+		t.Fatal("expected error for pre-existing export destination")
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != sentinel {
+		t.Fatalf("pre-existing destination mutated: %q (err=%v)", string(got), err)
+	}
+
+	// Symlinked destination must be rejected and its target left unchanged.
+	victim := filepath.Join(tmp, "victim.ndjson")
+	if err := os.WriteFile(victim, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link.ndjson")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ExportRedactedNDJSON(src, link, nil); err == nil {
+		t.Fatal("expected error for symlinked export destination")
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != sentinel {
+		t.Fatalf("symlink target mutated: %q (err=%v)", string(got), err)
+	}
+}
+
 func TestRunDetectorTuneRedactsBeforeCompare(t *testing.T) {
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "records.ndjson")

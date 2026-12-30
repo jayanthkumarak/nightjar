@@ -660,7 +660,7 @@ func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.Ag
 	defer cancel()
 	ans, err := agentCli.AskWebGrounded(reqCtx, agentapi.AskOptions{
 		Question: q,
-		Effort:   "fast",
+		Effort:   "low",
 		Tools:    []agentapi.Tool{{Type: "web_search"}},
 	})
 	if err != nil || strings.TrimSpace(ans.Answer) == "" {

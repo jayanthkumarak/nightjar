@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
@@ -263,4 +265,132 @@ func TestGetSessionTreeEventsEmptyTreeAndChildQuery(t *testing.T) {
 	// Child-queried with empty tree: ancestor (parent) must stitch in.
 	evs, err = st.GetSessionTreeEvents(ctx, "", "dev1:ses_child")
 	assertBoth("child query", evs, err)
+}
+
+func TestAppendBatchTruncatesLongFields(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	batch := normalize.Batch{Events: []normalize.AgentEvent{{
+		DedupeKey: "dev1:event:big1", DeviceID: "dev1", SessionKey: "dev1:ses_big",
+		SessionID: "ses_big", TS: now, ReceivedAt: now, EventID: "big1", Agent: "codex",
+		Kind: "command.exec", Actor: "assistant",
+		Target:     strings.Repeat("t", 100*1024),
+		Text:       strings.Repeat("x", 100*1024),
+		ToolInput:  strings.Repeat("i", 100*1024),
+		ToolResult: strings.Repeat("r", 100*1024),
+	}}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	evs, err := st.GetSessionEvents(ctx, "dev1:ses_big")
+	if err != nil {
+		t.Fatalf("GetSessionEvents: %v", err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(evs))
+	}
+	for name, got := range map[string]string{
+		"ToolResult": evs[0].ToolResult, "ToolInput": evs[0].ToolInput,
+		"Text": evs[0].Text, "Target": evs[0].Target,
+	} {
+		if len(got) > 64*1024+3 {
+			t.Fatalf("%s len = %d, want <= %d", name, len(got), 64*1024+3)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("%s is not valid UTF-8 after truncation", name)
+		}
+	}
+}
+
+func TestUpsertAlertMergesAlertID(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	v1 := store.AlertRecord{
+		AlertID: "alert-1", SessionKey: "dev1:ses_alert", SessionTreeID: "tree1",
+		Agent: "codex", Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		Reason: "v1", HuntIDsJSON: "[]", DeciderJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, v1); err != nil {
+		t.Fatalf("UpsertAlert v1: %v", err)
+	}
+	v2 := v1
+	v2.AlertID = "alert-2"
+	v2.SessionTreeID = "tree2"
+	v2.Agent = "claude"
+	v2.Severity = "critical"
+	v2.Reason = "v2"
+	v2.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertAlert(ctx, v2); err != nil {
+		t.Fatalf("UpsertAlert v2: %v", err)
+	}
+	got, ok, err := st.GetAlertBySession(ctx, "dev1:ses_alert")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession: ok=%v err=%v", ok, err)
+	}
+	if got.AlertID != "alert-2" || got.Agent != "claude" || got.SessionTreeID != "tree2" {
+		t.Fatalf("alert identity not merged: %+v", got)
+	}
+	if _, ok, err := st.GetAlertByID(ctx, "alert-2"); err != nil || !ok {
+		t.Fatalf("GetAlertByID(alert-2): ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPruneOldEvents(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	old := now.Add(-100 * 24 * time.Hour)
+	batch := normalize.Batch{Events: []normalize.AgentEvent{
+		{
+			DedupeKey: "dev1:event:old1", DeviceID: "dev1", SessionKey: "dev1:ses_old",
+			SessionID: "ses_old", TS: old, ReceivedAt: old, EventID: "old1",
+			Agent: "codex", Kind: "file.read", Actor: "assistant", Target: "/tmp/old",
+		},
+		{
+			DedupeKey: "dev1:event:new1", DeviceID: "dev1", SessionKey: "dev1:ses_new",
+			SessionID: "ses_new", TS: now, ReceivedAt: now, EventID: "new1",
+			Agent: "codex", Kind: "file.read", Actor: "assistant", Target: "/tmp/new",
+		},
+	}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	n, err := st.PruneOldEvents(ctx, 90*24*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneOldEvents: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned = %d, want 1", n)
+	}
+	oldEvs, err := st.GetSessionEvents(ctx, "dev1:ses_old")
+	if err != nil {
+		t.Fatalf("GetSessionEvents old: %v", err)
+	}
+	if len(oldEvs) != 0 {
+		t.Fatalf("old events remain: %+v", oldEvs)
+	}
+	newEvs, err := st.GetSessionEvents(ctx, "dev1:ses_new")
+	if err != nil {
+		t.Fatalf("GetSessionEvents new: %v", err)
+	}
+	if len(newEvs) != 1 {
+		t.Fatalf("new events pruned unexpectedly: %+v", newEvs)
+	}
 }

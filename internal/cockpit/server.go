@@ -104,6 +104,7 @@ type Server struct {
 	ignore       []string
 	ignoreGen    uint64
 	surfaceCache map[string]sessionSurfaceSummary
+	deepTriageGuard *triage.CooldownGuard
 }
 
 // New creates a Cockpit Server.
@@ -144,8 +145,9 @@ func New(cfg Config) (*Server, error) {
 		mux:          http.NewServeMux(),
 		hub:          newSSEHub(),
 		csrfToken:    csrfToken,
-		ignore:       append([]string(nil), cfg.IgnorePaths...),
-		surfaceCache: make(map[string]sessionSurfaceSummary),
+		ignore:          append([]string(nil), cfg.IgnorePaths...),
+		surfaceCache:    make(map[string]sessionSurfaceSummary),
+		deepTriageGuard: triage.NewCooldownGuard(5*time.Minute, 2),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -806,6 +808,30 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "disposition must be confirmed_tp, false_positive, ignore_path, or escalate_l3")
 		return
 	}
+	// NJ-RT-19: a "." / "/" ignore path would substring-match (and blank)
+	// everything; require a specific directory/fragment before storing.
+	var cleanIgnorePath string
+	if body.Disposition == "ignore_path" {
+		raw := strings.TrimSpace(body.IgnorePath)
+		if raw == "" || raw == "." || raw == "./" || raw == "/" {
+			writeJSONError(w, http.StatusBadRequest, "ignore_path must be a specific directory or path fragment")
+			return
+		}
+		expanded := raw
+		if home := s.cfg.HomeDir; home != "" {
+			switch {
+			case expanded == "~":
+				expanded = home
+			case strings.HasPrefix(expanded, "~/"):
+				expanded = filepath.Join(home, expanded[2:])
+			}
+		}
+		cleanIgnorePath = filepath.Clean(expanded)
+		if cleanIgnorePath == "." || cleanIgnorePath == "/" {
+			writeJSONError(w, http.StatusBadRequest, "ignore_path must be a specific directory or path fragment")
+			return
+		}
+	}
 	if _, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -826,9 +852,9 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if body.Disposition == "ignore_path" && strings.TrimSpace(body.IgnorePath) != "" {
+	if body.Disposition == "ignore_path" && cleanIgnorePath != "" {
 		s.mu.Lock()
-		clean := filepath.Clean(strings.TrimSpace(body.IgnorePath))
+		clean := cleanIgnorePath
 		exists := false
 		for _, existing := range s.ignore {
 			if existing == clean {
@@ -1387,6 +1413,18 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// NJ-RT-21 (cockpit half): cooldown-limit deep-triage storms per session.
+	deepKey := rec.SessionKey
+	if deepKey == "" {
+		deepKey = alertID
+	}
+	release, acquired := s.deepTriageGuard.Acquire(r.Context(), deepKey, time.Now())
+	if !acquired {
+		writeJSONError(w, http.StatusTooManyRequests, "deep triage cooling down for this session")
+		return
+	}
+	defer release()
+
 	ctx := r.Context()
 	events, _ := s.cfg.Store.GetSessionTreeEvents(ctx, rec.SessionTreeID, rec.SessionKey)
 	signals, _ := s.cfg.Store.GetSessionSignals(ctx, rec.SessionKey)
@@ -1447,7 +1485,7 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 			qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			ans, werr := s.cfg.AgentAPI.AskWebGrounded(qCtx, agentapi.AskOptions{
 				Question: "Briefly verify the security reputation of these external URLs/domains observed in an AI coding-agent session (official vendor tooling vs known malicious/suspicious, plus any recent supply-chain advisories): " + strings.Join(indicators, ", "),
-				Effort:   "fast",
+				Effort:   "low",
 				Tools:    []agentapi.Tool{{Type: "web_search"}},
 			})
 			cancel()

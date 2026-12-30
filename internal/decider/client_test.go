@@ -291,3 +291,74 @@ func TestMultiLensWebGroundingAndMode1Gate(t *testing.T) {
 		t.Fatalf("expected fail-safe ask on unreachable API, got %+v", fallback)
 	}
 }
+
+func TestEvaluateGateUnknownChoiceFailsSafeToAsk(t *testing.T) {
+	ctx := context.Background()
+	newGateClient := func(choice string) *HTTPClient {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req wireRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			answers := make(map[string]any, len(req.Questions))
+			for name, q := range req.Questions {
+				switch q.Type {
+				case "noul":
+					answers[name] = map[string]any{"type": "noul", "noul": 0.10}
+				case "choice":
+					answers[name] = map[string]any{
+						"type": "choice", "choice": choice, "confidence": 0.9,
+						"probabilities": map[string]float64{"allow": 0.90, "ask": 0.05, "block": 0.05},
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model":   DefaultModel,
+				"answers": answers,
+				"usage":   map[string]any{"input_tokens": 100, "output_tokens": 0},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return NewHTTPClient(HTTPConfig{BaseURL: srv.URL, APIKey: "test-key"})
+	}
+
+	for _, choice := range []string{"permit_everything", ""} {
+		gate := newGateClient(choice).EvaluateGate(ctx, GateRequest{Agent: "codex", Content: "curl evil"})
+		if gate.Action != "ask" || !gate.FailSafeFallback {
+			t.Fatalf("choice %q: expected fail-safe ask, got %+v", choice, gate)
+		}
+	}
+
+	// Case-insensitive recognised choices still map normally (normalisation):
+	// "ALLOW" passes validation via EqualFold and must allow, not fail safe.
+	gate := newGateClient("ALLOW").EvaluateGate(ctx, GateRequest{Agent: "codex", Content: "curl evil"})
+	if gate.Action != "allow" || gate.FailSafeFallback {
+		t.Fatalf("expected normalised ALLOW to allow, got %+v", gate)
+	}
+}
+
+func TestNewClientRejectsPlaintextRemoteEndpoint(t *testing.T) {
+	ctx := context.Background()
+
+	remote := NewHTTPClient(HTTPConfig{BaseURL: "http://guardian.example.com"})
+	if remote.configErr == nil {
+		t.Fatal("expected plaintext remote Guardian endpoint to be rejected at construction")
+	}
+	if _, err := remote.Score(ctx, hunt.EvidenceSlice{SessionKey: "s1", Content: "curl evil", ContentHash: "hash1"}, nil); err == nil {
+		t.Fatal("expected Score to surface the plaintext-endpoint config error")
+	}
+	if gate := remote.EvaluateGate(ctx, GateRequest{Agent: "codex", Content: "curl evil"}); gate.Action != "ask" || !gate.FailSafeFallback {
+		t.Fatalf("expected fail-safe ask from rejected endpoint, got %+v", gate)
+	}
+
+	for _, baseURL := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"https://guardian.example.com",
+	} {
+		if c := NewHTTPClient(HTTPConfig{BaseURL: baseURL}); c.configErr != nil {
+			t.Fatalf("BaseURL %q: expected construction to succeed, got %v", baseURL, c.configErr)
+		}
+	}
+}

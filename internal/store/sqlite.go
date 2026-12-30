@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS events (
 	parent_session_id TEXT NOT NULL DEFAULT '',
 	run_id            TEXT NOT NULL DEFAULT '',
 	ts                TEXT NOT NULL,
+	ts_epoch          INTEGER NOT NULL DEFAULT 0,
 	received_at       TEXT NOT NULL,
 	event_id          TEXT NOT NULL,
 	agent             TEXT NOT NULL,
@@ -267,11 +269,66 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
 		}
 	}
+	if _, err := db.Exec("ALTER TABLE events ADD COLUMN ts_epoch INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite events migrate: %w", err)
+	}
+	// Best-effort backfill for rows predating ts_epoch.
+	_, _ = db.Exec(`UPDATE events SET ts_epoch = CAST(strftime('%s', ts) AS INTEGER)
+		WHERE ts_epoch = 0 AND strftime('%s', ts) IS NOT NULL`)
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_events_session_epoch ON events(session_key, ts_epoch)",
+		"CREATE INDEX IF NOT EXISTS idx_events_tree_epoch ON events(session_tree_id, ts_epoch)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite events index migrate: %w", err)
+		}
+	}
 	if err := chmodPrivateDBFiles(path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &SQLiteStore{db: db}, nil
+	st := &SQLiteStore{db: db}
+	// Opportunistic startup retention: prune events older than 90 days
+	// (best-effort; alerts are kept as an audit trail).
+	_, _ = st.PruneOldEvents(context.Background(), retentionMaxAge)
+	return st, nil
+}
+
+const maxEventFieldBytes = 64 * 1024
+
+const retentionMaxAge = 90 * 24 * time.Hour
+
+// truncateUTF8 caps s at maxBytes bytes without splitting a rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := s[:maxBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
+}
+
+// PruneOldEvents deletes events with ts_epoch older than now-maxAge, then
+// orphaned signals and sessions (scoring state lives on sessions) whose
+// session has no events left. Alerts are retained as an audit trail.
+func (s *SQLiteStore) PruneOldEvents(ctx context.Context, maxAge time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-maxAge).Unix()
+	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts_epoch > 0 AND ts_epoch < ?`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune old events: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM signals WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.session_key = signals.session_key)`); err != nil {
+		return n, fmt.Errorf("prune orphaned signals: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.session_key = sessions.session_key)`); err != nil {
+		return n, fmt.Errorf("prune orphaned sessions: %w", err)
+	}
+	return n, nil
 }
 
 // chmodPrivateDBFiles tightens the database file (and its -wal/-shm
@@ -333,11 +390,11 @@ func (s *SQLiteStore) AppendBatch(ctx context.Context, batch normalize.Batch) (A
 		evStmt, err := tx.PrepareContext(ctx, `
 			INSERT OR IGNORE INTO events (
 				dedupe_key, device_id, user_ref, session_key, session_id, session_tree_id,
-				parent_session_id, run_id, ts, received_at, event_id, agent, capture,
+				parent_session_id, run_id, ts, ts_epoch, received_at, event_id, agent, capture,
 				kind, actor, target, mcp_server, mcp_tool, decision, approval_status,
 				approval_actor, exit_code, model, model_provider, project_path, text,
 				tool_input, tool_result, numbat_rule_id, severity, expire_at
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 		if err != nil {
 			return res, fmt.Errorf("prepare event insert: %w", err)
 		}
@@ -361,10 +418,18 @@ func (s *SQLiteStore) AppendBatch(ctx context.Context, batch normalize.Batch) (A
 		defer sesStmt.Close()
 
 		for _, ev := range batch.Events {
+			ev.ToolInput = truncateUTF8(ev.ToolInput, maxEventFieldBytes)
+			ev.ToolResult = truncateUTF8(ev.ToolResult, maxEventFieldBytes)
+			ev.Text = truncateUTF8(ev.Text, maxEventFieldBytes)
+			ev.Target = truncateUTF8(ev.Target, maxEventFieldBytes)
 			ts := fmtTS(ev.TS)
+			var tsEpoch int64
+			if !ev.TS.IsZero() {
+				tsEpoch = ev.TS.Unix()
+			}
 			r, err := evStmt.ExecContext(ctx,
 				ev.DedupeKey, ev.DeviceID, ev.UserRef, ev.SessionKey, ev.SessionID, ev.SessionTreeID,
-				ev.ParentSessionID, ev.RunID, ts, fmtTS(ev.ReceivedAt), ev.EventID, ev.Agent, ev.Capture,
+				ev.ParentSessionID, ev.RunID, ts, tsEpoch, fmtTS(ev.ReceivedAt), ev.EventID, ev.Agent, ev.Capture,
 				ev.Kind, ev.Actor, ev.Target, ev.MCPServer, ev.MCPTool, ev.Decision, ev.ApprovalStatus,
 				ev.ApprovalActor, ev.ExitCode, ev.Model, ev.ModelProvider, ev.ProjectPath, ev.Text,
 				ev.ToolInput, ev.ToolResult, ev.NumbatRuleID, ev.Severity, fmtTS(ev.ExpireAt),
@@ -535,7 +600,7 @@ func scanEvent(sc scanner) (normalize.AgentEvent, error) {
 }
 
 func (s *SQLiteStore) GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+eventSelectCols+` FROM events WHERE session_key = ? ORDER BY ts ASC, rowid ASC`, sessionKey)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+eventSelectCols+` FROM events WHERE session_key = ? ORDER BY ts_epoch ASC, rowid ASC`, sessionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +640,7 @@ func (s *SQLiteStore) GetSessionTreeEvents(ctx context.Context, sessionTreeID, f
 		)
 		SELECT `+eventSelectCols+` FROM events
 		WHERE session_key IN (SELECT sk FROM tree)
-		ORDER BY ts ASC, rowid ASC`, fallbackSessionKey, sessionTreeID, sessionTreeID)
+		ORDER BY ts_epoch ASC, rowid ASC LIMIT 5000`, fallbackSessionKey, sessionTreeID, sessionTreeID)
 	if err != nil {
 		return nil, err
 	}
@@ -688,6 +753,9 @@ func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 			triage_disagreement, created_at, updated_at
 		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_key) DO UPDATE SET
+			alert_id            = COALESCE(NULLIF(excluded.alert_id, ''), alerts.alert_id),
+			session_tree_id     = COALESCE(NULLIF(excluded.session_tree_id, ''), alerts.session_tree_id),
+			agent               = COALESCE(NULLIF(excluded.agent, ''), alerts.agent),
 			verdict             = excluded.verdict,
 			severity            = excluded.severity,
 			severity_floor      = excluded.severity_floor,

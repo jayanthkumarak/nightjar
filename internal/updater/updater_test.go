@@ -527,3 +527,100 @@ func TestResolveTrustedCargoRejectsCWDShim(t *testing.T) {
 		t.Fatal("sibling prefix dir must not count as inside")
 	}
 }
+
+func TestWriteFileBytesDoesNotFollowPlantedSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink planting requires POSIX")
+	}
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("victim-original"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	dst := filepath.Join(dir, "dst")
+	if err := os.Symlink(victim, dst+".tmp"); err != nil {
+		t.Fatalf("plant dst.tmp symlink: %v", err)
+	}
+	if err := writeFileBytes(dst, []byte("fresh-data"), 0o644); err != nil {
+		t.Fatalf("writeFileBytes: %v", err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "victim-original" {
+		t.Fatalf("victim must be unchanged, got %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "fresh-data" {
+		t.Fatalf("dst must have new data, got %q err=%v", got, err)
+	}
+
+	// copyFileAtomic must likewise ignore a planted dst+".tmp" symlink.
+	victim2 := filepath.Join(dir, "victim2")
+	if err := os.WriteFile(victim2, []byte("victim2-original"), 0o644); err != nil {
+		t.Fatalf("write victim2: %v", err)
+	}
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, []byte("src-data"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	dst2 := filepath.Join(dir, "dst2")
+	if err := os.Symlink(victim2, dst2+".tmp"); err != nil {
+		t.Fatalf("plant dst2.tmp symlink: %v", err)
+	}
+	if err := copyFileAtomic(src, dst2, 0o644); err != nil {
+		t.Fatalf("copyFileAtomic: %v", err)
+	}
+	if got, err := os.ReadFile(victim2); err != nil || string(got) != "victim2-original" {
+		t.Fatalf("victim2 must be unchanged, got %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(dst2); err != nil || string(got) != "src-data" {
+		t.Fatalf("dst2 must have src data, got %q err=%v", got, err)
+	}
+}
+
+func TestDetectInstalledSkipsExecOutsideManagedDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX /bin/sh")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	fakeDir := t.TempDir()
+	marker := filepath.Join(fakeDir, "executed.marker")
+	binName := executableName(ToolNumbat, runtime.GOOS)
+	script := fmt.Sprintf("#!/bin/sh\n: > '%s'\necho \"numbat 1.2.3\"\n", marker)
+	fakeBin := filepath.Join(fakeDir, binName)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+	t.Setenv("PATH", fakeDir)
+
+	m := NewManager(Policy{})
+	p, ver := m.detectInstalled(context.Background(), ToolNumbat)
+	if p != fakeBin {
+		t.Fatalf("expected installed path %q, got %q", fakeBin, p)
+	}
+	if ver != "" {
+		t.Fatalf("unmanaged PATH binary must report empty version, got %q", ver)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unmanaged PATH binary must not be executed (marker stat err=%v)", err)
+	}
+
+	// The same binary under a managed dir (~/.local/bin) may be probed.
+	managedDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatalf("mkdir managed dir: %v", err)
+	}
+	managedBin := filepath.Join(managedDir, binName)
+	if err := os.WriteFile(managedBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write managed fake binary: %v", err)
+	}
+	t.Setenv("PATH", managedDir)
+	p, ver = m.detectInstalled(context.Background(), ToolNumbat)
+	if p != managedBin {
+		t.Fatalf("expected installed path %q, got %q", managedBin, p)
+	}
+	if ver != "v1.2.3" {
+		t.Fatalf("managed PATH binary version = %q, want v1.2.3", ver)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("managed PATH binary should have been executed: %v", err)
+	}
+}

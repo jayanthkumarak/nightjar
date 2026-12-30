@@ -204,7 +204,7 @@ func TestRetryAfter429And401NoSecretLeak(t *testing.T) {
 	defer srv.Close()
 
 	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "secret-api-key-value", MaxRetries: 2})
-	ans, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "fast"})
+	ans, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "low"})
 	if err != nil {
 		t.Fatalf("expected retry success, got %v", err)
 	}
@@ -220,7 +220,7 @@ func TestRetryAfter429And401NoSecretLeak(t *testing.T) {
 	defer authSrv.Close()
 
 	badCli := NewClient(Config{BaseURL: authSrv.URL, APIKey: "pplx-super-secret-xyz"})
-	_, err = badCli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "fast"})
+	_, err = badCli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "low"})
 	if err == nil {
 		t.Fatalf("expected 401 error")
 	}
@@ -324,5 +324,123 @@ func TestKeychainNegativeCacheExpiresAndSuccessIsCachedForLife(t *testing.T) {
 	// On a normal macOS host the absolute system path must be preferred.
 	if _, err := os.Stat("/usr/bin/security"); err == nil && gotBinary != "/usr/bin/security" {
 		t.Fatalf("expected /usr/bin/security when present, got %q", gotBinary)
+	}
+}
+
+func TestAskWebGroundedBudgetExceeded(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_budget","object":"response","model":"openai/gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "test-key", MaxRequestsPerDay: 1})
+	if _, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "first", Effort: "low"}); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	_, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "second different question", Effort: "low"})
+	if !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("transport calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestNewClientRejectsPlaintextNonLoopback(t *testing.T) {
+	for _, base := range []string{"http://api.example.com", "http://localhost.evil.com"} {
+		cli := NewClient(Config{BaseURL: base, APIKey: "test-key", AllowInsecureLocalhost: false})
+		if cli.IsDemo() {
+			t.Fatalf("%s: non-loopback host must not be demo/loopback", base)
+		}
+		_, err := cli.AskWebGrounded(context.Background(), AskOptions{Question: "hello", Effort: "low"})
+		if err == nil {
+			t.Fatalf("%s: expected plaintext rejection error", base)
+		}
+		if !strings.Contains(err.Error(), "plaintext") {
+			t.Fatalf("%s: expected plaintext error, got %v", base, err)
+		}
+	}
+	// Loopback plaintext is allowed to construct (local demo emulator).
+	cli := NewClient(Config{BaseURL: "http://127.0.0.1:9", APIKey: "test-key"})
+	if cli == nil || !cli.IsDemo() {
+		t.Fatalf("loopback http://127.0.0.1:9 must construct as demo/loopback, got %+v", cli)
+	}
+	// HTTPS to any host constructs; it is not demo mode.
+	if cli := NewClient(Config{BaseURL: "https://api.example.com", APIKey: "test-key"}); cli.IsDemo() {
+		t.Fatalf("https remote must not be demo mode")
+	}
+}
+
+func TestAskWebGroundedSingleflightConcurrent(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_shared","object":"response","model":"openai/gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"shared answer"}]}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "test-key"})
+	type result struct {
+		ans *WebAnswer
+		err error
+	}
+	results := make(chan result, 2)
+	opts := AskOptions{Question: "same question", Effort: "low"}
+	go func() {
+		ans, err := cli.AskWebGrounded(context.Background(), opts)
+		results <- result{ans, err}
+	}()
+	<-entered
+	go func() {
+		ans, err := cli.AskWebGrounded(context.Background(), opts)
+		results <- result{ans, err}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	for i := range 2 {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("call %d: %v", i, res.err)
+		}
+		if res.ans == nil || res.ans.Answer != "shared answer" {
+			t.Fatalf("call %d: unexpected answer %+v", i, res.ans)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("transport calls = %d, want 1 (singleflight leader only)", calls.Load())
+	}
+}
+
+func TestAskWebGroundedRejectsInvalidEffortAndModel(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_ok","object":"response","model":"openai/gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{BaseURL: srv.URL, APIKey: "test-key"})
+	for _, opts := range []AskOptions{
+		{Question: "q", Effort: "turbo"},
+		{Question: "q", Model: "https://evil.example/model"},
+		{Question: "q", Model: "white space"},
+	} {
+		if _, err := cli.AskWebGrounded(context.Background(), opts); err == nil {
+			t.Fatalf("expected validation error for opts %+v", opts)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("transport calls = %d, want 0 for invalid requests", calls.Load())
 	}
 }

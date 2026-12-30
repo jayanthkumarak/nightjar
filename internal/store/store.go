@@ -183,6 +183,10 @@ type Store interface {
 	ListSessions(ctx context.Context, limit int) ([]SessionRecord, error)
 	UpdateSessionScoring(ctx context.Context, sessionKey, scoredHash, verdict, severity, unscoredReason string) error
 
+	// PruneOldEvents deletes events older than maxAge and orphaned
+	// signals/sessions left with no events. Alerts are retained.
+	PruneOldEvents(ctx context.Context, maxAge time.Duration) (int64, error)
+
 	GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error)
 	GetSessionTreeEvents(ctx context.Context, sessionTreeID, fallbackSessionKey string) ([]normalize.AgentEvent, error)
 	GetSessionSignals(ctx context.Context, sessionKey string) ([]normalize.Signal, error)

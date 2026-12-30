@@ -200,7 +200,7 @@ func TestFullEndToEndDemoPipelineAndCockpitAPI(t *testing.T) {
 	prevID, _ := resMap["response_id"].(string)
 	follow := mustPostJSON(t, ts.URL+"/api/investigate", map[string]any{
 		"question":             "What OWASP Agentic Top 10 risk applies to MCP tool poisoning?",
-		"effort":               "fast",
+		"effort":               "low",
 		"previous_response_id": prevID,
 	})
 	followRes, _ := follow["result"].(map[string]any)

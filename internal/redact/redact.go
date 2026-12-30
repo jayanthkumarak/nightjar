@@ -106,7 +106,13 @@ func NewScrubber(ignorePaths []string) *Scrubber {
 		if p == "" {
 			continue
 		}
-		norm = append(norm, expandPath(p))
+		expanded := expandPath(p)
+		// NJ-RT-19: "." / "/" entries would match everything (substring
+		// hazard); ignore them entirely.
+		if expanded == "." || expanded == "/" || expanded == "" {
+			continue
+		}
+		norm = append(norm, expanded)
 	}
 	return &Scrubber{
 		ignorePaths: norm,
@@ -186,7 +192,14 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 		canon := canonicalPath(candidateExpanded)
 		lower := strings.ToLower(candidateExpanded)
 		for _, ig := range s.ignorePaths {
+			// NJ-RT-19 dot-guard: skip degenerate entries entirely.
+			if ig == "" || ig == "." || ig == "/" {
+				continue
+			}
 			igCanon := canonicalPath(ig)
+			if igCanon == "." || igCanon == "/" || igCanon == "" {
+				continue
+			}
 			if strings.EqualFold(exp, ig) || strings.EqualFold(canon, igCanon) {
 				return true
 			}

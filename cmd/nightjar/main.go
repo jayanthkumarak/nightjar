@@ -294,6 +294,29 @@ func wireTriageExecStore(runner triage.Runner, st store.Store) {
 	setter.SetExecStore(ecs)
 }
 
+// checkCockpitAddr gates non-loopback Cockpit binds (NJ-RT-26): the
+// Cockpit has no LAN auth, so binding a non-loopback host requires the
+// explicit --allow-non-loopback opt-in. Empty host (":7744"), localhost,
+// and loopback IPs are always fine; default behaviour is unchanged.
+func checkCockpitAddr(addr string, allowNonLoopback bool) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	if !allowNonLoopback {
+		return fmt.Errorf("refusing to bind non-loopback address %q without --allow-non-loopback (Cockpit has no LAN auth)", addr)
+	}
+	fmt.Fprintf(os.Stderr, "warning: binding Cockpit to non-loopback address %q without LAN auth (--allow-non-loopback)\n", addr)
+	return nil
+}
+
 // bindCockpitListener binds addr synchronously, retrying bind failures
 // (notably EADDRINUSE) with exponential backoff from 5s capped at 5m and
 // logging once per retry run. It never returns a bind error: the only
@@ -470,6 +493,8 @@ func cmdWatch(args []string) error {
 	validateSchema := fs.Bool("validate-schema", false, "Validate every line against vendored Numbat 0.5.0 schema")
 	enableCockpit := fs.Bool("cockpit", false, "Also serve the embedded loopback Cockpit UI + SSE API")
 	cockpitAddr := fs.String("cockpit-addr", "127.0.0.1:7744", "Loopback address for the embedded Cockpit server")
+	// NJ-RT-26: cmdUp forwards to cmdWatch, so this flag covers `nightjar up` too.
+	allowNonLoopbackWatch := fs.Bool("allow-non-loopback", false, "Allow binding Cockpit to a non-loopback address (no LAN auth; explicit opt-in)")
 	openBrowser := fs.Bool("open", false, "Automatically open the Cockpit URL in the default browser")
 	repoRoot := fs.String("repo", ".", "Repository root (for custom Numbat YAML rules & purple-team harness)")
 	autoUpdateMode := fs.String("auto-update", defaultAutoUpdateMode(), "Toolchain auto-update policy for Numbat+Gleaner: check | auto | off")
@@ -597,6 +622,9 @@ func cmdWatch(args []string) error {
 		}
 		ckServer = ck
 		sinks = append(sinks, ck.AlertSink())
+		if err := checkCockpitAddr(*cockpitAddr, *allowNonLoopbackWatch); err != nil {
+			return err
+		}
 		// Bind synchronously BEFORE the engine Watch starts, retrying a
 		// busy port with backoff instead of exiting, so a stale listener
 		// cannot kill the watcher; when the port frees we serve on the
@@ -1287,6 +1315,7 @@ func cmdCockpit(args []string) error {
 	fs := flag.NewFlagSet("cockpit", flag.ContinueOnError)
 	dbPath := fs.String("db", defDB, "SQLite WAL database path")
 	addr := fs.String("addr", "127.0.0.1:7744", "Loopback bind address")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "Allow binding Cockpit to a non-loopback address (no LAN auth; explicit opt-in)")
 	repo := fs.String("repo", ".", "Repository root")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated IgnorePaths")
 	noOpen := fs.Bool("no-open", false, "Do not open browser automatically")
@@ -1355,6 +1384,9 @@ func cmdCockpit(args []string) error {
 		ck.Broadcast("updates", rep)
 	})
 
+	if err := checkCockpitAddr(*addr, *allowNonLoopback); err != nil {
+		return err
+	}
 	url := "http://" + *addr
 	fmt.Printf("Nightjar Cockpit serving %s at %s\n", *dbPath, url)
 	if !*noOpen {

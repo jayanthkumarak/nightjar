@@ -624,3 +624,129 @@ func TestCockpitInvestigateRejectsMalformedJSON(t *testing.T) {
 		t.Fatalf("expected 400 on malformed investigate JSON, got %d: %s", resp.StatusCode, raw)
 	}
 }
+
+// NJ-RT-19: "." as an ignore_path must be rejected (it would otherwise
+// substring-match and blank everything); a specific path is accepted.
+func TestCockpitFeedbackRejectsDotIgnorePath(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_fb_dot",
+		SessionKey:    "ses_fb_dot",
+		SessionTreeID: "tree_fb_dot",
+		Agent:         "claude-code",
+		Verdict:       "suspicious",
+		Severity:      "high",
+		SeverityFloor: "high",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_fb_dot/feedback", "application/json", strings.NewReader(`{"disposition":"ignore_path","ignore_path":"."}`))
+	if err != nil {
+		t.Fatalf("POST feedback '.': %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ignore_path '.', got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/alerts/alt_fb_dot/feedback", "application/json", strings.NewReader(`{"disposition":"ignore_path","ignore_path":"/vault"}`))
+	if err != nil {
+		t.Fatalf("POST feedback '/vault': %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for ignore_path '/vault', got %d", resp.StatusCode)
+	}
+
+	mResp, err := http.Get(ts.URL + "/api/modes")
+	if err != nil {
+		t.Fatalf("GET /api/modes: %v", err)
+	}
+	defer mResp.Body.Close()
+	// /api/modes nests the live ignore list under privacy_and_budget.
+	var modes struct {
+		PrivacyAndBudget struct {
+			IgnorePaths []string `json:"ignore_paths"`
+		} `json:"privacy_and_budget"`
+	}
+	if err := json.NewDecoder(mResp.Body).Decode(&modes); err != nil {
+		t.Fatalf("decode modes: %v", err)
+	}
+	ignorePaths := modes.PrivacyAndBudget.IgnorePaths
+	foundVault := false
+	for _, p := range ignorePaths {
+		if p == "." {
+			t.Fatalf("ignore_paths must not contain '.', got %v", ignorePaths)
+		}
+		if p == "/vault" {
+			foundVault = true
+		}
+	}
+	if !foundVault {
+		t.Fatalf("expected '/vault' in ignore_paths, got %v", ignorePaths)
+	}
+}
+
+// NJ-RT-21 (cockpit half): a second rapid deep-triage on the same session
+// is cooldown-limited with 429.
+func TestCockpitDeepTriageCooldown(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_deep_cd",
+		SessionKey:    "ses_deep_cd",
+		SessionTreeID: "tree_deep_cd",
+		Agent:         "claude-code",
+		Verdict:       "confirmed_malicious",
+		Severity:      "critical",
+		SeverityFloor: "critical",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{Store: st, Triage: &stubDeepRunner{}})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_deep_cd/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("first POST deep-triage: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first deep-triage, got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/alerts/alt_deep_cd/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("second POST deep-triage: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on second rapid deep-triage, got %d", resp.StatusCode)
+	}
+}

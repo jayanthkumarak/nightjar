@@ -12,12 +12,15 @@ package agentapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,6 +47,10 @@ const (
 
 // ErrMissingAPIKey indicates neither PERPLEXITY_API_KEY, PPLX_API_KEY, nor macOS Keychain has a key.
 var ErrMissingAPIKey = errors.New("Perplexity API key is not configured; save it to macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY")
+
+// ErrBudgetExceeded indicates the in-process Agent API spend/rate budget
+// (per-minute requests, per-day requests, or per-day USD estimate) is spent.
+var ErrBudgetExceeded = errors.New("agent api budget exceeded")
 
 // keychainNegativeTTL bounds how long an empty/miss keychain result is
 // cached. A locked keychain or not-yet-created item must not disable key
@@ -150,11 +157,12 @@ func readMacOSKeychainKey() string {
 		}
 	}
 
-	account := strings.TrimSpace(os.Getenv("USER"))
+	account := ""
+	if u, err := user.Current(); err == nil && u != nil {
+		account = strings.TrimSpace(u.Username)
+	}
 	if account == "" {
-		if u, err := user.Current(); err == nil && u != nil {
-			account = strings.TrimSpace(u.Username)
-		}
+		account = strings.TrimSpace(os.Getenv("USER"))
 	}
 	args := []string{"find-generic-password", "-s", KeychainService, "-w"}
 	if account != "" {
@@ -209,7 +217,7 @@ type JSONSchema struct {
 type Request struct {
 	Input              any             `json:"input"` // string or []InputMessage
 	Instructions       string          `json:"instructions,omitempty"`
-	Effort             string          `json:"effort,omitempty"` // fast | low | medium | high | xhigh | ultra
+	Effort             string          `json:"effort,omitempty"` // low | medium | high
 	Model              string          `json:"model,omitempty"`
 	Models             []string        `json:"models,omitempty"`
 	Tools              []Tool          `json:"tools,omitempty"`
@@ -417,6 +425,18 @@ type Config struct {
 	ZDRMode     bool // When true, omits store:true and previous_response_id per ZDR docs
 	MaxRetries  int
 	Now         func() time.Time
+	// AllowInsecureLocalhost is a test-only escape hatch permitting
+	// plaintext HTTP to non-loopback hosts. Production callers must leave
+	// it false: NewClient records a base-URL error and requests fail.
+	AllowInsecureLocalhost bool
+	// Spend budget ceilings. Values <= 0 fall back to NewClient defaults
+	// (12/min, 300/day, 2.00 USD/day, 0.01 USD/request estimate). The USD
+	// figure is an estimate only: the breaker is a spend ceiling, not
+	// billing truth (actual cost is reported by the API in Usage).
+	MaxRequestsPerMinute       int
+	MaxRequestsPerDay          int
+	MaxUSDPerDay               float64
+	EstimatedCostPerRequestUSD float64
 }
 
 // Client calls POST /v1/agent with redaction, Retry-After backoff, and cost logging.
@@ -431,6 +451,29 @@ type Client struct {
 	maxRetries  int
 	now         func() time.Time
 	demoMode    bool
+	baseErr     error
+
+	maxRequestsPerMinute       int
+	maxRequestsPerDay          int
+	maxUSDPerDay               float64
+	estimatedCostPerRequestUSD float64
+
+	mu           sync.Mutex
+	minuteWindow []time.Time
+	dayKey       string
+	dayCount     int
+	dayUSD       float64
+
+	flightMu sync.Mutex
+	flights  map[string]*flightCall
+}
+
+// flightCall is one in-flight AskWebGrounded execution shared by identical
+// concurrent callers (singleflight, in-flight duration only).
+type flightCall struct {
+	done   chan struct{}
+	answer *WebAnswer
+	err    error
 }
 
 // IsConfigured reports whether an API key is present on this client.
@@ -475,18 +518,183 @@ func NewClient(cfg Config) *Client {
 	if key == "" {
 		key = ResolveAPIKey()
 	}
-	return &Client{
-		baseURL:     base,
-		apiKey:      key,
-		httpClient:  hc,
-		store:       cfg.Store,
-		ignorePaths: append([]string(nil), cfg.IgnorePaths...),
-		scrubber:    redact.NewScrubber(cfg.IgnorePaths),
-		zdrMode:     cfg.ZDRMode,
-		maxRetries:  retries,
-		now:         nowFn,
-		demoMode:    strings.HasPrefix(base, "http://127.0.0.1") || strings.HasPrefix(base, "http://localhost"),
+	perMinute := cfg.MaxRequestsPerMinute
+	if perMinute <= 0 {
+		perMinute = 12
 	}
+	perDay := cfg.MaxRequestsPerDay
+	if perDay <= 0 {
+		perDay = 300
+	}
+	maxUSDPerDay := cfg.MaxUSDPerDay
+	if maxUSDPerDay <= 0 {
+		maxUSDPerDay = 2.00
+	}
+	estimatedCost := cfg.EstimatedCostPerRequestUSD
+	if estimatedCost <= 0 {
+		// Estimate only: the budget breaker is a spend ceiling, not billing truth.
+		estimatedCost = 0.01
+	}
+	demoMode, baseErr := validateBaseURL(base, cfg.AllowInsecureLocalhost)
+	return &Client{
+		baseURL:                    base,
+		apiKey:                     key,
+		httpClient:                 hc,
+		store:                      cfg.Store,
+		ignorePaths:                append([]string(nil), cfg.IgnorePaths...),
+		scrubber:                   redact.NewScrubber(cfg.IgnorePaths),
+		zdrMode:                    cfg.ZDRMode,
+		maxRetries:                 retries,
+		now:                        nowFn,
+		demoMode:                   demoMode,
+		baseErr:                    baseErr,
+		maxRequestsPerMinute:       perMinute,
+		maxRequestsPerDay:          perDay,
+		maxUSDPerDay:               maxUSDPerDay,
+		estimatedCostPerRequestUSD: estimatedCost,
+		flights:                    make(map[string]*flightCall),
+	}
+}
+
+// isLoopbackHost reports whether host is exactly "localhost" or a loopback
+// IP literal. Substring/prefix lookalikes (e.g. localhost.evil.com,
+// 127.0.0.1.evil.com) are NOT loopback.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// validateBaseURL parses base and rejects plaintext HTTP to non-loopback
+// hosts (unless the test-only allowInsecureLocalhost escape hatch is set).
+// It reports demoMode for plaintext loopback (local emulator) targets.
+func validateBaseURL(base string, allowInsecureLocalhost bool) (bool, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false, fmt.Errorf("agent api: invalid base URL: %w", err)
+	}
+	if u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false, fmt.Errorf("agent api: invalid base URL: must be http(s) with a host")
+	}
+	loopback := isLoopbackHost(u.Hostname())
+	if u.Scheme == "http" && !loopback && !allowInsecureLocalhost {
+		return false, fmt.Errorf("agent api: refusing plaintext HTTP to non-loopback host %q; use HTTPS or a loopback URL", u.Hostname())
+	}
+	return u.Scheme == "http" && loopback, nil
+}
+
+// validateModelEffort enforces the effort allowlist and rejects model
+// strings that look like URLs or contain whitespace. Empty effort is allowed.
+func validateModelEffort(effort, model string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "low", "medium", "high":
+	default:
+		return fmt.Errorf("agent api: invalid effort %q: must be low, medium, or high", effort)
+	}
+	m := strings.TrimSpace(model)
+	if strings.Contains(m, "://") || strings.ContainsAny(m, " \t\r\n\v\f") {
+		return fmt.Errorf("agent api: invalid model %q", model)
+	}
+	return nil
+}
+
+func (c *Client) budgetNow() time.Time {
+	if c != nil && c.now != nil {
+		return c.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// budgetLimits returns effective ceilings, applying NewClient defaults for
+// zero-value clients whose fields were never set.
+func (c *Client) budgetLimits() (perMinute int, perDay int, maxUSDPerDay float64, estimatedCostPerRequestUSD float64) {
+	perMinute, perDay, maxUSDPerDay, estimatedCostPerRequestUSD = 12, 300, 2.00, 0.01
+	if c == nil {
+		return perMinute, perDay, maxUSDPerDay, estimatedCostPerRequestUSD
+	}
+	if c.maxRequestsPerMinute > 0 {
+		perMinute = c.maxRequestsPerMinute
+	}
+	if c.maxRequestsPerDay > 0 {
+		perDay = c.maxRequestsPerDay
+	}
+	if c.maxUSDPerDay > 0 {
+		maxUSDPerDay = c.maxUSDPerDay
+	}
+	if c.estimatedCostPerRequestUSD > 0 {
+		estimatedCostPerRequestUSD = c.estimatedCostPerRequestUSD
+	}
+	return perMinute, perDay, maxUSDPerDay, estimatedCostPerRequestUSD
+}
+
+func (c *Client) rollDayLocked(now time.Time) {
+	today := now.Format("2006-01-02")
+	if c.dayKey != today {
+		c.dayKey = today
+		c.dayCount = 0
+		c.dayUSD = 0
+	}
+}
+
+func (c *Client) pruneMinuteWindowLocked(now time.Time) {
+	cutoff := now.Add(-time.Minute)
+	kept := c.minuteWindow[:0]
+	for _, t := range c.minuteWindow {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	c.minuteWindow = kept
+}
+
+// checkBudget prunes the per-minute window, rolls the UTC day, and fails
+// (wrapping ErrBudgetExceeded) when any ceiling is already spent.
+func (c *Client) checkBudget() error {
+	if c == nil {
+		return nil
+	}
+	perMinute, perDay, maxUSDPerDay, estimatedCost := c.budgetLimits()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.budgetNow()
+	c.pruneMinuteWindowLocked(now)
+	c.rollDayLocked(now)
+	if perMinute > 0 && len(c.minuteWindow) >= perMinute {
+		return fmt.Errorf("%w: agent api rate budget exceeded (per-minute)", ErrBudgetExceeded)
+	}
+	if perDay > 0 && c.dayCount >= perDay {
+		return fmt.Errorf("%w: agent api daily budget exceeded (requests)", ErrBudgetExceeded)
+	}
+	if maxUSDPerDay > 0 && c.dayUSD+estimatedCost > maxUSDPerDay {
+		return fmt.Errorf("%w: agent api daily budget exceeded (usd)", ErrBudgetExceeded)
+	}
+	return nil
+}
+
+// chargeBudget records one successful (HTTP 2xx) paid request against the
+// per-minute window and the estimated per-day USD spend.
+func (c *Client) chargeBudget() {
+	if c == nil {
+		return
+	}
+	_, _, _, estimatedCost := c.budgetLimits()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.budgetNow()
+	c.pruneMinuteWindowLocked(now)
+	c.rollDayLocked(now)
+	c.minuteWindow = append(c.minuteWindow, now)
+	c.dayCount++
+	c.dayUSD += estimatedCost
+}
+
+func flightKey(model, effort, question, prevID string) string {
+	sum := sha256.Sum256([]byte(model + "\x00" + effort + "\x00" + question + "\x00" + prevID))
+	return hex.EncodeToString(sum[:])
 }
 
 // HasAPIKey reports whether an API key is configured (or talking to local demo emulator).
@@ -501,6 +709,22 @@ func (c *Client) IsDemo() bool {
 
 // Create sends a raw POST /v1/agent request, honoring ZDR rules and Retry-After.
 func (c *Client) Create(ctx context.Context, req Request) (*Response, error) {
+	if c.baseErr != nil {
+		return nil, c.baseErr
+	}
+	if err := validateModelEffort(req.Effort, req.Model); err != nil {
+		return nil, err
+	}
+	for _, m := range req.Models {
+		if err := validateModelEffort("", m); err != nil {
+			return nil, err
+		}
+	}
+	req.Effort = strings.ToLower(strings.TrimSpace(req.Effort))
+	req.Model = strings.TrimSpace(req.Model)
+	if err := c.checkBudget(); err != nil {
+		return nil, err
+	}
 	if c.apiKey == "" && !c.demoMode {
 		return nil, ErrMissingAPIKey
 	}
@@ -563,6 +787,8 @@ func (c *Client) Create(ctx context.Context, req Request) (*Response, error) {
 		if resp.StatusCode != http.StatusOK {
 			return nil, parseAPIError(resp.StatusCode, raw, "")
 		}
+
+		c.chargeBudget()
 
 		var out Response
 		if err := json.Unmarshal(raw, &out); err != nil {
@@ -698,7 +924,56 @@ func (c *Client) ExtractExternalIndicators(events []normalize.AgentEvent, sliceC
 
 // AskWebGrounded scrubs secrets from the prompt in memory, calls POST /v1/agent
 // with web search enabled, and extracts the answer plus verified search_results URLs.
+// Identical concurrent calls (same model+effort+question+previous response
+// ID) are singleflighted: followers wait for and share the leader's result,
+// and the leader's HTTP call charges the budget exactly once. Sequential
+// calls are unaffected.
 func (c *Client) AskWebGrounded(ctx context.Context, opts AskOptions) (*WebAnswer, error) {
+	if err := validateModelEffort(opts.Effort, opts.Model); err != nil {
+		return nil, err
+	}
+	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
+	model := strings.TrimSpace(opts.Model)
+	if effort == "" && model == "" {
+		effort = DefaultEffort
+	}
+	key := flightKey(model, effort, strings.TrimSpace(opts.Question), strings.TrimSpace(opts.PreviousResponseID))
+
+	c.flightMu.Lock()
+	if c.flights == nil {
+		c.flights = make(map[string]*flightCall)
+	}
+	if call, ok := c.flights[key]; ok {
+		c.flightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.answer, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &flightCall{done: make(chan struct{})}
+	c.flights[key] = call
+	c.flightMu.Unlock()
+
+	answer, err := c.askWebGrounded(ctx, opts)
+
+	c.flightMu.Lock()
+	call.answer = answer
+	call.err = err
+	delete(c.flights, key)
+	close(call.done)
+	c.flightMu.Unlock()
+	return answer, err
+}
+
+func (c *Client) askWebGrounded(ctx context.Context, opts AskOptions) (*WebAnswer, error) {
+	if err := validateModelEffort(opts.Effort, opts.Model); err != nil {
+		return nil, err
+	}
+	if err := c.checkBudget(); err != nil {
+		return nil, err
+	}
 	sc := c.scrubberOrDefault()
 	cleanQ, _ := sc.Text(strings.TrimSpace(opts.Question))
 	if cleanQ == "" {
@@ -706,7 +981,7 @@ func (c *Client) AskWebGrounded(ctx context.Context, opts AskOptions) (*WebAnswe
 	}
 	cleanInstr, _ := sc.Text(opts.Instructions)
 
-	effort := strings.TrimSpace(opts.Effort)
+	effort := strings.ToLower(strings.TrimSpace(opts.Effort))
 	model := strings.TrimSpace(opts.Model)
 	if effort == "" && model == "" {
 		effort = DefaultEffort

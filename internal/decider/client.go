@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -155,6 +157,7 @@ type HTTPClient struct {
 	budget          BudgetPolicy
 	maxRetries      int
 	now             func() time.Time
+	configErr       error
 }
 
 // NewHTTPClient creates a Guardian Decider HTTP client.
@@ -178,6 +181,7 @@ func NewHTTPClient(cfg HTTPConfig) *HTTPClient {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
+	configErr := validateBaseURL(cfg.BaseURL)
 	return &HTTPClient{
 		baseURL:         cfg.BaseURL,
 		apiKey:          cfg.APIKey,
@@ -188,7 +192,39 @@ func NewHTTPClient(cfg HTTPConfig) *HTTPClient {
 		budget:          cfg.Budget,
 		maxRetries:      cfg.MaxRetries,
 		now:             cfg.Now,
+		configErr:       configErr,
 	}
+}
+
+// validateBaseURL rejects plaintext Guardian endpoints on non-loopback
+// hosts (NJ-RT-24): http is permitted only for localhost / loopback IPs,
+// mirroring the updater's parsed-hostname rule. NewHTTPClient returns only
+// *HTTPClient, so the error is stored on the client and surfaced by
+// Score/EvaluateGate (via scoreLens) instead of being sent anywhere.
+func validateBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("decider: invalid BaseURL %q: %w", raw, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("decider: BaseURL %q missing host", raw)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("decider: refusing non-HTTP(S) BaseURL scheme %q for host %s", u.Scheme, host)
+	}
+	if u.Scheme == "http" && !isLoopbackHost(host) {
+		return fmt.Errorf("decider: refusing plaintext Guardian endpoint %q: use https for non-loopback hosts", raw)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type wireState struct {
@@ -297,12 +333,22 @@ func (c *HTTPClient) EvaluateGate(ctx context.Context, req GateRequest) GateDeci
 	}
 
 	prob := resp.Noul("malicious_action")
-	choice := resp.ChoiceVal("gate_decision")
-	action := choice
+	normalized := strings.ToLower(strings.TrimSpace(resp.ChoiceVal("gate_decision")))
+	var action string
 	switch {
-	case prob >= 0.85 || choice == "block":
+	case prob >= 0.85 || normalized == "block":
 		action = "block"
-	case prob >= 0.45 || choice == "ask" || action == "":
+	case normalized != "allow" && normalized != "ask" && normalized != "escalate" && normalized != "review":
+		// NJ-RT-23: an unrecognised or empty Guardian choice must never
+		// fall through to allow; fail safe to ask.
+		return GateDecision{
+			Action:           "ask",
+			MaliciousProb:    prob,
+			Reason:           "guardian returned unrecognised choice; failing safe to ask",
+			FailSafeFallback: true,
+			Response:         resp,
+		}
+	case prob >= 0.45 || normalized == "ask" || normalized == "escalate" || normalized == "review":
 		action = "ask"
 	default:
 		action = "allow"
@@ -316,6 +362,9 @@ func (c *HTTPClient) EvaluateGate(ctx context.Context, req GateRequest) GateDeci
 }
 
 func (c *HTTPClient) scoreLens(ctx context.Context, content, contentHash string, images []string, lens Lens, mode string) (Response, error) {
+	if c.configErr != nil {
+		return Response{}, c.configErr
+	}
 	cacheHash := computeCacheKey(c.model, lensCacheTag(lens, mode), contentHash)
 
 	if c.store != nil {

@@ -683,6 +683,9 @@ func (m *Manager) applyGitHubRelease(ctx context.Context, st ToolStatus, targetD
 	res.VerifiedSHA256 = actualSHA
 
 	// 3. Extract ONLY the expected binary into a staging file inside targetDir.
+	// stagedPath is only the final rename target: writeLimitedFile creates its
+	// payload via os.CreateTemp (O_CREATE|O_EXCL) in targetDir and renames it
+	// here, so a pre-planted symlink at stagedPath is never followed.
 	binName := executableName(st.Tool, m.policy.GOOS)
 	stagedPath := filepath.Join(targetDir, fmt.Sprintf(".%s.new.%d.tmp", st.Tool, time.Now().UnixNano()))
 	defer os.Remove(stagedPath)
@@ -810,7 +813,7 @@ func (m *Manager) applyCargoPinnedCommit(ctx context.Context, st ToolStatus, tar
 
 	// Persist pinned commit sidecar so subsequent checks know exact commit installed.
 	sidecar := filepath.Join(filepath.Dir(destBin), ".gleaner.rev")
-	_ = os.WriteFile(sidecar, []byte(sha+"\n"), 0o600)
+	_ = writeFileBytes(sidecar, []byte(sha+"\n"), 0o600)
 
 	res.VerifiedSHA256 = sha
 	res.Message = fmt.Sprintf("installed gleaner pinned commit %s via cargo --locked", sha[:12])
@@ -944,12 +947,72 @@ func (m *Manager) detectInstalled(ctx context.Context, tool string) (string, str
 		return managed, parseVersionOutput(tool, out)
 	}
 
-	// 3. Fall back to system PATH.
+	// 3. Fall back to system PATH, but never execute an unmanaged PATH hit:
+	// a binary planted earlier on PATH would otherwise run with our privileges
+	// just by being probed. Report its path with an empty version instead.
 	if p, err := exec.LookPath(binName); err == nil {
+		if !isManagedBinPath(p, m.DefaultInstallDir()) {
+			return p, ""
+		}
 		out, _ := runVersionCheck(ctx, p)
 		return p, parseVersionOutput(tool, out)
 	}
 	return "", ""
+}
+
+// managedBinDirs lists directories whose binaries Nightjar may execute for
+// `--version` probing: the install dir (and its bin subdir), the user's
+// ~/.local/bin, and standard system install prefixes. Cleaned and deduped.
+func managedBinDirs(installDir string) []string {
+	candidates := []string{}
+	if installDir != "" {
+		candidates = append(candidates, installDir, filepath.Join(installDir, "bin"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin"))
+	}
+	candidates = append(candidates, "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin")
+
+	seen := make(map[string]bool, len(candidates))
+	out := candidates[:0]
+	for _, c := range candidates {
+		c = filepath.Clean(c)
+		if c == "." || c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+// isManagedBinPath reports whether path resolves (symlinks evaluated) into
+// one of managedBinDirs(installDir).
+func isManagedBinPath(p, installDir string) bool {
+	if p == "" {
+		return false
+	}
+	resolved := p
+	if abs, err := filepath.Abs(resolved); err == nil {
+		resolved = abs
+	}
+	if r, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = r
+	}
+	dir := filepath.Dir(resolved)
+	for _, md := range managedBinDirs(installDir) {
+		cand := md
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+		}
+		if r, err := filepath.EvalSymlinks(cand); err == nil {
+			cand = r
+		}
+		if dir == cand {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) detectInstalledCommit(ctx context.Context, tool, binPath string) string {
@@ -979,9 +1042,12 @@ func (m *Manager) resolveTargetDir(existingPath string) string {
 	if m.policy.InstallDir != "" {
 		return m.policy.InstallDir
 	}
-	if existingPath != "" {
+	// Adopt an existing binary's directory only when it is a managed dir:
+	// adopting an arbitrary PATH directory would let a planted binary steer
+	// installs (and later execution) into an attacker-chosen location.
+	if existingPath != "" && isManagedBinPath(existingPath, m.DefaultInstallDir()) {
 		dir := filepath.Dir(existingPath)
-		if isDirWritable(dir) {
+		if dir != "." && dir != "" && isDirWritable(dir) {
 			return dir
 		}
 	}
@@ -1348,26 +1414,80 @@ func sanitizeArchiveMember(name string) (string, error) {
 	return clean, nil
 }
 
-func writeLimitedFile(r io.Reader, outPath string, maxBytes int64) error {
-	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+// prepareRenameDest rejects a directory destination and removes a pre-planted
+// symlink destination itself (rename would replace the link rather than its
+// target, but be explicit so the link is never followed).
+func prepareRenameDest(dst string) error {
+	info, err := os.Lstat(dst)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("refusing to replace directory %s", dst)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(dst)
+	}
+	return nil
+}
+
+// writeFileBytes atomically writes data to dst via an O_EXCL temp file in the
+// same directory, so a pre-planted dst+".tmp" symlink is never followed.
+func writeFileBytes(dst string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".nightjar-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := prepareRenameDest(dst); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}
+
+func writeLimitedFile(r io.Reader, outPath string, maxBytes int64) error {
+	// Write via an O_EXCL CreateTemp in the destination directory and rename
+	// into place; never OpenFile(O_TRUNC) the destination path directly.
+	out, err := os.CreateTemp(filepath.Dir(outPath), ".nightjar-extract-*")
+	if err != nil {
+		return err
+	}
+	tmpName := out.Name()
+	defer os.Remove(tmpName)
+	if err := out.Chmod(0o755); err != nil {
+		_ = out.Close()
 		return err
 	}
 	n, copyErr := io.Copy(out, io.LimitReader(r, maxBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(outPath)
 		return copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(outPath)
 		return closeErr
 	}
 	if n > maxBytes {
-		_ = os.Remove(outPath)
 		return fmt.Errorf("extracted binary exceeded max size %d bytes", maxBytes)
 	}
-	return nil
+	if err := prepareRenameDest(outPath); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, outPath)
 }
 
 func copyFileAtomic(src, dst string, mode os.FileMode) error {
@@ -1377,18 +1497,26 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 	}
 	defer in.Close()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	// O_EXCL temp in the same directory: a pre-planted dst+".tmp" symlink
+	// must never be followed.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".nightjar-write-*")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
+	if err := out.Chmod(mode); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+		return err
+	}
+	if err := prepareRenameDest(dst); err != nil {
 		return err
 	}
 	return os.Rename(tmp, dst)
