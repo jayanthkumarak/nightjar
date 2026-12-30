@@ -527,3 +527,100 @@ func TestCockpitAlertsAttributeRealEventDatesAndSortChronologically(t *testing.T
 			nov6, body.Alerts[1].AlertID, body.Alerts[1].OccurredAt)
 	}
 }
+
+type ignoredPathSpyGate struct{ calls int }
+
+func (s *ignoredPathSpyGate) EvaluateGate(_ context.Context, _ decider.GateRequest) decider.GateDecision {
+	s.calls++
+	return decider.GateDecision{Action: "allow", Reason: "spy allow"}
+}
+
+func TestCockpitGateTestIgnoredPathShortCircuits(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	spy := &ignoredPathSpyGate{}
+	srv, err := cockpit.New(cockpit.Config{
+		Store:       st,
+		Gate:        spy,
+		IgnorePaths: []string{"/vault"},
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/gate/test", "application/json", strings.NewReader(`{"agent":"claude-code","trusted_intent":"read docs","action_summary":"cat /vault/secret.txt","content":"hello"}`))
+	if err != nil {
+		t.Fatalf("POST /api/gate/test: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on ignored gate test, got %d: %s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(strings.ToLower(string(raw)), "ignored") {
+		t.Fatalf("expected ignored-path fail-safe body, got %s", raw)
+	}
+	var decoded struct {
+		Decision decider.GateDecision `json:"decision"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode gate test response: %v", err)
+	}
+	if decoded.Decision.Action != "ask" || !decoded.Decision.FailSafeFallback {
+		t.Fatalf("expected ask/fail-safe decision, got %+v", decoded.Decision)
+	}
+	if spy.calls != 0 {
+		t.Fatalf("expected decider not called for ignored path, got %d calls", spy.calls)
+	}
+}
+
+func TestCockpitInvestigateRejectsMalformedJSON(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_inv_bad",
+		SessionKey:    "ses_inv_bad",
+		SessionTreeID: "tree_inv_bad",
+		Agent:         "claude-code",
+		Verdict:       "suspicious",
+		Severity:      "high",
+		SeverityFloor: "high",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{
+		Store: st,
+		AgentAPI: agentapi.NewClient(agentapi.Config{
+			APIKey:  "test-key",
+			BaseURL: "http://127.0.0.1:1",
+			Store:   st,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_inv_bad/investigate", "application/json", strings.NewReader(`{bad`))
+	if err != nil {
+		t.Fatalf("POST investigate: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 400 on malformed investigate JSON, got %d: %s", resp.StatusCode, raw)
+	}
+}

@@ -37,10 +37,10 @@ var (
 	sensitivePathRe      = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
 	egressCmdRe          = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	explicitEgressCmdRe  = regexp.MustCompile(`(?i)\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
-	shellWriteRe         = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|printf|echo).*?(\.mcp\.json|settings\.json|CLAUDE\.md|AGENTS\.md|\.cursor/rules|\.claude/|\.codex/|hooks\.json)`)
-	mcpConfigTokenRe     = regexp.MustCompile(`(?i)(?:\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
-	agentRulesTokenRe    = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursor/rules|\.claude/commands/)`)
-	agentSettingsTokenRe = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|hooks\.json)`)
+	shellWriteRe         = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bprintf\b|\becho\b|\bcat\b\s*>)`)
+	mcpConfigTokenRe     = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
+	agentRulesTokenRe    = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/)`)
+	agentSettingsTokenRe = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|hooks\.json)`)
 	hiddenRuneReplacer   = strings.NewReplacer(
 		"\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "", "\u00ad", "", "\u2060", "", "\u00a0", " ",
 	)
