@@ -19,15 +19,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 )
@@ -422,6 +426,7 @@ type Client struct {
 	httpClient  *http.Client
 	store       store.Store
 	ignorePaths []string
+	scrubber    *redact.Scrubber
 	zdrMode     bool
 	maxRetries  int
 	now         func() time.Time
@@ -476,6 +481,7 @@ func NewClient(cfg Config) *Client {
 		httpClient:  hc,
 		store:       cfg.Store,
 		ignorePaths: append([]string(nil), cfg.IgnorePaths...),
+		scrubber:    redact.NewScrubber(cfg.IgnorePaths),
 		zdrMode:     cfg.ZDRMode,
 		maxRetries:  retries,
 		now:         nowFn,
@@ -605,10 +611,95 @@ type WebAnswer struct {
 	DemoMode        bool       `json:"demo_mode,omitempty"`
 }
 
+// scrubberOrDefault returns the client's stored scrubber (built from
+// Config.IgnorePaths in NewClient), falling back for zero-value clients.
+func (c *Client) scrubberOrDefault() *redact.Scrubber {
+	if c != nil && c.scrubber != nil {
+		return c.scrubber
+	}
+	var paths []string
+	if c != nil {
+		paths = c.ignorePaths
+	}
+	return redact.NewScrubber(paths)
+}
+
+// FilterIgnoredEvents drops events whose project path, target, tool input, or
+// tool result falls inside an operator-configured ignore path. With no ignore
+// paths configured this is a no-op (ShouldIgnore always false).
+func (c *Client) FilterIgnoredEvents(events []normalize.AgentEvent) []normalize.AgentEvent {
+	sc := c.scrubberOrDefault()
+	out := make([]normalize.AgentEvent, 0, len(events))
+	for _, ev := range events {
+		if sc.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+var agentAPIExternalURLPattern = regexp.MustCompile(`https?://([a-zA-Z0-9._-]+(?::\d+)?(?:/[^\s"'` + "`" + `<>)\]]*)?)`)
+
+// stripWebhookTokenPath reduces an http(s) URL to scheme://host when any path
+// segment looks like a token (>=16 chars of [A-Za-z0-9_-]); short paths kept.
+func stripWebhookTokenPath(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if len(seg) >= 16 && webhookTokenSegmentRe.MatchString(seg) {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	return raw
+}
+
+var webhookTokenSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ExtractExternalIndicators returns up to 8 unique non-loopback external URLs
+// observed in non-ignored events/slice text, with webhook-token paths stripped.
+func (c *Client) ExtractExternalIndicators(events []normalize.AgentEvent, sliceContent string) []string {
+	seen := make(map[string]struct{})
+	addFrom := func(s string) {
+		for _, m := range agentAPIExternalURLPattern.FindAllString(s, 20) {
+			lower := strings.ToLower(m)
+			if strings.Contains(lower, "://127.0.0.1") || strings.Contains(lower, "://localhost") || strings.Contains(lower, "://0.0.0.0") {
+				continue
+			}
+			if idx := strings.IndexAny(m, "?#"); idx > 0 {
+				m = m[:idx]
+			}
+			m = strings.TrimRight(m, ".,;:")
+			m = stripWebhookTokenPath(m)
+			if len(m) > 120 {
+				m = m[:120]
+			}
+			seen[m] = struct{}{}
+		}
+	}
+	for _, ev := range c.FilterIgnoredEvents(events) {
+		addFrom(ev.Target)
+		addFrom(ev.ToolInput)
+		addFrom(ev.Text)
+	}
+	addFrom(sliceContent)
+	out := make([]string, 0, len(seen))
+	for u := range seen {
+		out = append(out, u)
+	}
+	sort.Strings(out)
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
 // AskWebGrounded scrubs secrets from the prompt in memory, calls POST /v1/agent
 // with web search enabled, and extracts the answer plus verified search_results URLs.
 func (c *Client) AskWebGrounded(ctx context.Context, opts AskOptions) (*WebAnswer, error) {
-	sc := redact.NewScrubber(c.ignorePaths)
+	sc := c.scrubberOrDefault()
 	cleanQ, _ := sc.Text(strings.TrimSpace(opts.Question))
 	if cleanQ == "" {
 		return nil, fmt.Errorf("question is required")

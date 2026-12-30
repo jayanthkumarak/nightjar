@@ -352,11 +352,15 @@ func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort st
 	}
 	defer os.RemoveAll(tmpDir)
 
-	caseDir, files, err := StageCaseWorkspace(tmpDir, pkt, l2, escalationReason)
+	caseNonce, err := newNonce()
+	if err != nil {
+		return Report{}, err
+	}
+	caseDir, files, err := StageCaseWorkspaceWithNonce(tmpDir, pkt, l2, escalationReason, caseNonce)
 	if err != nil {
 		return Report{}, fmt.Errorf("stage forensic case workspace: %w", err)
 	}
-	prompt, _, err := BuildL3CasePrompt(pkt, l2, escalationReason, files)
+	prompt, _, err := BuildL3CasePromptWithNonce(pkt, l2, escalationReason, files, caseNonce)
 	if err != nil {
 		return Report{}, err
 	}
@@ -492,7 +496,62 @@ func (o *OMPRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreem
 	return o.run(ctx, pkt, "L3", o.L3Model, l2, disagreement)
 }
 
+// OMP caps mirror the Muse runner: at most 2 concurrent execs and 200
+// charged execs per local day, process-wide (OMPRunner is struct-literal
+// constructed in cmd, so caps live in package-level state).
+var ompSem = make(chan struct{}, 2)
+
+var ompDaily = struct {
+	mu    sync.Mutex
+	day   string
+	count int
+}{}
+
+const ompMaxPerDay = 200
+
+func ompDailyCountLocked() int {
+	day := time.Now().Format("2006-01-02")
+	if ompDaily.day != day {
+		ompDaily.day = day
+		ompDaily.count = 0
+	}
+	return ompDaily.count
+}
+
+// acquireOMP takes a concurrency slot (blocking until ctx is done) unless
+// the daily cap is already reached.
+func acquireOMP(ctx context.Context) (func(), error) {
+	ompDaily.mu.Lock()
+	n := ompDailyCountLocked()
+	ompDaily.mu.Unlock()
+	if n >= ompMaxPerDay {
+		return nil, fmt.Errorf("omp daily triage cap reached")
+	}
+	select {
+	case ompSem <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-ompSem }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func chargeOMP() {
+	ompDaily.mu.Lock()
+	defer ompDaily.mu.Unlock()
+	ompDailyCountLocked()
+	ompDaily.count++
+}
+
 func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 *Report, disagreement string) (Report, error) {
+	if o == nil {
+		o = &OMPRunner{}
+	}
+	release, err := acquireOMP(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+	defer release()
 	bin := o.Binary
 	if bin == "" {
 		bin = "omp"
@@ -508,12 +567,22 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Residual risk: the OMP CLI takes the prompt as an argv argument, so
+	// redacted telemetry is visible in the process list (ps) for the exec
+	// duration. Unlike `muse exec --prompt-file`, no prompt-file/stdin flag
+	// is assumed here; the concurrency + daily caps above bound the abuse
+	// surface. Do not invent unknown OMP flags to move the prompt.
 	args := append(BuildOMPArgs(model), prompt)
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
+	}
+	// Charge the daily cap only now that the process has started.
+	chargeOMP()
+	if err := cmd.Wait(); err != nil {
 		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
 	}
 	rep, err := ParseStrictReport(extractMuseJSONLFinalText(stdout.Bytes()))

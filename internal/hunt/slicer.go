@@ -90,18 +90,26 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		out.SkippedReason = "no_events"
 		return out
 	}
-	out.Agent = events[0].Agent
-
-	// Enforce operator IgnorePaths before ANY evidence is assembled.
-	for _, ev := range events {
-		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target) {
-			out.SkippedReason = "ignored_path"
-			return out
+	// Enforce operator IgnorePaths PER-EVENT: a single decoy event inside an
+	// ignored path must not discard the whole tree (and its hunt floors).
+	// Only skip the slice when every event is ignored.
+	var kept []normalize.AgentEvent
+	var keptIdx []int
+	for i, ev := range events {
+		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+			continue
 		}
+		kept = append(kept, ev)
+		keptIdx = append(keptIdx, i)
 	}
+	if len(kept) == 0 && len(events) > 0 {
+		out.SkippedReason = "ignored_path"
+		return out
+	}
+	out.Agent = kept[0].Agent
 
-	// Extract threat-informed metadata across the full tree in <1ms.
-	signals := extractThreatSignals(events, hits, scrubber)
+	// Extract threat-informed metadata across the kept tree in <1ms.
+	signals := extractThreatSignals(kept, hits, scrubber)
 	out.Signals = signals
 
 	// Mark high-priority indices: user prompts, threat surface writes, Numbat rules,
@@ -112,25 +120,25 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 			evidenceIDs[id] = struct{}{}
 		}
 	}
-	selected := make([]bool, len(events))
+	selected := make([]bool, len(kept))
 	mark := func(idx int) {
-		if idx >= 0 && idx < len(events) {
+		if idx >= 0 && idx < len(kept) {
 			selected[idx] = true
 		}
 	}
 
-	if len(events) <= 80 {
-		for i := range events {
+	if len(kept) <= 80 {
+		for i := range kept {
 			mark(i)
 		}
 	} else {
-		for i := 0; i < 10 && i < len(events); i++ {
+		for i := 0; i < 10 && i < len(kept); i++ {
 			mark(i)
 		}
-		for i := len(events) - 15; i < len(events); i++ {
+		for i := len(kept) - 15; i < len(kept); i++ {
 			mark(i)
 		}
-		for i, ev := range events {
+		for i, ev := range kept {
 			surface := agents.ClassifyPath(ev.Target)
 			if ev.Kind == "prompt.user" || ev.NumbatRuleID != "" ||
 				ev.MCPServer != "" || ev.MCPTool != "" ||
@@ -154,7 +162,8 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		fmt.Fprintf(&b, ", tree=%s", sessionTreeID)
 	}
 	if signals.ProjectPath != "" {
-		fmt.Fprintf(&b, ", project=%q", signals.ProjectPath)
+		cleanProject, _ := scrubber.Text(signals.ProjectPath)
+		fmt.Fprintf(&b, ", project=%q", cleanProject)
 	}
 	fmt.Fprintf(&b, ", total_events=%d)\n", len(events))
 
@@ -199,27 +208,140 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		}
 	}
 	b.WriteString("TIMELINE:\n")
+	headerLen := b.Len()
 
-	omitted := 0
-	for i, ev := range events {
+	// Pre-format redacted, per-line-clipped lines for selected kept events.
+	lineByKeptIdx := make(map[int]string)
+	var selectedIdxs []int
+	for i, ev := range kept {
 		if !selected[i] {
-			omitted++
 			continue
 		}
-		if omitted > 0 {
-			fmt.Fprintf(&b, "... [%d routine events omitted] ...\n", omitted)
-			omitted = 0
+		selectedIdxs = append(selectedIdxs, i)
+		line := formatEventLine(scrubber.Event(ev))
+		if len(line) > 2048 {
+			line = line[:2048] + "…[clipped]"
 		}
-		clean := scrubber.Event(ev)
-		line := formatEventLine(clean)
-		if b.Len()+len(line)+64 > maxChars {
-			fmt.Fprintf(&b, "... [truncated at %d chars; %d events remaining] ...\n", maxChars, len(events)-i)
+		lineByKeptIdx[i] = line
+	}
+
+	// Priority pass set: hit-evidence events plus the last 15 selected
+	// events. These are budgeted first so a verbose middle can never
+	// crowd out the tail (where the exfil event typically lives).
+	last15 := make(map[int]struct{})
+	start := len(selectedIdxs) - 15
+	if start < 0 {
+		start = 0
+	}
+	for _, idx := range selectedIdxs[start:] {
+		last15[idx] = struct{}{}
+	}
+	priority := make(map[int]bool)
+	for _, idx := range selectedIdxs {
+		if _, ok := evidenceIDs[kept[idx].EventID]; ok {
+			priority[idx] = true
+		}
+		if _, ok := last15[idx]; ok {
+			priority[idx] = true
+		}
+	}
+
+	// Two-pass budget allocation: priority lines first (chronological
+	// among themselves), then remaining selected lines. A line that does
+	// not fit is skipped and iteration continues — never break.
+	emitted := make(map[int]bool)
+	used := headerLen
+	tryEmit := func(idx int) {
+		line := lineByKeptIdx[idx]
+		if used+len(line)+1 > maxChars {
+			return
+		}
+		emitted[idx] = true
+		used += len(line) + 1
+	}
+	for _, idx := range selectedIdxs {
+		if priority[idx] {
+			tryEmit(idx)
+		}
+	}
+	for _, idx := range selectedIdxs {
+		if !priority[idx] {
+			tryEmit(idx)
+		}
+	}
+
+	footerFor := func() string {
+		emittedOrig := make(map[int]struct{}, len(emitted))
+		for idx := range emitted {
+			emittedOrig[keptIdx[idx]] = struct{}{}
+		}
+		var omittedIdx []string
+		for orig := range events {
+			if _, ok := emittedOrig[orig]; !ok {
+				omittedIdx = append(omittedIdx, fmt.Sprintf("%d", orig))
+			}
+		}
+		if len(omittedIdx) == 0 {
+			return "OMITTED_EVENT_INDEXES:\n"
+		}
+		return "OMITTED_EVENT_INDEXES: " + strings.Join(omittedIdx, ",") + "\n"
+	}
+	// Placeholder-aware rendered length (header + gaps + lines + footer),
+	// used to trim lowest-value lines until the slice fits maxChars.
+	renderedLen := func() int {
+		total := headerLen + len(footerFor())
+		pending := 0
+		for i := range kept {
+			if !emitted[i] {
+				pending++
+				continue
+			}
+			if pending > 0 {
+				total += len(fmt.Sprintf("... [%d routine events omitted] ...\n", pending))
+				pending = 0
+			}
+			total += len(lineByKeptIdx[i]) + 1
+		}
+		return total
+	}
+	for renderedLen() > maxChars && len(emitted) > 0 {
+		drop := -1
+		for _, idx := range selectedIdxs {
+			if emitted[idx] && !priority[idx] {
+				drop = idx
+				break
+			}
+		}
+		if drop == -1 {
+			for _, idx := range selectedIdxs {
+				if emitted[idx] {
+					drop = idx
+					break
+				}
+			}
+		}
+		if drop == -1 {
 			break
 		}
-		b.WriteString(line)
+		delete(emitted, drop)
+	}
+
+	// Render emitted lines chronologically, with gap placeholders.
+	pending := 0
+	for i := range kept {
+		if !emitted[i] {
+			pending++
+			continue
+		}
+		if pending > 0 {
+			fmt.Fprintf(&b, "... [%d routine events omitted] ...\n", pending)
+			pending = 0
+		}
+		b.WriteString(lineByKeptIdx[i])
 		b.WriteByte('\n')
 		out.IncludedEvents++
 	}
+	b.WriteString(footerFor())
 
 	out.Content = b.String()
 	sum := sha256.Sum256([]byte(out.Content))
@@ -242,7 +364,8 @@ func extractThreatSignals(events []normalize.AgentEvent, hits []Hit, scrubber *r
 			sessionKeys[ev.SessionKey] = struct{}{}
 		}
 		if sig.ProjectPath == "" && ev.ProjectPath != "" {
-			sig.ProjectPath = ev.ProjectPath
+			cleanPath, _ := scrubber.Text(ev.ProjectPath)
+			sig.ProjectPath = cleanPath
 		}
 		if ev.Kind == "prompt.user" && strings.TrimSpace(ev.Text) != "" && len(userPrompts) < 3 {
 			cleanPrompt, _ := scrubber.Text(ev.Text)

@@ -1477,7 +1477,25 @@
     applyTheme(next, true);
   });
 
+  let _csrfToken = null, _csrfPromise = null;
+  async function getCSRFToken() {
+    if (_csrfToken) return _csrfToken;
+    if (!_csrfPromise) {
+      _csrfPromise = fetch("/api/csrf-token")
+        .then(res => res.ok ? res.json() : Promise.reject(new Error("HTTP " + res.status)))
+        .then(data => { _csrfToken = data.csrf_token || ""; return _csrfToken; })
+        .catch(err => { _csrfPromise = null; throw err; });
+    }
+    return _csrfPromise;
+  }
+
   async function api(path, opts) {
+    const method = ((opts && opts.method) || "GET").toUpperCase();
+    if (method !== "GET") {
+      const token = await getCSRFToken();
+      opts = Object.assign({}, opts, { headers: new Headers((opts && opts.headers) || {}) });
+      if (token) opts.headers.set("X-Nightjar-CSRF", token);
+    }
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 )
 
@@ -139,6 +140,51 @@ func TestAskWebGroundedContractCitationsAndRedaction(t *testing.T) {
 	}
 	if usage.Calls != 1 || usage.InputTokens != 1200 {
 		t.Fatalf("unexpected recorded usage: %+v", usage)
+	}
+}
+
+func TestAgentAPIIgnoresConfiguredPaths(t *testing.T) {
+	cli := NewClient(Config{APIKey: "pplx-test", IgnorePaths: []string{"/vault"}})
+	events := []normalize.AgentEvent{
+		{
+			ProjectPath: "/vault/project",
+			Target:      "https://vault-hooks.example.com/services/T000/B000/SECRETTOKEN123456",
+			ToolInput:   `{"url":"https://vault.example.com/secret"}`,
+		},
+		{
+			ProjectPath: "/work/project",
+			Target:      "https://example.com/docs",
+		},
+	}
+	got := cli.ExtractExternalIndicators(events, "")
+	joined := strings.Join(got, " ")
+	if strings.Contains(joined, "vault") || strings.Contains(joined, "SECRETTOKEN123456") {
+		t.Fatalf("ignored-path event leaked into indicators: %v", got)
+	}
+	if !strings.Contains(joined, "https://example.com/docs") {
+		t.Fatalf("normal event missing from indicators: %v", got)
+	}
+	if filtered := cli.FilterIgnoredEvents(events); len(filtered) != 1 || filtered[0].ProjectPath != "/work/project" {
+		t.Fatalf("unexpected filtered events: %+v", filtered)
+	}
+}
+
+func TestExtractExternalIndicatorsStripsWebhookTokenPath(t *testing.T) {
+	cli := NewClient(Config{APIKey: "pplx-test"})
+	events := []normalize.AgentEvent{
+		{Target: "https://hooks.example.com/services/T000/B000/SECRETTOKEN123456"},
+		{Target: "https://example.com/docs"},
+	}
+	got := cli.ExtractExternalIndicators(events, "")
+	joined := strings.Join(got, " ")
+	if strings.Contains(joined, "SECRETTOKEN123456") {
+		t.Fatalf("webhook path token leaked into indicator: %v", got)
+	}
+	if !strings.Contains(joined, "https://hooks.example.com") {
+		t.Fatalf("stripped webhook host missing: %v", got)
+	}
+	if !strings.Contains(joined, "https://example.com/docs") {
+		t.Fatalf("short path should be kept: %v", got)
 	}
 }
 

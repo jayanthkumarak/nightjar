@@ -140,15 +140,25 @@ func New(cfg Config) (*Pipeline, error) {
 func (p *Pipeline) PollOnce(ctx context.Context) (RunStats, error) {
 	var stats RunStats
 
-	// 1. Check local hook/config tamper monitor first.
+	// 1. Check local hook/config tamper monitor first. A tamper-check
+	// error must never halt ingestion/evaluation (NJ-RT-14): emit it as
+	// an unreadable-config alert (best-effort) and continue polling.
 	if p.cfg.Tamper != nil {
-		drifts, err := p.cfg.Tamper.Check(ctx, p.cfg.Store)
-		if err != nil {
-			return stats, fmt.Errorf("tamper check: %w", err)
-		}
+		drifts, cerr := p.cfg.Tamper.Check(ctx, p.cfg.Store)
 		for _, d := range drifts {
 			stats.TamperDetected++
 			if err := p.emitTamperAlert(ctx, d); err == nil {
+				stats.AlertsEmitted++
+			}
+		}
+		if cerr != nil {
+			stats.TamperDetected++
+			if err := p.emitTamperAlert(ctx, store.TamperEvent{
+				Kind:      "hook_config_unreadable",
+				Target:    "tamper-monitor",
+				Detail:    cerr.Error(),
+				CreatedAt: p.now(),
+			}); err == nil {
 				stats.AlertsEmitted++
 			}
 		}
@@ -331,10 +341,42 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	// 2. Build mandatory redacted evidence slice + enforce IgnorePaths.
 	slice := hunt.BuildEvidenceSlice(sessionKey, ses.SessionTreeID, events, hits, p.cfg.IgnorePaths, p.cfg.MaxSliceChars)
 	out.Slice = slice
+	hitsOnly := false
 	if slice.SkippedReason != "" {
-		_ = p.cfg.Store.UpdateSessionScoring(ctx, sessionKey, "", "", "", slice.SkippedReason)
-		out.Skipped = true
-		return out, nil
+		if len(hits) == 0 {
+			_ = p.cfg.Store.UpdateSessionScoring(ctx, sessionKey, "", "", "", slice.SkippedReason)
+			out.Skipped = true
+			return out, nil
+		}
+		// Skipped slice but deterministic hunt hits exist: do not silently
+		// discard the floors. Synthesize a hits-only slice (header +
+		// scrubbed LOCAL_HUNT_SIGNALS, same formatting as the slicer) and
+		// continue to the verdict floor + alert emission, skipping the
+		// Decider Score for this synthesized slice.
+		hitsOnly = true
+		scrubber := redact.NewScrubber(p.cfg.IgnorePaths)
+		agentName := slice.Agent
+		if agentName == "" {
+			agentName = ses.Agent
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "SESSION: %s (agent=%s", sessionKey, agentName)
+		if ses.SessionTreeID != "" {
+			fmt.Fprintf(&sb, ", tree=%s", ses.SessionTreeID)
+		}
+		fmt.Fprintf(&sb, ", total_events=%d)\n", slice.EventCount)
+		sb.WriteString("LOCAL_HUNT_SIGNALS:\n")
+		for _, h := range hits {
+			cleanSummary, _ := scrubber.Text(h.Summary)
+			fmt.Fprintf(&sb, "- [%s] %s (%s): %s\n", h.Severity, h.HuntID, h.Category, cleanSummary)
+		}
+		slice.Content = sb.String()
+		slice.SkippedReason = ""
+		slice.RedactionCount += scrubber.RedactionCount()
+		slice.EstimatedTokens = (len(slice.Content) + 3) / 4
+		sum := sha256.Sum256([]byte(slice.Content))
+		slice.ContentHash = hex.EncodeToString(sum[:])
+		out.Slice = slice
 	}
 
 	// Skip re-scoring unchanged slices.
@@ -347,8 +389,14 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	var decResp *decider.Response
 	var decErr error
 	unscoredReason := ""
+	if hitsOnly {
+		// All-ignored session: local deterministic floor alert only,
+		// zero external egress (no Guardian, no triage); count coverage
+		// as ignored_path despite the local alert.
+		unscoredReason = "ignored_path"
+	}
 	deciderCli := p.deciderClient()
-	needDecider := deciderCli != nil && (len(hits) > 0 || len(signals) > 0 || p.cfg.ScoreAllSessions)
+	needDecider := !hitsOnly && deciderCli != nil && (len(hits) > 0 || len(signals) > 0 || p.cfg.ScoreAllSessions)
 	if needDecider {
 		r, err := deciderCli.Score(ctx, slice, hits)
 		if err != nil {
@@ -371,7 +419,10 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	// 5. Run sandboxed L2 (Muse Ember 1.1) and selectively escalate to L3
 	// (Muse Wonder 1.0 read-only case workspace) ONLY on genuine L1/L2
 	// contradiction, ambiguity on elevated risk, or Guardian-corroborated critical breaches.
-	if base.ShouldTriageL2 && p.cfg.Triage != nil {
+	// All-ignored (hitsOnly) sessions never send prompts off-box:
+	// local deterministic floor alert only, zero external egress
+	// (no Guardian, no L2 triage, no L3 escalation).
+	if base.ShouldTriageL2 && p.cfg.Triage != nil && !hitsOnly {
 		if release, ok := p.cooldown.Acquire(ctx, sessionKey, p.now()); ok {
 			defer release()
 			pkt := triage.Packet{

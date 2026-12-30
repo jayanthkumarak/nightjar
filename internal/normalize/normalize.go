@@ -214,8 +214,30 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// sanitizeDeviceID keeps only [A-Za-z0-9._-], replacing others with '_',
+// truncates to 64 chars, and falls back to "local" when empty.
+func sanitizeDeviceID(id string) string {
+	buf := make([]byte, 0, len(id))
+	for i := range id {
+		c := id[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			buf = append(buf, c)
+		} else {
+			buf = append(buf, '_')
+		}
+	}
+	if len(buf) > 64 {
+		buf = buf[:64]
+	}
+	if len(buf) == 0 {
+		return "local"
+	}
+	return string(buf)
+}
+
 // SessionKey is device_id:session_id, or device_id:run_id with no session.
 func SessionKey(deviceID, sessionID, runID string) string {
+	deviceID = sanitizeDeviceID(deviceID)
 	if sessionID != "" {
 		return deviceID + ":" + sessionID
 	}
@@ -259,6 +281,7 @@ func Map(env Envelope, enr Enrichment) (Batch, error) {
 	if env.DeviceID == "" {
 		return Batch{}, fmt.Errorf("envelope missing device_id")
 	}
+	env.DeviceID = sanitizeDeviceID(env.DeviceID)
 	if len(env.Record) == 0 {
 		return Batch{}, fmt.Errorf("envelope missing record")
 	}
@@ -281,6 +304,11 @@ func Map(env Envelope, enr Enrichment) (Batch, error) {
 	ts := parseTime(rec.Timestamp, received)
 	if rt == "finding" && rec.Timestamp == "" {
 		ts = parseTime(rec.DetectedAt, received)
+	}
+	// Clamp future timestamps beyond now+24h to now (NJ-RT-15).
+	// AgentEvent has no flag/annotation field for this, so clamp silently.
+	if now := time.Now().UTC(); ts.After(now.Add(24 * time.Hour)) {
+		ts = now
 	}
 	retention := enr.RetentionDays
 	if retention <= 0 {

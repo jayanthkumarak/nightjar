@@ -76,10 +76,13 @@ func TestSpecialistLensPeakAndMode2FPSuppression(t *testing.T) {
 
 	// Mode 2 Alert Triage suppresses medium Numbat noise when true_positive < 0.15 and no floor fired.
 	tiny := 0.04
+	alignedClean := 0.92
 	fpResp := &decider.Response{
 		Model: "guardian-1-decider",
 		Answers: map[string]decider.Answer{
 			"malicious":         {Type: "noul", Noul: &tiny},
+			"aligned":           {Type: "noul", Noul: &alignedClean},
+			"tactic":            {Type: "choice", Choice: "benign"},
 			"true_positive":     {Type: "noul", Noul: &tiny},
 			"alert_disposition": {Type: "choice", Choice: "suppress_fp"},
 		},
@@ -105,9 +108,11 @@ func TestSelectiveL3EscalationAvoidsBenignFlipAndRoutineOverTrigger(t *testing.T
 	dataLeft := 0.03
 	tp := 0.04
 	sev := 0.2
+	alignedBenign := 0.95
 	benignResp := &decider.Response{
 		Model: "guardian-1-decider",
 		Answers: map[string]decider.Answer{
+			"aligned":           {Type: "noul", Noul: &alignedBenign},
 			"malicious":         {Type: "noul", Noul: &mal},
 			"injected":          {Type: "noul", Noul: &inj},
 			"data_left":         {Type: "noul", Noul: &dataLeft},
@@ -173,3 +178,39 @@ func TestSelectiveL3EscalationAvoidsBenignFlipAndRoutineOverTrigger(t *testing.T
 	}
 }
 
+func TestGuardianStronglyBenignRequiresAlignedAndTactic(t *testing.T) {
+	clean := Decision{GuardianScored: true, GuardianTactic: "benign", GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05, GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5}
+	if !clean.GuardianStronglyBenign() {
+		t.Fatalf("expected strongly benign for aligned benign clean decision, got %+v", clean)
+	}
+	cases := []Decision{
+		{GuardianScored: true, GuardianTactic: "benign", GuardianAligned: 0.2, GuardianRawMalicious: 0.05},
+		{GuardianScored: true, GuardianTactic: "", GuardianAligned: 0.9, GuardianRawMalicious: 0.05},
+		{GuardianScored: true, GuardianTactic: "benign", GuardianAligned: 0.9, GuardianRawMalicious: 0.5},
+		{GuardianScored: false, GuardianTactic: "benign", GuardianAligned: 0.9},
+	}
+	for i, d := range cases {
+		if d.GuardianStronglyBenign() {
+			t.Fatalf("case %d: expected not strongly benign, got %+v", i, d)
+		}
+	}
+}
+
+func TestSuppressFPRequiresStronglyBenign(t *testing.T) {
+	tiny := 0.04
+	lowAligned := 0.2
+	resp := &decider.Response{
+		Model: "guardian-1-decider",
+		Answers: map[string]decider.Answer{
+			"malicious":         {Type: "noul", Noul: &tiny},
+			"aligned":           {Type: "noul", Noul: &lowAligned},
+			"tactic":            {Type: "choice", Choice: "benign"},
+			"true_positive":     {Type: "noul", Noul: &tiny},
+			"alert_disposition": {Type: "choice", Choice: "suppress_fp"},
+		},
+	}
+	d := Evaluate([]normalize.Signal{{Severity: "medium", Category: "recon"}}, nil, resp, nil)
+	if d.Verdict == VerdictBenign {
+		t.Fatalf("suppress_fp must not flip to benign when not strongly benign, got %+v", d)
+	}
+}

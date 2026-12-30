@@ -121,10 +121,27 @@ func TestFullEndToEndDemoPipelineAndCockpitAPI(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden on cross-origin POST, got %d", csrfResp.StatusCode)
 	}
 
-	// 6. Verify same-origin human feedback persists cleanly.
+	// 6. Verify same-origin human feedback (with CSRF token) persists cleanly.
+	csrfTokenResp, err := http.Get(ts.URL + "/api/csrf-token")
+	if err != nil {
+		t.Fatalf("GET /api/csrf-token: %v", err)
+	}
+	if csrfTokenResp.StatusCode != http.StatusOK {
+		csrfTokenResp.Body.Close()
+		t.Fatalf("expected 200 OK on GET /api/csrf-token, got %d", csrfTokenResp.StatusCode)
+	}
+	var csrfTokenBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.NewDecoder(csrfTokenResp.Body).Decode(&csrfTokenBody); err != nil {
+		csrfTokenResp.Body.Close()
+		t.Fatalf("decode /api/csrf-token: %v", err)
+	}
+	csrfTokenResp.Body.Close()
 	fbReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/alerts/"+firstAlertID+"/feedback", bytes.NewBufferString(`{"disposition":"confirmed_tp","note":"verified in demo"}`))
 	fbReq.Header.Set("Origin", ts.URL)
 	fbReq.Header.Set("Content-Type", "application/json")
+	fbReq.Header.Set("X-Nightjar-CSRF", csrfTokenBody.CSRFToken)
 	fbResp, err := http.DefaultClient.Do(fbReq)
 	if err != nil {
 		t.Fatalf("feedback POST: %v", err)

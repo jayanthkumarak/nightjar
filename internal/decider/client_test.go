@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -97,6 +98,52 @@ func TestHTTPClientCacheRetryAndBudgetBreaker(t *testing.T) {
 	_, err = client.Score(ctx, slice2, nil)
 	if !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
+	}
+}
+
+func TestValidateResponseRejectsUnknownChoiceAndBadProbs(t *testing.T) {
+	questions := FixedLenses()[hunt.LensIDAlertTriage].Questions
+	tiny := 0.04
+	base := func() Response {
+		return Response{
+			Model: "guardian-1-decider",
+			Answers: map[string]Answer{
+				"true_positive":     {Type: "noul", Noul: &tiny},
+				"alert_disposition": {Type: "choice", Choice: "suppress_fp", Probabilities: map[string]float64{"suppress_fp": 0.9, "escalate_l2": 0.1}},
+			},
+		}
+	}
+	if err := ValidateResponse(base(), questions); err != nil {
+		t.Fatalf("expected valid response to pass, got %v", err)
+	}
+	bogus := base()
+	ans := bogus.Answers["alert_disposition"]
+	ans.Choice = "bogus_choice"
+	ans.Probabilities = map[string]float64{"bogus_choice": 0.9, "escalate_l2": 0.1}
+	bogus.Answers["alert_disposition"] = ans
+	if err := ValidateResponse(bogus, questions); err == nil {
+		t.Fatal("expected unknown choice to be rejected")
+	}
+	badProb := base()
+	ans = badProb.Answers["alert_disposition"]
+	ans.Probabilities = map[string]float64{"suppress_fp": 1.5, "escalate_l2": -0.5}
+	badProb.Answers["alert_disposition"] = ans
+	if err := ValidateResponse(badProb, questions); err == nil {
+		t.Fatal("expected out-of-range probabilities to be rejected")
+	}
+	notArgmax := base()
+	ans = notArgmax.Answers["alert_disposition"]
+	ans.Probabilities = map[string]float64{"suppress_fp": 0.1, "escalate_l2": 0.9}
+	notArgmax.Answers["alert_disposition"] = ans
+	if err := ValidateResponse(notArgmax, questions); err == nil {
+		t.Fatal("expected non-argmax selected choice to be rejected")
+	}
+	nanProb := base()
+	ans = nanProb.Answers["alert_disposition"]
+	ans.Probabilities = map[string]float64{"suppress_fp": math.NaN(), "escalate_l2": 0.1}
+	nanProb.Answers["alert_disposition"] = ans
+	if err := ValidateResponse(nanProb, questions); err == nil {
+		t.Fatal("expected NaN probability to be rejected")
 	}
 }
 

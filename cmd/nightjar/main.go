@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -43,6 +44,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/gleaner"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/purple"
+	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
@@ -261,15 +263,16 @@ func buildDeciderClient(st store.Store, baseURL, apiKey, model string, webGround
 	})
 }
 
-func buildAgentAPIClient(st store.Store, apiKey string, zdr bool) *agentapi.Client {
+func buildAgentAPIClient(st store.Store, apiKey string, zdr bool, ignorePaths []string) *agentapi.Client {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil
 	}
 	return agentapi.NewClient(agentapi.Config{
-		BaseURL: os.Getenv("NIGHTJAR_AGENT_API_URL"),
-		APIKey:  apiKey,
-		ZDRMode: zdr,
-		Store:   st,
+		BaseURL:     os.Getenv("NIGHTJAR_AGENT_API_URL"),
+		APIKey:      apiKey,
+		ZDRMode:     zdr,
+		Store:       st,
+		IgnorePaths: ignorePaths,
 	})
 }
 
@@ -358,6 +361,41 @@ func splitCSV(v string) []string {
 	return out
 }
 
+// appendWatchCandidates appends known project/home config candidates that
+// may be absent at startup (the TamperMonitor baselines absent files as
+// "" so later creation is detected) when not already present in cfgs.
+func appendWatchCandidates(cfgs []string, home, repo string) []string {
+	if repo == "" {
+		repo = "."
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	candidates := []string{
+		filepath.Join(repo, ".mcp.json"),
+		filepath.Join(repo, "CLAUDE.md"),
+		filepath.Join(repo, "AGENTS.md"),
+	}
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".claude", "settings.json"),
+			filepath.Join(home, ".codex", "config.toml"),
+			filepath.Join(home, ".cursor", "mcp.json"),
+		)
+	}
+	seen := make(map[string]bool, len(cfgs)+len(candidates))
+	for _, c := range cfgs {
+		seen[c] = true
+	}
+	for _, c := range candidates {
+		if !seen[c] {
+			seen[c] = true
+			cfgs = append(cfgs, c)
+		}
+	}
+	return cfgs
+}
+
 // acquireSingleInstanceLock takes a non-blocking exclusive flock on
 // <dbDir>/nightjar.lock so only one `watch`/`up` process runs per database
 // directory. The returned file must be kept open for the process lifetime;
@@ -367,17 +405,27 @@ func acquireSingleInstanceLock(dbPath string) (*os.File, error) {
 		return nil, nil
 	}
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create db directory %s for lock: %w", dir, err)
 	}
+	if dir != "" && dir != "." {
+		// Tighten a pre-existing (e.g. 0755) directory to private.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("chmod db directory %s for lock: %w", dir, err)
+		}
+	}
 	lockPath := filepath.Join(dir, "nightjar.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open single-instance lock %s: %w", lockPath, err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("another nightjar watch instance is already running (lock held: %s): %w", lockPath, err)
+	}
+	if err := os.Chmod(lockPath, 0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("chmod single-instance lock %s: %w", lockPath, err)
 	}
 	return f, nil
 }
@@ -449,6 +497,7 @@ func cmdWatch(args []string) error {
 	if len(cfgs) == 0 {
 		home, _ := os.UserHomeDir()
 		_, cfgs = agents.DiscoverInstalled(home, "")
+		cfgs = appendWatchCandidates(cfgs, home, *repoRoot)
 	}
 	var tm *hunt.TamperMonitor
 	if len(cfgs) > 0 {
@@ -472,7 +521,7 @@ func cmdWatch(args []string) error {
 		dec = httpDec
 		gateCli = httpDec
 	}
-	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
 	wireTriageExecStore(tri, st)
 	sinks := []sink.AlertSink{
@@ -493,7 +542,11 @@ func cmdWatch(args []string) error {
 
 	var onHooksRefreshed func() error
 	if tm != nil {
-		onHooksRefreshed = tm.Rebaseline
+		hookFiles := cfgs
+		onHooksRefreshed = func() error {
+			_, err := tm.RebaselinePaths(context.Background(), st, hookFiles)
+			return err
+		}
 	}
 	updMgr := updater.NewManager(updater.Policy{
 		Mode:               parsedUpdMode,
@@ -619,7 +672,7 @@ func cmdWatch(args []string) error {
 			if httpDec := buildDeciderClient(st, u, key, *deciderModel, *webGround, *maxHr, *maxDay, *maxUSD); httpDec != nil {
 				dc = httpDec
 			}
-			return dc, buildAgentAPIClient(st, key, zdrMode)
+			return dc, buildAgentAPIClient(st, key, zdrMode, splitCSV(*ignoreCSV))
 		},
 		Logf: func(format string, a ...any) {
 			fmt.Printf("[%s] "+format+"\n", append([]any{time.Now().Format(time.Kitchen)}, a...)...)
@@ -718,7 +771,7 @@ func cmdScan(args []string) error {
 	if httpDec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 500, 5000, 10.0); httpDec != nil {
 		dec = httpDec
 	}
-	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
 
 	ctx := context.Background()
@@ -781,12 +834,15 @@ func cmdScan(args []string) error {
 }
 
 func cmdGate(args []string) error {
+	_, defDB, _ := defaultPaths()
 	fs := flag.NewFlagSet("gate", flag.ContinueOnError)
 	agentName := fs.String("agent", "unknown", "Agent invoking the pre-action gate")
 	intent := fs.String("intent", "", "Trusted user prompt / intent")
 	action := fs.String("action", "", "Proposed command, tool call, or file read")
 	content := fs.String("content", "", "Untrusted payload to inspect (or pass '-' to read stdin)")
 	imageCSV := fs.String("images", "", "Comma-separated base64 data:image/... URLs (max 8)")
+	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
+	dbPath := fs.String("db", defDB, "SQLite database path for Guardian usage/budget accounting")
 	deciderURL := fs.String("decider-url", os.Getenv("NIGHTJAR_DECIDER_URL"), "Guardian /v1/decisions base URL")
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding for package/domain verification")
@@ -803,12 +859,60 @@ func cmdGate(args []string) error {
 		payload = string(raw)
 	}
 
+	// Validate images before anything is forwarded: each entry must be a
+	// base64 data:image URL of an allowed type with decodable payload.
+	// splitCSV splits on commas, so rejoin continuation fragments (base64
+	// never contains a comma) onto the preceding data: URL.
+	var images []string
+	for _, part := range splitCSV(*imageCSV) {
+		if strings.HasPrefix(part, "data:image/") {
+			images = append(images, part)
+		} else if len(images) > 0 {
+			images[len(images)-1] += "," + part
+		} else {
+			images = append(images, part)
+		}
+	}
+	if len(images) > 8 {
+		return fmt.Errorf("too many images: max 8")
+	}
+	for i, img := range images {
+		header, data, ok := strings.Cut(img, ",")
+		if !ok || !(header == "data:image/png;base64" || header == "data:image/jpeg;base64" || header == "data:image/gif;base64" || header == "data:image/webp;base64") {
+			return fmt.Errorf("invalid image data URL at index %d", i)
+		}
+		if _, err := base64.StdEncoding.DecodeString(data); err != nil {
+			return fmt.Errorf("invalid image data URL at index %d", i)
+		}
+	}
+
+	// Scrub intent/action/payload so secrets under ignored paths never leave.
+	scrubber := redact.NewScrubber(splitCSV(*ignoreCSV))
+	scrubbedIntent, _ := scrubber.Text(*intent)
+	scrubbedAction, _ := scrubber.Text(*action)
+	scrubbedPayload, _ := scrubber.Text(payload)
+
+	// Store-backed usage/budget + cache: fail safe to "ask" if unavailable.
+	var st store.Store
+	if strings.TrimSpace(*dbPath) != "" {
+		opened, err := store.OpenSQLite(*dbPath)
+		if err != nil {
+			return json.NewEncoder(os.Stdout).Encode(decider.GateDecision{
+				Action:           "ask",
+				Reason:           "guardian store unavailable; failing safe to ask",
+				FailSafeFallback: true,
+			})
+		}
+		defer opened.Close()
+		st = opened
+	}
+
 	apiKey := agentapi.ResolveAPIKey()
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
 	}
-	client := buildDeciderClient(nil, url, apiKey, *deciderModel, *webGround, 240, 2500, 2.0)
+	client := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 240, 2500, 2.0)
 	if client == nil {
 		// Fail safe to "ask" when no API key/endpoint is configured.
 		return json.NewEncoder(os.Stdout).Encode(decider.GateDecision{
@@ -820,10 +924,10 @@ func cmdGate(args []string) error {
 
 	dec := client.EvaluateGate(context.Background(), decider.GateRequest{
 		Agent:         agents.NormalizeAgentName(*agentName),
-		TrustedIntent: *intent,
-		ActionSummary: *action,
-		Content:       payload,
-		ImageDataURLs: splitCSV(*imageCSV),
+		TrustedIntent: scrubbedIntent,
+		ActionSummary: scrubbedAction,
+		Content:       scrubbedPayload,
+		ImageDataURLs: images,
 		WebGrounding:  *webGround,
 	})
 	return json.NewEncoder(os.Stdout).Encode(dec)
@@ -864,6 +968,8 @@ func cmdTune(args []string) error {
 	cfgPath := fs.String("config", "", "Optional Gleaner config file")
 	rulesDir := fs.String("rules-dir", "policy/rules", "Numbat YAML rules directory for canary PR replay")
 	canary := fs.String("canary", "report", "Canary mode: report | open-prs")
+	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories excluded before export")
+	zdr := fs.Bool("zdr", false, "Set if your Perplexity org uses Zero Data Retention (blocks Batch API)")
 	dryRun := fs.Bool("dry-run", false, "Print exact Gleaner detector comparison command without executing")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1188,7 +1294,7 @@ func cmdCockpit(args []string) error {
 		}
 		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
 	}
-	agentCli := buildAgentAPIClient(st, apiKey, zdrMode)
+	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	tri := buildTriageRunner("auto", triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
 	updMgr := updater.NewManager(updater.Policy{
 		Mode:     parsedUpdMode,
@@ -1467,7 +1573,7 @@ func cmdInvestigate(args []string) error {
 		return fmt.Errorf("provide a question or --alert-id (example: nightjar investigate --effort fast \"Check npm advisory for postinstall exfiltration\")")
 	}
 
-	cli := buildAgentAPIClient(st, apiKey, *zdr)
+	cli := buildAgentAPIClient(st, apiKey, *zdr, splitCSV(os.Getenv("NIGHTJAR_IGNORE_PATHS")))
 	ans, err := cli.AskWebGrounded(context.Background(), agentapi.AskOptions{
 		Question:           question,
 		Effort:             *effort,

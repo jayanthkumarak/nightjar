@@ -5,7 +5,10 @@ package cockpit
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -94,6 +97,7 @@ type Server struct {
 	now          func() time.Time
 	mux          *http.ServeMux
 	hub          *sseHub
+	csrfToken    string
 	mu           sync.RWMutex
 	purple       *purple.Scorecard
 	ignore       []string
@@ -120,11 +124,18 @@ func New(cfg Config) (*Server, error) {
 		cfg.RepoRoot, _ = os.Getwd()
 	}
 
+	var csrfToken string
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err == nil {
+		csrfToken = hex.EncodeToString(buf)
+	}
+
 	s := &Server{
 		cfg:          cfg,
 		now:          nowFn,
 		mux:          http.NewServeMux(),
 		hub:          newSSEHub(),
+		csrfToken:    csrfToken,
 		ignore:       append([]string(nil), cfg.IgnorePaths...),
 		surfaceCache: make(map[string]sessionSurfaceSummary),
 	}
@@ -224,6 +235,10 @@ func (s *Server) Handler() http.Handler {
 				writeJSONError(w, http.StatusForbidden, "cross-origin mutation blocked by loopback guard")
 				return
 			}
+			if r.Header.Get("Origin") != "" && s.csrfToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Nightjar-CSRF")), []byte(s.csrfToken)) != 1 {
+				writeJSONError(w, http.StatusForbidden, "CSRF token missing or invalid")
+				return
+			}
 			if r.ContentLength != 0 {
 				mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 				if err != nil || mediaType != "application/json" {
@@ -300,6 +315,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	s.mux.HandleFunc("GET /api/csrf-token", s.handleCSRFToken)
 	s.mux.HandleFunc("GET /api/brief", s.handleBrief)
 	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/alerts", s.handleAlerts)
@@ -319,6 +335,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/updates/apply", s.handleUpdatesApply)
 	s.mux.HandleFunc("POST /api/demo/scenario", s.handleDemoScenario)
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
+}
+
+func (s *Server) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": s.csrfToken})
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -1331,6 +1352,25 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 	ign := append([]string(nil), s.ignore...)
 	s.mu.RUnlock()
 	slice := hunt.BuildEvidenceSlice(rec.SessionKey, rec.SessionTreeID, events, hits, ign, hunt.DefaultMaxSliceChars)
+	// no_events and other skip reasons keep the historical proceed-to-L3 behaviour.
+	if slice.SkippedReason == "ignored_path" {
+		writeJSONError(w, http.StatusConflict, "session excluded by operator ignore paths")
+		return
+	}
+	// Packet has no ignore-paths field (defined in triage.go), so deep-triage
+	// drops ignored-path events here: indicators and the staged L3 case
+	// workspace (built from Packet.FullEvents) then never see them.
+	{
+		scrubber := redact.NewScrubber(ign)
+		filtered := make([]normalize.AgentEvent, 0, len(events))
+		for _, ev := range events {
+			if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+				continue
+			}
+			filtered = append(filtered, ev)
+		}
+		events = filtered
+	}
 
 	var decResp *decider.Response
 	if rec.DeciderJSON != "" && rec.DeciderJSON != "{}" {

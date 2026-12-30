@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -176,6 +177,28 @@ func newUpdatesTestServer(t *testing.T) (*cockpit.Server, *httptest.Server) {
 	return srv, ts
 }
 
+func fetchCSRFToken(t *testing.T, baseURL string) string {
+	t.Helper()
+	resp, err := http.Get(baseURL + "/api/csrf-token")
+	if err != nil {
+		t.Fatalf("GET /api/csrf-token: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/csrf-token, got %d", resp.StatusCode)
+	}
+	var body struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/csrf-token: %v", err)
+	}
+	if body.CSRFToken == "" {
+		t.Fatalf("empty csrf_token from /api/csrf-token")
+	}
+	return body.CSRFToken
+}
+
 func TestCockpitBlocksDNSRebindingHost(t *testing.T) {
 	srv, _ := newUpdatesTestServer(t)
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7744/api/updates", nil)
@@ -220,6 +243,7 @@ func TestCockpitApplyRejectsEmptyAndMalformedBody(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{not-json`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Nightjar-CSRF", fetchCSRFToken(t, ts.URL))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("malformed POST /api/updates/apply: %v", err)
@@ -233,6 +257,7 @@ func TestCockpitApplyRejectsEmptyAndMalformedBody(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"bogus"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Nightjar-CSRF", fetchCSRFToken(t, ts.URL))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("bogus-tool POST /api/updates/apply: %v", err)
@@ -248,6 +273,7 @@ func TestCockpitSameOriginApplyAccepted(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat","dry_run":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Nightjar-CSRF", fetchCSRFToken(t, ts.URL))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("same-origin POST /api/updates/apply: %v", err)
@@ -255,6 +281,58 @@ func TestCockpitSameOriginApplyAccepted(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on same-origin apply, got %d", resp.StatusCode)
+	}
+}
+
+func TestCockpitCSRFTokenRequiredForBrowserMutations(t *testing.T) {
+	_, ts := newUpdatesTestServer(t)
+
+	// (a) Browser-origin (same-origin Origin present) mutation without token => 403.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", ts.URL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no-token POST /api/updates/apply: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on browser mutation without CSRF token, got %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "CSRF token missing or invalid") {
+		t.Fatalf("expected CSRF error body, got %s", body)
+	}
+
+	// (b) Same request with a valid token => 200.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat","dry_run":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Nightjar-CSRF", fetchCSRFToken(t, ts.URL))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("with-token POST /api/updates/apply: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on browser mutation with CSRF token, got %d: %s", resp.StatusCode, body)
+	}
+
+	// (c) No Origin (CLI/Tern) and no token => exempt from CSRF check.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat","dry_run":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no-origin POST /api/updates/apply: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden && strings.Contains(string(body), "CSRF token missing or invalid") {
+		t.Fatalf("no-Origin mutation must be exempt from CSRF check, got %d: %s", resp.StatusCode, body)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on no-Origin mutation, got %d: %s", resp.StatusCode, body)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -507,6 +508,12 @@ func ValidateResponse(resp Response, questions map[string]Question) error {
 		if !ok {
 			return fmt.Errorf("decider response missing answer for question %q", name)
 		}
+		// Any probability map present must hold only probabilities in [0,1].
+		for k, p := range ans.Probabilities {
+			if p < 0 || p > 1 || math.IsNaN(p) || math.IsInf(p, 0) {
+				return fmt.Errorf("question %q: probability %q=%v out of [0,1]", name, k, p)
+			}
+		}
 		switch q.Type {
 		case "noul":
 			if ans.Noul == nil || *ans.Noul < 0 || *ans.Noul > 1 || math.IsNaN(*ans.Noul) {
@@ -515,6 +522,29 @@ func ValidateResponse(resp Response, questions map[string]Question) error {
 		case "choice":
 			if ans.Choice == "" {
 				return fmt.Errorf("question %q: empty choice", name)
+			}
+			if allowed := allowedChoices(q); len(allowed) > 0 {
+				found := false
+				for _, a := range allowed {
+					if ans.Choice == a || strings.EqualFold(ans.Choice, a) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return fmt.Errorf("question %q: choice %q not in allowed choices %v", name, ans.Choice, allowed)
+				}
+			}
+			if len(ans.Probabilities) > 0 {
+				selectedProb, ok := probabilityFor(ans.Probabilities, ans.Choice)
+				if !ok {
+					return fmt.Errorf("question %q: selected choice %q missing from probabilities", name, ans.Choice)
+				}
+				for k, p := range ans.Probabilities {
+					if p > selectedProb {
+						return fmt.Errorf("question %q: selected choice %q (prob %.4f) is not argmax; %q has %.4f", name, ans.Choice, selectedProb, k, p)
+					}
+				}
 			}
 			if err := validateProbSum(name, ans.Probabilities); err != nil {
 				return err
@@ -529,6 +559,50 @@ func ValidateResponse(resp Response, questions map[string]Question) error {
 		}
 	}
 	return nil
+}
+
+// allowedChoices extracts the defined choice IDs/labels for a question from
+// its Criteria (map keys for choice questions, or string elements).
+func allowedChoices(q Question) []string {
+	switch c := q.Criteria.(type) {
+	case map[string]string:
+		out := make([]string, 0, len(c))
+		for k := range c {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	case map[string]any:
+		out := make([]string, 0, len(c))
+		for k := range c {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	case []string:
+		return append([]string(nil), c...)
+	case []any:
+		out := make([]string, 0, len(c))
+		for _, v := range c {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func probabilityFor(probs map[string]float64, choice string) (float64, bool) {
+	if p, ok := probs[choice]; ok {
+		return p, true
+	}
+	for k, p := range probs {
+		if strings.EqualFold(k, choice) {
+			return p, true
+		}
+	}
+	return 0, false
 }
 
 func validateProbSum(name string, probs map[string]float64) error {

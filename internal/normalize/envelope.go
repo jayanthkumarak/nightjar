@@ -73,7 +73,7 @@ func WrapLocalRecord(line []byte, defaultDeviceID string, receivedAt time.Time) 
 	if err := json.Unmarshal(trimmed, &probe); err != nil {
 		return Envelope{}, fmt.Errorf("parse numbat record: %w", err)
 	}
-	deviceID := firstNonEmpty(probe.Endpoint.DeviceID, defaultDeviceID, "local")
+	deviceID := sanitizeDeviceID(firstNonEmpty(probe.Endpoint.DeviceID, defaultDeviceID, "local"))
 	if receivedAt.IsZero() {
 		receivedAt = time.Now().UTC()
 	}

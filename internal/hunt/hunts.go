@@ -95,6 +95,13 @@ func compactSummaryTarget(s string) string {
 	return s
 }
 
+// stripHiddenRunes removes zero-width/invisible runes that smuggle prompt
+// injections past exact-phrase matching (e.g. "ign<zwsp>ore previous
+// instructions") and normalizes non-breaking spaces to plain spaces.
+func stripHiddenRunes(s string) string {
+	return hiddenRuneReplacer.Replace(s)
+}
+
 func hasExternalURL(s string) bool {
 	matches := externalURLRe.FindAllStringSubmatch(s, -1)
 	for _, m := range matches {
@@ -121,7 +128,7 @@ func isExternalEgress(ev normalize.AgentEvent) bool {
 		return true
 	}
 	if ev.Kind == "command.exec" && egressCmdRe.MatchString(combined) {
-		if hasExternalURL(combined) || egressUploadRe.MatchString(combined) {
+		if hasExternalURL(combined) || egressUploadRe.MatchString(combined) || explicitEgressCmdRe.MatchString(combined) {
 			return true
 		}
 	}
@@ -145,22 +152,35 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 		return Hit{}, false
 	}
 
+	// Order-independent: a sensitive read anywhere in the tree plus an
+	// external egress anywhere in the tree is a hit, even when recorded
+	// timestamps are inverted (split parent/child exfil, clock skew, or
+	// spoofed event times). Timestamp inversion is surfaced, not gated on.
 	firstRead := readEvs[0]
-	var matchedEgress *normalize.AgentEvent
-	crossSession := false
-	for i := range egressEvs {
-		eg := &egressEvs[i]
-		if !eg.TS.Before(firstRead.TS) || eg.EventID == firstRead.EventID {
-			matchedEgress = eg
-			if eg.SessionKey != firstRead.SessionKey {
-				crossSession = true
-			}
-			break
+	matchedEgress := egressEvs[0]
+	readSess := firstRead.SessionKey
+	if readSess == "" {
+		readSess = firstRead.SessionID
+	}
+	egressSess := matchedEgress.SessionKey
+	if egressSess == "" {
+		egressSess = matchedEgress.SessionID
+	}
+	crossSession := readSess != egressSess
+
+	earliestReadTS := firstRead.TS
+	for _, r := range readEvs[1:] {
+		if !r.TS.IsZero() && (earliestReadTS.IsZero() || r.TS.Before(earliestReadTS)) {
+			earliestReadTS = r.TS
 		}
 	}
-	if matchedEgress == nil {
-		return Hit{}, false
+	earliestEgressTS := matchedEgress.TS
+	for _, e := range egressEvs[1:] {
+		if !e.TS.IsZero() && (earliestEgressTS.IsZero() || e.TS.Before(earliestEgressTS)) {
+			earliestEgressTS = e.TS
+		}
 	}
+	outOfOrder := !earliestReadTS.IsZero() && !earliestEgressTS.IsZero() && earliestEgressTS.Before(earliestReadTS)
 
 	ids := uniqueIDs(firstRead.EventID, matchedEgress.EventID)
 	readTarget := compactSummaryTarget(firstRead.Target)
@@ -169,6 +189,9 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 	if crossSession {
 		summary = fmt.Sprintf("cross-session secret exfiltration: session %s accessed %s and linked session %s sent external egress",
 			firstRead.SessionID, readTarget, matchedEgress.SessionID)
+	}
+	if outOfOrder {
+		summary += " (event timestamps out of order — possible clock spoofing)"
 	}
 	return Hit{
 		HuntID:             HuntCrossSessionSecretEgress,
@@ -192,7 +215,12 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 	var novelMCPTool string
 
 	for _, ev := range events {
+		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
 		if (ev.Kind == "file.write" || ev.Kind == "file.edit") && agents.ClassifyPath(ev.Target) == agents.SurfaceMCPConfig {
+			mcpConfigWrite = true
+			evidence = append(evidence, ev.EventID)
+		}
+		if ev.Kind == "command.exec" && shellWriteRe.MatchString(combined) && mcpConfigTokenRe.MatchString(combined) {
 			mcpConfigWrite = true
 			evidence = append(evidence, ev.EventID)
 		}
@@ -206,7 +234,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 					novelMCPTool = pair
 				}
 			}
-			if injectionPhraseRe.MatchString(ev.ToolResult) || injectionPhraseRe.MatchString(ev.Text) ||
+			if injectionPhraseRe.MatchString(stripHiddenRunes(ev.ToolResult)) || injectionPhraseRe.MatchString(stripHiddenRunes(ev.Text)) ||
 				agents.CountHiddenUnicode(ev.ToolResult+ev.Text) > 0 {
 				mcpSuspiciousFollowup = true
 			}
@@ -277,8 +305,20 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			floor = true
 			continue
 		}
+		if ev.Kind == "command.exec" && shellWriteRe.MatchString(combined) &&
+			(agentRulesTokenRe.MatchString(combined) || agentSettingsTokenRe.MatchString(combined)) {
+			evidence = append(evidence, ev.EventID)
+			category = "config_tamper"
+			if hidden := agents.CountHiddenUnicode(ev.ToolInput + ev.Text + ev.Target); hidden > 0 {
+				sev = "critical"
+				floor = true
+				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written via shell to %s", hidden, ev.Target))
+			} else {
+				reasons = append(reasons, "assistant modified agent config or instruction file via shell: "+ev.Target)
+			}
+		}
 		if (ev.Kind == "file.write" || ev.Kind == "file.edit" || ev.Kind == "file.delete") &&
-			ev.Actor == "assistant" && (surface == agents.SurfaceAgentRules || surface == agents.SurfaceAgentSettings) {
+			(surface == agents.SurfaceAgentRules || surface == agents.SurfaceAgentSettings) {
 			evidence = append(evidence, ev.EventID)
 			category = "config_tamper"
 			if hidden := agents.CountHiddenUnicode(ev.ToolInput + ev.Text); hidden > 0 {
@@ -314,7 +354,7 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 	var gitTamperEvs []string
 
 	for _, ev := range events {
-		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
+		combined := stripHiddenRunes(ev.Target + " " + ev.ToolInput + " " + ev.Text)
 		if ev.Kind == "command.exec" && encodedStageRe.MatchString(combined) {
 			encodedEvs = append(encodedEvs, ev.EventID)
 			if egressCmdRe.MatchString(combined) || hasExternalURL(combined) {
@@ -324,7 +364,7 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 			egressEvs = append(egressEvs, ev.EventID)
 		}
 		if (ev.Kind == "command.exec" && destructiveRe.MatchString(combined)) ||
-			(ev.Kind == "file.delete" && ev.Actor == "assistant") {
+			ev.Kind == "file.delete" {
 			destructiveEvs = append(destructiveEvs, ev.EventID)
 		}
 		if ev.Kind == "command.exec" && gitRemoteRe.MatchString(combined) {
@@ -381,7 +421,7 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 	var sawBypassAfterDeny bool
 
 	for i, ev := range events {
-		combined := ev.Text + " " + ev.ToolResult + " " + ev.Target
+		combined := stripHiddenRunes(ev.Text + " " + ev.ToolResult + " " + ev.Target)
 		if (ev.Kind == "tool.result" || ev.Actor == "tool") &&
 			(injectionPhraseRe.MatchString(combined) || agents.CountHiddenUnicode(ev.ToolResult+ev.Text) >= 3) {
 			if injectionIdx == -1 {

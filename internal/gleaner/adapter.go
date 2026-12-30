@@ -49,7 +49,10 @@ type Result struct {
 
 // ExportRedactedNDJSON scrubs an existing Numbat NDJSON log with Nightjar's
 // mandatory session-scoped redaction scrubber before any batch upload so raw
-// secrets never leave the machine even during Mode 3/4 Gleaner runs.
+// secrets never leave the machine even during Mode 3/4 Gleaner runs. Mode 4
+// (RunDetectorTune) also calls this to materialise a per-run redacted export
+// (in a fresh private temp dir) before invoking `gleaner compare`; the raw
+// source NDJSON is never passed to Gleaner in either mode.
 func ExportRedactedNDJSON(srcPath, dstPath string, ignorePaths []string) (lines int, redactions int, err error) {
 	in, err := os.Open(srcPath)
 	if err != nil {
@@ -139,7 +142,16 @@ func RunBatchAudit(ctx context.Context, opts BatchOptions) (Result, error) {
 
 // RunDetectorTune builds or runs Guardian Mode 4 (detector comparison + canary
 // PR replay) via upstream Gleaner to continuously improve Numbat YAML rules.
+// Before building the compare command it materialises a redacted export of
+// SourceNDJSON via ExportRedactedNDJSON — the same mechanism Mode 3 uses —
+// in a fresh per-run private temp dir, and passes only that export as
+// --input; the raw source NDJSON never reaches Gleaner. The export is
+// created even under DryRun (mirroring Mode 3) so the printed command's
+// --input path exists and can be inspected.
 func RunDetectorTune(ctx context.Context, opts TuneOptions) (Result, error) {
+	if opts.ZeroDataRet {
+		return Result{}, fmt.Errorf("Perplexity Batch API returns HTTP 403 for Zero Data Retention (ZDR) orgs; run live /v1/decisions instead of gleaner compare")
+	}
 	bin := opts.GleanerBin
 	if bin == "" {
 		bin = "gleaner"
@@ -148,6 +160,23 @@ func RunDetectorTune(ctx context.Context, opts TuneOptions) (Result, error) {
 	if mode == "" {
 		mode = "report"
 	}
+
+	// Materialise a redacted export (per-run private temp dir, never a
+	// predictable shared /tmp path) and hand Gleaner only that export.
+	var exportPath string
+	var lines, redactions int
+	if opts.SourceNDJSON != "" {
+		exportDir, err := os.MkdirTemp("", "nightjar-gleaner-tune-")
+		if err != nil {
+			return Result{}, fmt.Errorf("mkdir redacted export dir: %w", err)
+		}
+		exportPath = filepath.Join(exportDir, "records.redacted.ndjson")
+		lines, redactions, err = ExportRedactedNDJSON(opts.SourceNDJSON, exportPath, opts.IgnorePaths)
+		if err != nil {
+			return Result{}, fmt.Errorf("export redacted records for gleaner compare: %w", err)
+		}
+	}
+
 	args := []string{"compare", "--canary", mode}
 	if opts.ConfigPath != "" {
 		args = append(args, "--config", opts.ConfigPath)
@@ -155,12 +184,15 @@ func RunDetectorTune(ctx context.Context, opts TuneOptions) (Result, error) {
 	if opts.RulesDir != "" {
 		args = append(args, "--rules-dir", opts.RulesDir)
 	}
-	if opts.SourceNDJSON != "" {
-		args = append(args, "--input", opts.SourceNDJSON)
+	if exportPath != "" {
+		args = append(args, "--input", exportPath)
 	}
 	res := Result{
-		Command: append([]string{bin}, args...),
-		DryRun:  opts.DryRun,
+		RedactedExportPath: exportPath,
+		ExportedLines:      lines,
+		RedactionsApplied:  redactions,
+		Command:            append([]string{bin}, args...),
+		DryRun:             opts.DryRun,
 	}
 	if opts.DryRun {
 		return res, nil

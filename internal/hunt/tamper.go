@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -56,13 +57,7 @@ func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.Tamp
 		curr, err := hashFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
-				if prev != "" {
-					ev := store.TamperEvent{
-						Kind:      "hook_config_deleted",
-						Target:    p,
-						Detail:    fmt.Sprintf("watched config deleted (baseline sha256=%s)", prev[:12]),
-						CreatedAt: now,
-					}
+				if ev, ok := transitionEvent(p, prev, "", now); ok {
 					detected = append(detected, ev)
 					m.baseline[p] = ""
 					if st != nil {
@@ -71,21 +66,22 @@ func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.Tamp
 				}
 				continue
 			}
-			return detected, fmt.Errorf("re-hash %s: %w", p, err)
-		}
-		if curr != prev {
-			kind := "hook_config_drift"
-			detail := fmt.Sprintf("sha256 changed %s -> %s", shortHash(prev), shortHash(curr))
-			if prev == "" {
-				kind = "hook_config_created"
-				detail = fmt.Sprintf("file created sha256=%s", shortHash(curr))
-			}
+			// Unreadable config must not halt ingestion (NJ-RT-14):
+			// record a tamper event, keep the baseline unchanged so a
+			// later readable drift still re-detects, and continue.
 			ev := store.TamperEvent{
-				Kind:      kind,
+				Kind:      "hook_config_unreadable",
 				Target:    p,
-				Detail:    detail,
+				Detail:    fmt.Sprintf("watched config unreadable: %v", err),
 				CreatedAt: now,
 			}
+			detected = append(detected, ev)
+			if st != nil {
+				_ = st.RecordTamper(ctx, ev)
+			}
+			continue
+		}
+		if ev, ok := transitionEvent(p, prev, curr, now); ok {
 			detected = append(detected, ev)
 			m.baseline[p] = curr
 			if st != nil {
@@ -96,9 +92,87 @@ func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.Tamp
 	return detected, nil
 }
 
-// Rebaseline re-snapshots the SHA-256 hashes of all watched files after an
-// authorized tool upgrade (such as `numbat hook install`) so legitimate hook
-// refreshes do not trigger false-positive tamper alerts.
+// transitionEvent builds the drift/created/deleted TamperEvent for a
+// baseline transition prev -> curr, where curr == "" means the file is
+// now absent. ok is false when prev == curr (no event).
+func transitionEvent(p, prev, curr string, now time.Time) (store.TamperEvent, bool) {
+	if curr == prev {
+		return store.TamperEvent{}, false
+	}
+	if curr == "" {
+		return store.TamperEvent{
+			Kind:      "hook_config_deleted",
+			Target:    p,
+			Detail:    fmt.Sprintf("watched config deleted (baseline sha256=%s)", shortHash(prev)),
+			CreatedAt: now,
+		}, true
+	}
+	if prev == "" {
+		return store.TamperEvent{
+			Kind:      "hook_config_created",
+			Target:    p,
+			Detail:    fmt.Sprintf("file created sha256=%s", shortHash(curr)),
+			CreatedAt: now,
+		}, true
+	}
+	return store.TamperEvent{
+		Kind:      "hook_config_drift",
+		Target:    p,
+		Detail:    fmt.Sprintf("sha256 changed %s -> %s", shortHash(prev), shortHash(curr)),
+		CreatedAt: now,
+	}, true
+}
+
+// RebaselinePaths re-snapshots only the listed paths that are already in
+// the baseline map (e.g. hook configs touched by an authorized refresh).
+// A changed or absent-transition produces the same drift/created/deleted
+// event Check would record, the baseline is updated, and the event is
+// recorded in st when non-nil. Paths not in the baseline are ignored.
+func (m *TamperMonitor) RebaselinePaths(ctx context.Context, st store.Store, paths []string) ([]store.TamperEvent, error) {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var events []store.TamperEvent
+	now := time.Now().UTC()
+	for _, p := range paths {
+		prev, ok := m.baseline[p]
+		if !ok {
+			continue
+		}
+		curr, err := hashFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if ev, changed := transitionEvent(p, prev, "", now); changed {
+					events = append(events, ev)
+					m.baseline[p] = ""
+					if st != nil {
+						_ = st.RecordTamper(ctx, ev)
+					}
+				}
+				continue
+			}
+			return events, fmt.Errorf("rebaseline hash %s: %w", p, err)
+		}
+		if ev, changed := transitionEvent(p, prev, curr, now); changed {
+			events = append(events, ev)
+			m.baseline[p] = curr
+			if st != nil {
+				_ = st.RecordTamper(ctx, ev)
+			}
+		}
+	}
+	return events, nil
+}
+
+// Rebaseline silently re-snapshots the SHA-256 hashes of all watched files
+// after an authorized tool upgrade (such as `numbat hook install`) so
+// legitimate hook refreshes do not trigger false-positive tamper alerts.
+// Only paths that hash without error (or are absent) are snapshotted and
+// nothing is recorded; an unreadable path returns an error. Kept for
+// callers that pass it as a func() error; prefer RebaselinePaths where a
+// store and the touched paths are known so the diff is recorded.
 func (m *TamperMonitor) Rebaseline() error {
 	if m == nil {
 		return nil
@@ -120,12 +194,33 @@ func (m *TamperMonitor) Rebaseline() error {
 }
 
 func hashFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	h := sha256.New()
+	if fi.Mode()&os.ModeSymlink != 0 {
+		linkTarget, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(linkTarget))
+		h.Write([]byte{0})
+		if f, err := os.Open(path); err == nil {
+			_, _ = io.Copy(h, io.LimitReader(f, 10<<20))
+			_ = f.Close()
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := io.Copy(h, io.LimitReader(f, 10<<20)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func shortHash(h string) string {

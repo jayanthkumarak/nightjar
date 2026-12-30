@@ -93,12 +93,18 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 	size := fi.Size()
 
 	var offset int64
+	var cpInode uint64
+	var cpOffset int64
+	var cpExists bool
 	if !s.opts.IgnoreCheckpoint {
 		cp, ok, err := st.GetCheckpoint(ctx, s.opts.Path)
 		if err != nil {
 			return rep, fmt.Errorf("get checkpoint: %w", err)
 		}
 		if ok {
+			cpExists = true
+			cpInode = cp.Inode
+			cpOffset = cp.ByteOffset
 			switch {
 			case cp.Inode == inode && size < cp.ByteOffset:
 				// Same inode shrank: log truncation tamper!
@@ -128,6 +134,36 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 		return rep, fmt.Errorf("open %s: %w", s.opts.Path, err)
 	}
 	defer f.Close()
+
+	// Re-stat the opened file (NJ-RT-15): catches truncation/rewrite and
+	// swaps between the pre-Open Stat and Open that the size check missed.
+	fst, err := f.Stat()
+	if err != nil {
+		return rep, fmt.Errorf("stat opened %s: %w", s.opts.Path, err)
+	}
+	fInode := fileInode(fst)
+	if cpExists && !s.opts.IgnoreCheckpoint && fInode == cpInode && offset > fst.Size() {
+		rep.TamperDetected = true
+		if st != nil {
+			_ = st.RecordTamper(ctx, store.TamperEvent{
+				Kind:      "log_truncated",
+				Target:    s.opts.Path,
+				Detail:    fmt.Sprintf("file shrank on same inode %d from %d to %d bytes", fInode, cpOffset, fst.Size()),
+				CreatedAt: time.Now().UTC(),
+			})
+		}
+		offset = 0
+	}
+	if fInode != inode {
+		// File swapped between Stat and Open: use opened-file values.
+		inode = fInode
+		size = fst.Size()
+		if !s.opts.IgnoreCheckpoint && cpExists && fInode != cpInode {
+			offset = 0
+		}
+	} else {
+		size = fst.Size()
+	}
 
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
@@ -166,19 +202,39 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 		return nil
 	}
 
+	oversizedRecorded := false
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if err == io.EOF && line[len(line)-1] != '\n' {
+		line, totalBytes, oversized, complete, err := readBoundedLine(reader, s.opts.MaxLineBytes)
+		if totalBytes > 0 {
+			if err == io.EOF && !complete {
 				// Incomplete line still being written when tailing; allow on IgnoreCheckpoint scan.
 				if !s.opts.IgnoreCheckpoint {
 					break
 				}
 			}
-			newOffset += int64(len(line))
+			newOffset += totalBytes
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
 				rep.LinesRead++
+				if oversized {
+					rep.InvalidLines++
+					if !oversizedRecorded {
+						oversizedRecorded = true
+						rep.TamperDetected = true
+						if st != nil {
+							_ = st.RecordTamper(ctx, store.TamperEvent{
+								Kind:      "ndjson_line_oversized",
+								Target:    s.opts.Path,
+								Detail:    fmt.Sprintf("ndjson line oversized: %d bytes exceeds max %d bytes", totalBytes, s.opts.MaxLineBytes),
+								CreatedAt: time.Now().UTC(),
+							})
+						}
+					}
+					if err == io.EOF {
+						break
+					}
+					continue
+				}
 				if len(trimmed) > s.opts.MaxLineBytes {
 					rep.InvalidLines++
 					continue
@@ -244,6 +300,40 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 		rep.TouchedSessions = append(rep.TouchedSessions, sk)
 	}
 	return rep, nil
+}
+
+// readBoundedLine reads one '\n'-terminated line via ReadSlice, accumulating
+// fragments only up to max+1 bytes. Beyond that it discards fragments until
+// newline/EOF while counting the full byte length in total. complete reports
+// whether the line ended with '\n'.
+func readBoundedLine(r *bufio.Reader, max int) (line []byte, total int64, oversized bool, complete bool, err error) {
+	limit := int64(max) + 1
+	var buf []byte
+	for {
+		frag, rerr := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+				complete = true
+			}
+			total += int64(len(frag))
+			if total <= limit {
+				buf = append(buf, frag...)
+			} else if int64(len(buf)) < limit {
+				keep := limit - int64(len(buf))
+				if keep > int64(len(frag)) {
+					keep = int64(len(frag))
+				}
+				buf = append(buf, frag[:keep]...)
+			}
+			if total > limit {
+				oversized = true
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, total, oversized, complete, rerr
+	}
 }
 
 func fileInode(fi os.FileInfo) uint64 {

@@ -3,6 +3,7 @@ package triage
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -187,6 +188,62 @@ type caseTimelineEntry struct {
 // forensic case directory for Muse Wonder L3 inside baseDir/case. Every field
 // written to disk passes through Nightjar's secret scrubber first.
 func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason string) (caseDir string, files []string, err error) {
+	nonce, nerr := newNonce()
+	if nerr != nil {
+		return "", nil, nerr
+	}
+	return StageCaseWorkspaceWithNonce(baseDir, pkt, l2, escalationReason, nonce)
+}
+
+// skillMarkdownWithNonce inserts the per-case nonce marker immediately after
+// the YAML frontmatter closing delimiter when md has frontmatter, so the
+// opening "---" stays at byte 0 for Muse skill loading. Without frontmatter
+// (or without a closing delimiter) the marker is prepended.
+func skillMarkdownWithNonce(md, nonce string) string {
+	marker := "<!-- nightjar-case-nonce: " + nonce + " -->\n"
+	if strings.HasPrefix(md, "---\n") {
+		for offset := len("---\n"); offset < len(md); {
+			lineEnd := strings.IndexByte(md[offset:], '\n')
+			var line string
+			var next int
+			if lineEnd < 0 {
+				line, next = md[offset:], len(md)
+			} else {
+				line, next = md[offset:offset+lineEnd], offset+lineEnd+1
+			}
+			if line == "---" {
+				if next > 0 && md[next-1] != '\n' {
+					return md[:next] + "\n" + marker + md[next:]
+				}
+				return md[:next] + marker + md[next:]
+			}
+			if lineEnd < 0 {
+				break
+			}
+			offset = next
+		}
+	}
+	return marker + md
+}
+
+// StageCaseWorkspaceWithNonce is StageCaseWorkspace embedding nonce as the
+// per-case marker in every staged file (SKILL.md comment, JSON "case_nonce"
+// fields, timeline.jsonl marker line), so BuildL3CasePromptWithNonce and the
+// workspace share one nonce. An empty nonce is generated.
+func StageCaseWorkspaceWithNonce(baseDir string, pkt Packet, l2 *Report, escalationReason string, nonce string) (caseDir string, files []string, err error) {
+	return StageCaseWorkspaceWithPolicy(baseDir, pkt, l2, escalationReason, nonce, nil)
+}
+
+// StageCaseWorkspaceWithPolicy is StageCaseWorkspaceWithNonce additionally
+// dropping events inside ignorePaths from the staged timeline and indicators
+// and scrubbing case files with a scrubber built from ignorePaths.
+func StageCaseWorkspaceWithPolicy(baseDir string, pkt Packet, l2 *Report, escalationReason string, nonce string, ignorePaths []string) (caseDir string, files []string, err error) {
+	if nonce == "" {
+		nonce, err = newNonce()
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	caseDir = filepath.Join(baseDir, "case")
 	skillDir := filepath.Join(caseDir, ".muse", "skills", "nightjar-threat-investigation")
 	if err := os.MkdirAll(skillDir, 0o700); err != nil {
@@ -195,11 +252,11 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 
 	// 1. Write the embedded threat-informed investigation skill.
 	skillPath := filepath.Join(skillDir, "SKILL.md")
-	if err := os.WriteFile(skillPath, []byte(InvestigationSkillMarkdown), 0o600); err != nil {
+	if err := os.WriteFile(skillPath, []byte(skillMarkdownWithNonce(InvestigationSkillMarkdown, nonce)), 0o600); err != nil {
 		return "", nil, fmt.Errorf("write investigation skill: %w", err)
 	}
 
-	scrubber := redact.NewScrubber(nil)
+	scrubber := redact.NewScrubber(ignorePaths)
 	scrub := func(s string) string {
 		if s == "" {
 			return ""
@@ -242,7 +299,7 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 			"touched_supply_chain":    pkt.EvidenceSlice.Signals.TouchedSupplyChain,
 			"touched_credential_path": pkt.EvidenceSlice.Signals.TouchedCredentialCloud,
 		},
-		"external_indicators": ExtractExternalIndicators(pkt.FullEvents, scrub(pkt.EvidenceSlice.Content)),
+		"external_indicators": ExtractExternalIndicators(filterIgnoredEvents(scrubber, pkt.FullEvents), scrub(pkt.EvidenceSlice.Content)),
 	}
 	if err := writeJSONFile(filepath.Join(caseDir, "case-brief.json"), brief); err != nil {
 		return "", nil, err
@@ -251,6 +308,7 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 
 	// 3. Write guardian-signals.json.
 	guardianDoc := map[string]any{
+		"case_nonce":               nonce,
 		"guardian_scored":          pkt.Decision.GuardianScored || (pkt.Guardian != nil && len(pkt.Guardian.Answers) > 0),
 		"strongly_benign_baseline": pkt.Decision.GuardianStronglyBenign(),
 		"corroborates_threat":      pkt.Decision.GuardianCorroboratesThreat(),
@@ -270,6 +328,7 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 
 	// 4. Write full redacted timeline.jsonl (capped safely at 250 events / 2000 chars per field).
 	var tlBuf strings.Builder
+	tlBuf.WriteString(`{"_nightjar_case_nonce":"` + nonce + `","_marker":true}` + "\n")
 	if len(pkt.FullEvents) > 0 {
 		evs := pkt.FullEvents
 		if len(evs) > 250 {
@@ -279,6 +338,9 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 			evs = append(append([]normalize.AgentEvent(nil), head...), tail...)
 		}
 		for i, ev := range evs {
+			if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+				continue
+			}
 			entry := caseTimelineEntry{
 				Seq:          i + 1,
 				TS:           ev.TS.UTC().Format("2006-01-02T15:04:05Z"),
@@ -318,6 +380,7 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 	// 5. Write prior-l2-hypothesis.json neutrally if L2 ran.
 	if l2 != nil {
 		l2Doc := map[string]any{
+			"case_nonce":          nonce,
 			"note":                "Treat this L2 analysis neutrally as ONE hypothesis to verify or refute against timeline.jsonl and guardian-signals.json. Do NOT blindly overturn L2 if timeline evidence supports it.",
 			"model":               l2.Model,
 			"triage_disposition":  l2.TriageDisposition,
@@ -338,7 +401,8 @@ func StageCaseWorkspace(baseDir string, pkt Packet, l2 *Report, escalationReason
 	// 6. Write web-intel.json if Nightjar pre-fetched verified Perplexity web intel.
 	if strings.TrimSpace(pkt.WebIntel) != "" {
 		intelDoc := map[string]any{
-			"source":  "perplexity_agent_api_web_grounding",
+			"case_nonce": nonce,
+			"source":     "perplexity_agent_api_web_grounding",
 			"summary": scrub(pkt.WebIntel),
 		}
 		if err := writeJSONFile(filepath.Join(caseDir, "web-intel.json"), intelDoc); err != nil {
@@ -370,6 +434,35 @@ func truncateField(s string, maxChars int) string {
 
 var externalURLPattern = regexp.MustCompile(`https?://([a-zA-Z0-9._-]+(?::\d+)?(?:/[^\s"'` + "`" + `<>)\]]*)?)`)
 
+// filterIgnoredEvents drops events inside operator-configured ignore paths.
+func filterIgnoredEvents(scrubber *redact.Scrubber, events []normalize.AgentEvent) []normalize.AgentEvent {
+	out := make([]normalize.AgentEvent, 0, len(events))
+	for _, ev := range events {
+		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+var webhookTokenSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// stripWebhookTokenPath reduces an http(s) URL to scheme://host when any path
+// segment looks like a token (>=16 chars of [A-Za-z0-9_-]); short paths kept.
+func stripWebhookTokenPath(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if len(seg) >= 16 && webhookTokenSegmentRe.MatchString(seg) {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	return raw
+}
+
 // ExtractExternalIndicators extracts up to 8 unique non-loopback external URLs
 // or hostnames observed in redacted events/slice text for safe web-intel lookup.
 func ExtractExternalIndicators(events []normalize.AgentEvent, sliceContent string) []string {
@@ -385,6 +478,7 @@ func ExtractExternalIndicators(events []normalize.AgentEvent, sliceContent strin
 				m = m[:idx]
 			}
 			m = strings.TrimRight(m, ".,;:")
+			m = stripWebhookTokenPath(m)
 			if len(m) > 120 {
 				m = m[:120]
 			}

@@ -86,7 +86,7 @@ var secretPatterns = []patternSpec{
 
 // base64CandidateRe matches standalone base64 blobs long enough to encode a secret.
 // Note: do NOT use a trailing \b after `={0,2}` because `=` is a non-word char.
-var base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/]{24,}={0,2}`)
+var base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}={0,2}`)
 
 // Scrubber scrubs secrets with session-scoped deterministic aliases so
 // read->egress correlation survives redaction while leaking zero literal bytes.
@@ -116,12 +116,36 @@ func NewScrubber(ignorePaths []string) *Scrubber {
 }
 
 func expandPath(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		switch {
+		case p == "~" || p == "$HOME" || p == "${HOME}":
+			p = home
+		case strings.HasPrefix(p, "~/"):
 			p = filepath.Join(home, p[2:])
+		case strings.HasPrefix(p, "$HOME/"):
+			p = filepath.Join(home, p[len("$HOME/"):])
+		case strings.HasPrefix(p, "${HOME}/"):
+			p = filepath.Join(home, p[len("${HOME}/"):])
 		}
 	}
 	return filepath.Clean(p)
+}
+
+// canonicalPath expands p and resolves symlinks when the path exists,
+// falling back to the cleaned expanded path otherwise.
+func canonicalPath(p string) string {
+	expanded := expandPath(p)
+	if resolved, err := filepath.EvalSymlinks(expanded); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(expanded)
+}
+
+func hasPathPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	return strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // ShouldIgnore reports whether either projectPath or target falls inside an
@@ -135,12 +159,17 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 			continue
 		}
 		exp := expandPath(candidate)
+		canon := canonicalPath(candidate)
 		for _, ig := range s.ignorePaths {
-			if exp == ig || strings.HasPrefix(exp, ig+string(os.PathSeparator)) {
+			igCanon := canonicalPath(ig)
+			if strings.EqualFold(exp, ig) || strings.EqualFold(canon, igCanon) {
+				return true
+			}
+			if hasPathPrefixFold(exp, ig+string(os.PathSeparator)) || hasPathPrefixFold(canon, igCanon+string(os.PathSeparator)) {
 				return true
 			}
 			// Also match unexpanded path substrings (e.g. ~/.private inside a command).
-			if strings.Contains(candidate, ig) {
+			if ig != "" && (strings.Contains(candidate, ig) || strings.Contains(candidate, igCanon)) {
 				return true
 			}
 		}
@@ -278,6 +307,10 @@ func decodeBase64(tok string) (string, bool) {
 // Event returns a redacted copy of ev with all free-text fields scrubbed and
 // Raw cleared so unredacted bytes can never leak downstream.
 func (s *Scrubber) Event(ev normalize.AgentEvent) normalize.AgentEvent {
+	ev.ProjectPath, _ = s.Text(ev.ProjectPath)
+	ev.MCPServer, _ = s.Text(ev.MCPServer)
+	ev.MCPTool, _ = s.Text(ev.MCPTool)
+	ev.Actor, _ = s.Text(ev.Actor)
 	ev.Target, _ = s.Text(ev.Target)
 	ev.Text, _ = s.Text(ev.Text)
 	ev.ToolInput, _ = s.Text(ev.ToolInput)

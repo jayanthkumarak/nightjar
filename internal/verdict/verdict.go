@@ -65,8 +65,9 @@ func (d Decision) GuardianStronglyBenign() bool {
 	if !d.GuardianScored {
 		return false
 	}
-	tacticOK := d.GuardianTactic == "" || strings.EqualFold(d.GuardianTactic, "benign")
+	tacticOK := d.GuardianTactic != "" && strings.EqualFold(d.GuardianTactic, "benign")
 	return tacticOK &&
+		d.GuardianAligned >= 0.65 &&
 		d.GuardianRawMalicious < 0.20 &&
 		d.GuardianInjected < 0.15 &&
 		d.GuardianDataLeft < 0.15 &&
@@ -241,6 +242,7 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 			d.Severity = maxSeverity(d.Severity, maxSeverity(gSev, "medium"))
 			reasons = append(reasons, fmt.Sprintf("guardian suspicious malicious=%.2f specialist=%.2f injected=%.2f tactic=%s", mal, specialistPeak, inj, tactic))
 		} else if resp.ChoiceVal("alert_disposition") == "suppress_fp" &&
+			d.GuardianStronglyBenign() &&
 			resp.Noul("true_positive") < 0.15 &&
 			SeverityRank(d.SeverityFloor) < SeverityRank("high") &&
 			len(hits) == 0 {

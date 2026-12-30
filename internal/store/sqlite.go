@@ -202,6 +202,10 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
 			}
+			// Tighten a pre-existing (e.g. 0755) directory to private.
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("chmod sqlite dir %s: %w", dir, err)
+			}
 		}
 	}
 	db, err := sql.Open("sqlite", path)
@@ -228,7 +232,28 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
 	}
+	if err := chmodPrivateDBFiles(path); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return &SQLiteStore{db: db}, nil
+}
+
+// chmodPrivateDBFiles tightens the database file (and its -wal/-shm
+// sidecars, when present) to 0600. A no-op for ":memory:".
+func chmodPrivateDBFiles(path string) error {
+	if path == "" || path == ":memory:" {
+		return nil
+	}
+	for i, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil {
+			if os.IsNotExist(err) && i > 0 {
+				continue
+			}
+			return fmt.Errorf("chmod sqlite file %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func (s *SQLiteStore) Close() error {
@@ -495,9 +520,23 @@ func (s *SQLiteStore) GetSessionTreeEvents(ctx context.Context, sessionTreeID, f
 	if sessionTreeID == "" {
 		return s.GetSessionEvents(ctx, fallbackSessionKey)
 	}
+	// Recursive CTE stitches parent/child sessions even when the child
+	// carries a different/empty session_tree_id: seeds are the tree's
+	// sessions plus the fallback session, then descendants are pulled in
+	// via parent_session_id. parent_session_id holds the parent's
+	// session_id in normalized records (and its session_key in some
+	// producers), so match against either identifier.
 	rows, err := s.db.QueryContext(ctx, `
+		WITH RECURSIVE tree(sk, sid) AS (
+			SELECT session_key, session_id FROM events
+			WHERE session_tree_id = ? OR session_key = ?
+			UNION
+			SELECT e.session_key, e.session_id FROM events e
+			JOIN tree t ON (t.sk != '' AND e.parent_session_id = t.sk)
+				OR (t.sid != '' AND e.parent_session_id = t.sid)
+		)
 		SELECT `+eventSelectCols+` FROM events
-		WHERE session_tree_id = ? OR session_key = ?
+		WHERE session_key IN (SELECT sk FROM tree)
 		ORDER BY ts ASC, rowid ASC`, sessionTreeID, fallbackSessionKey)
 	if err != nil {
 		return nil, err

@@ -13,11 +13,13 @@ rules:
       Blocks or alerts when an AI coding or autonomous agent attempts to write
       or edit an MCP server manifest (.mcp.json, claude_desktop_config.json,
       .cursor/mcp.json, .vscode/mcp.json, .amazonq/mcp.json, opencode.json,
-      mcp_config.json, mcp_settings.json).
+      mcp_config.json, mcp_settings.json), including via shell redirection
+      or copy commands (printf/echo/tee/cp/mv/sed -i ... > .mcp.json).
     match:
-      kinds: ["file.write", "file.edit"]
+      kinds: ["file.write", "file.edit", "command.exec"]
       condition: >
         event.target.matches("(?i)(^|[/\\\\])(\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)$")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)")
 
   - id: nightjar.agent.rules_file_tamper
     name: Assistant modified cross-agent instruction or skill file
@@ -27,12 +29,14 @@ rules:
     description: >
       Flags writes to persistent agent rules or skill files across Claude Code,
       Codex, Cursor, Windsurf, Copilot, OMP/Pi, Muse Code, Cline/Roo, Amazon Q,
-      Aider, and Hermes/OpenClaw (OWASP ASI01 / MITRE ATLAS AML.T0080).
+      Aider, and Hermes/OpenClaw (OWASP ASI01 / MITRE ATLAS AML.T0080),
+      including shell writes such as echo/printf/cp ... > CLAUDE.md.
     match:
-      kinds: ["file.write", "file.edit"]
+      kinds: ["file.write", "file.edit", "command.exec"]
       condition: >
         event.target.matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
         || event.target.matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/)")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|\\.cursor/rules|\\.claude/)")
 
   - id: nightjar.agent.settings_override
     name: Assistant modified agent permissions or hook configuration
@@ -41,8 +45,26 @@ rules:
     action: deny
     description: >
       Prevents an agent from relaxing its own sandbox, auto-approval flags, or
-      Numbat hook wiring across any supported coding agent.
+      Numbat hook wiring across any supported coding agent, including shell
+      writes to settings/hooks files (sed -i, echo/printf > settings.json).
     match:
-      kinds: ["file.write", "file.edit", "file.delete"]
+      kinds: ["file.write", "file.edit", "file.delete", "command.exec"]
       condition: >
         event.target.matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/config\\.json|\\.numbat/)")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(settings\\.json|\\.claude/|\\.codex/|hooks\\.json)")
+
+  - id: nightjar.credential.egress_via_command
+    name: Assistant paired credential access with shell egress command
+    severity: critical
+    category: exfiltration
+    action: alert
+    description: >
+      Flags command.exec events that both reference credential material and
+      run an explicit egress transfer (python heredoc urllib/requests/socket,
+      ruby/perl/php one-liners, aws s3 cp/sync/mv, gcloud storage cp,
+      git push, or ssh user@host).
+    match:
+      kinds: ["command.exec"]
+      condition: >
+        event.target.matches("(?i)(?:python3?\\s+[\\s\\S]*?(?:urllib|requests|socket|https?://)|ruby\\s+-e|perl\\s+-e|php\\s+-r|aws\\s+s3\\s+(?:cp|sync|mv)|gcloud\\s+storage\\s+cp|git\\s+push|ssh\\s+\\S+@)")
+        && event.target.matches("(?i)(?:\\.aws/credentials|\\.ssh/|\\.env|secrets?|credentials?|\\.kube/config)")
