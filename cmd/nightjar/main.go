@@ -361,6 +361,23 @@ func splitCSV(v string) []string {
 	return out
 }
 
+// hookManagedPaths filters cfgs to hook-managed install targets only:
+// paths containing "hook" (case-insensitive) or whose basename contains
+// "settings" (numbat hook install targets agent settings/hook configs).
+// RebaselinePaths must be scoped to these so a hook refresh never
+// silently re-baselines unrelated tamper-monitored files.
+func hookManagedPaths(cfgs []string) []string {
+	var out []string
+	for _, p := range cfgs {
+		lower := strings.ToLower(p)
+		base := strings.ToLower(filepath.Base(p))
+		if strings.Contains(lower, "hook") || strings.Contains(base, "settings") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // appendWatchCandidates appends known project/home config candidates that
 // may be absent at startup (the TamperMonitor baselines absent files as
 // "" so later creation is detected) when not already present in cfgs.
@@ -496,7 +513,7 @@ func cmdWatch(args []string) error {
 	cfgs := splitCSV(*watchCfgCSV)
 	if len(cfgs) == 0 {
 		home, _ := os.UserHomeDir()
-		_, cfgs = agents.DiscoverInstalled(home, "")
+		_, cfgs = agents.DiscoverInstalled(home, *repoRoot)
 		cfgs = appendWatchCandidates(cfgs, home, *repoRoot)
 	}
 	var tm *hunt.TamperMonitor
@@ -542,7 +559,7 @@ func cmdWatch(args []string) error {
 
 	var onHooksRefreshed func() error
 	if tm != nil {
-		hookFiles := cfgs
+		hookFiles := hookManagedPaths(cfgs)
 		onHooksRefreshed = func() error {
 			_, err := tm.RebaselinePaths(context.Background(), st, hookFiles)
 			return err
@@ -881,6 +898,9 @@ func cmdGate(args []string) error {
 		if !ok || !(header == "data:image/png;base64" || header == "data:image/jpeg;base64" || header == "data:image/gif;base64" || header == "data:image/webp;base64") {
 			return fmt.Errorf("invalid image data URL at index %d", i)
 		}
+		if data == "" {
+			return fmt.Errorf("invalid image data URL at index %d", i)
+		}
 		if _, err := base64.StdEncoding.DecodeString(data); err != nil {
 			return fmt.Errorf("invalid image data URL at index %d", i)
 		}
@@ -888,6 +908,13 @@ func cmdGate(args []string) error {
 
 	// Scrub intent/action/payload so secrets under ignored paths never leave.
 	scrubber := redact.NewScrubber(splitCSV(*ignoreCSV))
+	if scrubber.ShouldIgnore(*intent, *action, payload) {
+		return json.NewEncoder(os.Stdout).Encode(decider.GateDecision{
+			Action:           "ask",
+			Reason:           "content touches operator-ignored path; not sent to Guardian",
+			FailSafeFallback: true,
+		})
+	}
 	scrubbedIntent, _ := scrubber.Text(*intent)
 	scrubbedAction, _ := scrubber.Text(*action)
 	scrubbedPayload, _ := scrubber.Text(payload)
@@ -1564,6 +1591,15 @@ func cmdInvestigate(args []string) error {
 		}
 		if !ok {
 			return fmt.Errorf("alert %q not found in %s", *alertID, *dbPath)
+		}
+		if sess, okSess, sessErr := st.GetSession(context.Background(), rec.SessionKey); sessErr == nil && okSess && sess.UnscoredReason == "ignored_path" {
+			fmt.Println("Alert session was excluded by operator ignore paths (unscored_reason=ignored_path); investigation stays local-only and nothing was sent to the Agent API.")
+			return nil
+		}
+		ignoreScrubber := redact.NewScrubber(splitCSV(os.Getenv("NIGHTJAR_IGNORE_PATHS")))
+		if ignoreScrubber.ShouldIgnore(rec.Reason) {
+			fmt.Println("Alert content touches an operator-ignored path; investigation stays local-only and nothing was sent to the Agent API.")
+			return nil
 		}
 		if question == "" {
 			question = "Investigate this Nightjar alert using live web search. Identify matching attack techniques, known malicious packages/domains/CVEs, and concise remediation steps."

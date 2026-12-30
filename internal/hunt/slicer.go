@@ -81,9 +81,11 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		maxChars = DefaultMaxSliceChars
 	}
 	scrubber := redact.NewScrubber(ignorePaths)
+	cleanSessionKey, _ := scrubber.Text(sessionKey)
+	cleanSessionTreeID, _ := scrubber.Text(sessionTreeID)
 	out := EvidenceSlice{
-		SessionKey:    sessionKey,
-		SessionTreeID: sessionTreeID,
+		SessionKey:    cleanSessionKey,
+		SessionTreeID: cleanSessionTreeID,
 		EventCount:    len(events),
 	}
 	if len(events) == 0 {
@@ -96,7 +98,7 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 	var kept []normalize.AgentEvent
 	var keptIdx []int
 	for i, ev := range events {
-		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+		if scrubber.ShouldIgnoreEvent(ev) {
 			continue
 		}
 		kept = append(kept, ev)
@@ -106,10 +108,14 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		out.SkippedReason = "ignored_path"
 		return out
 	}
-	out.Agent = kept[0].Agent
+	out.Agent, _ = scrubber.Text(kept[0].Agent)
 
 	// Extract threat-informed metadata across the kept tree in <1ms.
 	signals := extractThreatSignals(kept, hits, scrubber)
+	signals.CanonicalAgent, _ = scrubber.Text(signals.CanonicalAgent)
+	for i := range signals.NumbatRuleIDs {
+		signals.NumbatRuleIDs[i], _ = scrubber.Text(signals.NumbatRuleIDs[i])
+	}
 	out.Signals = signals
 
 	// Mark high-priority indices: user prompts, threat surface writes, Numbat rules,
@@ -157,9 +163,9 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "SESSION: %s (agent=%s, canonical_agent=%s", sessionKey, out.Agent, signals.CanonicalAgent)
-	if sessionTreeID != "" {
-		fmt.Fprintf(&b, ", tree=%s", sessionTreeID)
+	fmt.Fprintf(&b, "SESSION: %s (agent=%s, canonical_agent=%s", cleanSessionKey, out.Agent, signals.CanonicalAgent)
+	if cleanSessionTreeID != "" {
+		fmt.Fprintf(&b, ", tree=%s", cleanSessionTreeID)
 	}
 	if signals.ProjectPath != "" {
 		cleanProject, _ := scrubber.Text(signals.ProjectPath)
@@ -246,28 +252,110 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		}
 	}
 
-	// Two-pass budget allocation: priority lines first (chronological
-	// among themselves), then remaining selected lines. A line that does
-	// not fit is skipped and iteration continues — never break.
+	// Reserve footer/header overhead upfront so priority lines are
+	// budgeted against what is actually available for timeline lines,
+	// not against maxChars (which previously let 15 verbose tail lines
+	// crowd out the final exfil event and the footer).
+	available := maxChars - headerLen - 256
+	if available < 1024 {
+		available = maxChars / 2
+	}
+	if available < 0 {
+		available = 0
+	}
+	const clipSuffix = "…[clipped]"
+	reclip := func(line string, limit int) string {
+		if len(line) <= limit {
+			return line
+		}
+		if limit <= len(clipSuffix) {
+			return line[:limit]
+		}
+		return line[:limit-len(clipSuffix)] + clipSuffix
+	}
+
+	var priorityIdxs, fillIdxs []int
+	for _, idx := range selectedIdxs {
+		if priority[idx] {
+			priorityIdxs = append(priorityIdxs, idx)
+		} else {
+			fillIdxs = append(fillIdxs, idx)
+		}
+	}
+
+	priorityBytes := 0
+	for _, idx := range priorityIdxs {
+		priorityBytes += len(lineByKeptIdx[idx]) + 1
+	}
+	// When priority lines alone exceed the available budget, re-clip
+	// them evenly (floor 200 chars/line). Below that floor, keep
+	// hit-evidence lines first (chronological), then tail lines
+	// newest-first, dropping the oldest tail lines first.
+	if priorityBytes > available && len(priorityIdxs) > 0 {
+		perLine := available/len(priorityIdxs) - 1 // -1 for the newline
+		if perLine >= 200 {
+			for _, idx := range priorityIdxs {
+				lineByKeptIdx[idx] = reclip(lineByKeptIdx[idx], perLine)
+			}
+		} else {
+			keptPriority := make(map[int]bool)
+			usedPri := 0
+			keep := func(idx int) {
+				if keptPriority[idx] {
+					return
+				}
+				line := lineByKeptIdx[idx]
+				if usedPri+len(line)+1 <= available {
+					keptPriority[idx] = true
+					usedPri += len(line) + 1
+					return
+				}
+				if reclipped := reclip(line, 200); usedPri+len(reclipped)+1 <= available {
+					lineByKeptIdx[idx] = reclipped
+					keptPriority[idx] = true
+					usedPri += len(reclipped) + 1
+				}
+			}
+			for _, idx := range priorityIdxs {
+				if _, ok := evidenceIDs[kept[idx].EventID]; ok {
+					keep(idx)
+				}
+			}
+			for i := len(priorityIdxs) - 1; i >= 0; i-- {
+				idx := priorityIdxs[i]
+				if _, ok := evidenceIDs[kept[idx].EventID]; !ok {
+					keep(idx)
+				}
+			}
+			priorityIdxs = priorityIdxs[:0]
+			for _, idx := range selectedIdxs {
+				if priority[idx] && keptPriority[idx] {
+					priorityIdxs = append(priorityIdxs, idx)
+				}
+			}
+		}
+	}
+
+	// Emit priority lines first (chronological among themselves), then
+	// fill lines only from the remaining budget. A line that does not
+	// fit is skipped and iteration continues — never break.
 	emitted := make(map[int]bool)
-	used := headerLen
-	tryEmit := func(idx int) {
+	used := 0
+	for _, idx := range priorityIdxs {
 		line := lineByKeptIdx[idx]
-		if used+len(line)+1 > maxChars {
-			return
+		if used+len(line)+1 > available {
+			continue
 		}
 		emitted[idx] = true
 		used += len(line) + 1
 	}
-	for _, idx := range selectedIdxs {
-		if priority[idx] {
-			tryEmit(idx)
+	for _, idx := range fillIdxs {
+		line := lineByKeptIdx[idx]
+		if used+len(line)+1 > available {
+			continue
 		}
-	}
-	for _, idx := range selectedIdxs {
-		if !priority[idx] {
-			tryEmit(idx)
-		}
+		emitted[idx] = true
+		used += len(line) + 1
 	}
 
 	footerFor := func() string {
@@ -304,26 +392,42 @@ func BuildEvidenceSlice(sessionKey, sessionTreeID string, events []normalize.Age
 		}
 		return total
 	}
+	// Trim to maxChars (accounting for gap placeholders and the footer,
+	// which the upfront reserve only approximates): drop fill lines
+	// first, then re-clip the longest emitted line. A priority event
+	// is never dropped here — re-clipping preserves its head/tail.
 	for renderedLen() > maxChars && len(emitted) > 0 {
-		drop := -1
+		dropped := false
 		for _, idx := range selectedIdxs {
 			if emitted[idx] && !priority[idx] {
-				drop = idx
+				delete(emitted, idx)
+				dropped = true
 				break
 			}
 		}
-		if drop == -1 {
-			for _, idx := range selectedIdxs {
-				if emitted[idx] {
-					drop = idx
-					break
-				}
+		if dropped {
+			continue
+		}
+		longest, longestLen := -1, 0
+		for idx := range emitted {
+			if l := len(lineByKeptIdx[idx]); l > longestLen {
+				longest, longestLen = idx, l
 			}
 		}
-		if drop == -1 {
+		if longest == -1 || longestLen <= len(clipSuffix)+1 {
 			break
 		}
-		delete(emitted, drop)
+		newLen := longestLen - (renderedLen() - maxChars) - 1
+		if newLen < longestLen/2 {
+			newLen = longestLen / 2
+		}
+		if newLen <= len(clipSuffix) {
+			newLen = len(clipSuffix) + 1
+		}
+		if newLen >= longestLen {
+			newLen = longestLen - 1
+		}
+		lineByKeptIdx[longest] = reclip(lineByKeptIdx[longest], newLen)
 	}
 
 	// Render emitted lines chronologically, with gap placeholders.
@@ -372,7 +476,8 @@ func extractThreatSignals(events []normalize.AgentEvent, hits []Hit, scrubber *r
 			userPrompts = append(userPrompts, strings.TrimSpace(cleanPrompt))
 		}
 		if ev.NumbatRuleID != "" {
-			numbatRules[ev.NumbatRuleID] = struct{}{}
+			cleanRule, _ := scrubber.Text(ev.NumbatRuleID)
+			numbatRules[cleanRule] = struct{}{}
 		}
 
 		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text

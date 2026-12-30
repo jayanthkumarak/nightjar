@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"

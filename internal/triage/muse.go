@@ -356,7 +356,7 @@ func (m *MuseRunner) runL3Case(ctx context.Context, pkt Packet, model, effort st
 	if err != nil {
 		return Report{}, err
 	}
-	caseDir, files, err := StageCaseWorkspaceWithNonce(tmpDir, pkt, l2, escalationReason, caseNonce)
+	caseDir, files, err := StageCaseWorkspaceWithPolicy(tmpDir, pkt, l2, escalationReason, caseNonce, pkt.IgnorePaths)
 	if err != nil {
 		return Report{}, fmt.Errorf("stage forensic case workspace: %w", err)
 	}
@@ -519,7 +519,9 @@ func ompDailyCountLocked() int {
 }
 
 // acquireOMP takes a concurrency slot (blocking until ctx is done) unless
-// the daily cap is already reached.
+// the daily cap is already reached. The cap is checked again after the
+// slot is acquired (callers may have blocked on the semaphore while the
+// count reached the cap); on cap error the slot is released.
 func acquireOMP(ctx context.Context) (func(), error) {
 	ompDaily.mu.Lock()
 	n := ompDailyCountLocked()
@@ -529,18 +531,31 @@ func acquireOMP(ctx context.Context) (func(), error) {
 	}
 	select {
 	case ompSem <- struct{}{}:
-		var once sync.Once
-		return func() { once.Do(func() { <-ompSem }) }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	ompDaily.mu.Lock()
+	n = ompDailyCountLocked()
+	ompDaily.mu.Unlock()
+	if n >= ompMaxPerDay {
+		<-ompSem
+		return nil, fmt.Errorf("omp daily triage cap reached")
+	}
+	var once sync.Once
+	return func() { once.Do(func() { <-ompSem }) }, nil
 }
 
-func chargeOMP() {
+// chargeOMP atomically checks and increments the daily count under
+// ompDaily.mu. It reports false (without incrementing) when the cap has
+// already been reached, so concurrent starters cannot overshoot it.
+func chargeOMP() bool {
 	ompDaily.mu.Lock()
 	defer ompDaily.mu.Unlock()
-	ompDailyCountLocked()
+	if ompDailyCountLocked() >= ompMaxPerDay {
+		return false
+	}
 	ompDaily.count++
+	return true
 }
 
 func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 *Report, disagreement string) (Report, error) {
@@ -580,8 +595,14 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	if err := cmd.Start(); err != nil {
 		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
 	}
-	// Charge the daily cap only now that the process has started.
-	chargeOMP()
+	// Charge the daily cap only now that the process has started;
+	// chargeOMP re-checks the cap under ompDaily.mu so concurrent
+	// starters cannot overshoot it. On rejection, stop the process.
+	if !chargeOMP() {
+		cancel()
+		_ = cmd.Wait()
+		return Report{}, fmt.Errorf("omp daily triage cap reached")
+	}
 	if err := cmd.Wait(); err != nil {
 		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
 	}

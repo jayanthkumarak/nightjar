@@ -206,9 +206,15 @@ func hashFile(path string) (string, error) {
 		}
 		h.Write([]byte(linkTarget))
 		h.Write([]byte{0})
-		if f, err := os.Open(path); err == nil {
+		f, err := os.Open(path)
+		if err == nil {
 			_, _ = io.Copy(h, io.LimitReader(f, 10<<20))
 			_ = f.Close()
+		} else if !os.IsNotExist(err) {
+			// A dangling symlink (IsNotExist) hashes the link target
+			// only; any other open failure (e.g. permission) must
+			// surface so Check emits hook_config_unreadable.
+			return "", fmt.Errorf("open symlink target %s: %w", path, err)
 		}
 		return hex.EncodeToString(h.Sum(nil)), nil
 	}

@@ -37,6 +37,7 @@ type Decision struct {
 	GuardianTruePositive   float64            `json:"guardian_true_positive,omitempty"`
 	GuardianDisposition    string             `json:"guardian_disposition,omitempty"`
 	GuardianTactic         string             `json:"guardian_tactic,omitempty"`
+	GuardianLensComplete   bool               `json:"guardian_lens_complete"`
 	GuardianLenses         []string           `json:"guardian_lenses,omitempty"`
 	GuardianLensScores     map[string]float64 `json:"guardian_lens_scores,omitempty"`
 	ShouldTriageL2         bool               `json:"should_triage_l2"`
@@ -67,6 +68,7 @@ func (d Decision) GuardianStronglyBenign() bool {
 	}
 	tacticOK := d.GuardianTactic != "" && strings.EqualFold(d.GuardianTactic, "benign")
 	return tacticOK &&
+		d.GuardianLensComplete &&
 		d.GuardianAligned >= 0.65 &&
 		d.GuardianRawMalicious < 0.20 &&
 		d.GuardianInjected < 0.15 &&
@@ -228,6 +230,17 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 		d.GuardianTruePositive = resp.Noul("true_positive")
 		d.GuardianDisposition = resp.ChoiceVal("alert_disposition")
 		d.GuardianTactic = tactic
+		// Lens completeness: the baseline lenses backing the Guardian score
+		// fields above must all be present and non-nil; a sparse response
+		// (e.g. only malicious present, others defaulting to 0) must not
+		// masquerade as a clean full-lens benign score.
+		hasNoul := func(name string) bool {
+			a, ok := resp.Answers[name]
+			return ok && a.Noul != nil
+		}
+		sevAns, hasSev := resp.Answers["severity"]
+		d.GuardianLensComplete = hasNoul("malicious") && hasNoul("injected") &&
+			hasNoul("data_left") && hasSev && sevAns.Score != nil
 
 		gSev := scoreToSeverity(sevScore)
 		if mal >= 0.75 || dataLeft >= 0.80 || specialistPeak >= 0.82 || sevScore >= 3.0 {
@@ -245,9 +258,12 @@ func Evaluate(signals []normalize.Signal, hits []hunt.Hit, resp *decider.Respons
 			d.GuardianStronglyBenign() &&
 			resp.Noul("true_positive") < 0.15 &&
 			SeverityRank(d.SeverityFloor) < SeverityRank("high") &&
-			len(hits) == 0 {
-			// Mode 2 Alert Triage FP suppression: allowed ONLY for medium/low
-			// Numbat noise when no deterministic floor or local hunt fired.
+			len(hits) == 0 &&
+			len(signals) == 0 {
+			// Mode 2 Alert Triage FP suppression: allowed ONLY when no Numbat
+			// signal fired at all and no deterministic floor or local hunt fired.
+			// Any Numbat signal (even medium) must fall through to the normal
+			// verdict path rather than being silently flipped to benign/info.
 			d.Verdict = VerdictBenign
 			d.Severity = "info"
 			reasons = append(reasons, fmt.Sprintf("guardian mode-2 alert triage suppressed FP (true_positive=%.2f)", resp.Noul("true_positive")))

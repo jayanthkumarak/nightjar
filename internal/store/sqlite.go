@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -134,6 +135,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 	inode       INTEGER NOT NULL,
 	byte_offset INTEGER NOT NULL,
 	file_size   INTEGER NOT NULL,
+	tail_hash   TEXT NOT NULL DEFAULT '',
+	tail_window INTEGER NOT NULL DEFAULT 0,
 	updated_at  TEXT NOT NULL
 );
 
@@ -194,6 +197,24 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+// isSharedDir reports whether dir is a shared or well-known directory
+// that must never be re-permissioned to 0700: the current directory,
+// the filesystem root, the OS temp dir (including "/tmp"), or $HOME.
+func isSharedDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	switch clean {
+	case ".", "/", "/tmp":
+		return true
+	}
+	if clean == filepath.Clean(os.TempDir()) {
+		return true
+	}
+	if home := os.Getenv("HOME"); home != "" && clean == filepath.Clean(home) {
+		return true
+	}
+	return false
+}
+
 // OpenSQLite opens (or creates) a WAL-mode SQLite database at path.
 // Pass ":memory:" for ephemeral tests.
 func OpenSQLite(path string) (*SQLiteStore, error) {
@@ -202,9 +223,14 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
 			}
-			// Tighten a pre-existing (e.g. 0755) directory to private.
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return nil, fmt.Errorf("chmod sqlite dir %s: %w", dir, err)
+			// Tighten a pre-existing (e.g. 0755) dedicated directory
+			// to private. Never re-permission a shared dir (".",
+			// "/", $HOME, temp dir): MkdirAll's 0700 above applies
+			// only when the directory is newly created.
+			if !isSharedDir(dir) {
+				if err := os.Chmod(dir, 0o700); err != nil {
+					return nil, fmt.Errorf("chmod sqlite dir %s: %w", dir, err)
+				}
 			}
 		}
 	}
@@ -231,6 +257,15 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 	if _, err := db.Exec(sqliteSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE checkpoints ADD COLUMN tail_hash TEXT",
+		"ALTER TABLE checkpoints ADD COLUMN tail_window INTEGER",
+	} {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
+		}
 	}
 	if err := chmodPrivateDBFiles(path); err != nil {
 		_ = db.Close()
@@ -517,27 +552,30 @@ func (s *SQLiteStore) GetSessionEvents(ctx context.Context, sessionKey string) (
 }
 
 func (s *SQLiteStore) GetSessionTreeEvents(ctx context.Context, sessionTreeID, fallbackSessionKey string) ([]normalize.AgentEvent, error) {
-	if sessionTreeID == "" {
-		return s.GetSessionEvents(ctx, fallbackSessionKey)
-	}
-	// Recursive CTE stitches parent/child sessions even when the child
-	// carries a different/empty session_tree_id: seeds are the tree's
-	// sessions plus the fallback session, then descendants are pulled in
-	// via parent_session_id. parent_session_id holds the parent's
-	// session_id in normalized records (and its session_key in some
-	// producers), so match against either identifier.
+	// Recursive CTE stitches parent/child sessions in both directions,
+	// including when session_tree_id is empty everywhere: seeds are the
+	// fallback session plus any session sharing sessionTreeID, then
+	// descendants (parent_session_id = seed session_key/session_id) and
+	// ancestors (seed parent_session_id = candidate session_key, or
+	// candidate session_id on the same device) are pulled in.
+	// parent_session_id holds the parent's session_id in normalized
+	// records (and its session_key in some producers), so match either.
+	// UNION (not UNION ALL) dedupes tree tuples and guarantees the
+	// recursion terminates on cyclic/self references.
 	rows, err := s.db.QueryContext(ctx, `
-		WITH RECURSIVE tree(sk, sid) AS (
-			SELECT session_key, session_id FROM events
-			WHERE session_tree_id = ? OR session_key = ?
+		WITH RECURSIVE tree(sk, sid, psid, dev) AS (
+			SELECT DISTINCT session_key, session_id, parent_session_id, device_id FROM events
+			WHERE session_key = ? OR (? != '' AND session_tree_id = ?)
 			UNION
-			SELECT e.session_key, e.session_id FROM events e
-			JOIN tree t ON (t.sk != '' AND e.parent_session_id = t.sk)
-				OR (t.sid != '' AND e.parent_session_id = t.sid)
+			SELECT e.session_key, e.session_id, e.parent_session_id, e.device_id FROM events e
+			JOIN tree t ON (
+				(e.parent_session_id != '' AND (e.parent_session_id = t.sk OR e.parent_session_id = t.sid))
+				OR (t.psid != '' AND (e.session_key = t.psid OR (t.dev != '' AND e.device_id = t.dev AND e.session_id = t.psid)))
+			)
 		)
 		SELECT `+eventSelectCols+` FROM events
 		WHERE session_key IN (SELECT sk FROM tree)
-		ORDER BY ts ASC, rowid ASC`, sessionTreeID, fallbackSessionKey)
+		ORDER BY ts ASC, rowid ASC`, fallbackSessionKey, sessionTreeID, sessionTreeID)
 	if err != nil {
 		return nil, err
 	}
@@ -960,9 +998,9 @@ func (s *SQLiteStore) GetCheckpoint(ctx context.Context, sourcePath string) (Che
 	var inode int64
 	var updated string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT source_path, inode, byte_offset, file_size, updated_at
+		SELECT source_path, inode, byte_offset, file_size, COALESCE(tail_hash, ''), COALESCE(tail_window, 0), updated_at
 		FROM checkpoints WHERE source_path = ?`, sourcePath).
-		Scan(&cp.SourcePath, &inode, &cp.ByteOffset, &cp.FileSize, &updated)
+		Scan(&cp.SourcePath, &inode, &cp.ByteOffset, &cp.FileSize, &cp.TailHash, &cp.TailWindow, &updated)
 	if err == sql.ErrNoRows {
 		return Checkpoint{}, false, nil
 	}
@@ -979,9 +1017,9 @@ func (s *SQLiteStore) SaveCheckpoint(ctx context.Context, cp Checkpoint) error {
 		cp.UpdatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT OR REPLACE INTO checkpoints (source_path, inode, byte_offset, file_size, updated_at)
-		VALUES (?,?,?,?,?)`,
-		cp.SourcePath, int64(cp.Inode), cp.ByteOffset, cp.FileSize, fmtTS(cp.UpdatedAt))
+		INSERT OR REPLACE INTO checkpoints (source_path, inode, byte_offset, file_size, tail_hash, tail_window, updated_at)
+		VALUES (?,?,?,?,?,?,?)`,
+		cp.SourcePath, int64(cp.Inode), cp.ByteOffset, cp.FileSize, cp.TailHash, cp.TailWindow, fmtTS(cp.UpdatedAt))
 	return err
 }
 

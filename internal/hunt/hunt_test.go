@@ -199,6 +199,38 @@ func TestShellWriteToMCPConfigTriggersTamper(t *testing.T) {
 	}
 }
 
+func TestShellWriteExtendedTargets(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cases := []struct {
+		name   string
+		target string
+		wantID string
+	}{
+		{name: "cursor mcp", target: `echo '{}' > .cursor/mcp.json`, wantID: HuntMCPToolPoisoning},
+		{name: "gemini rules", target: `printf x > GEMINI.md`, wantID: HuntAgentConfigTamper},
+		{name: "cursorrules", target: `echo x > .cursorrules`, wantID: HuntAgentConfigTamper},
+		{name: "numbat rules via cat", target: `cat > .numbat/rules.yaml`, wantID: HuntAgentConfigTamper},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evs := []normalize.AgentEvent{{
+				EventID: "swx1", SessionKey: "dev:s1", SessionID: "s1", TS: now,
+				Agent: "codex", Kind: "command.exec", Actor: "assistant",
+				Target: tc.target,
+			}}
+			hits := Evaluate(ctx, nil, evs)
+			if _, ok := findHitByID(hits, tc.wantID); !ok {
+				if _, ok2 := findHitByID(hits, HuntAgentConfigTamper); !ok2 {
+					if _, ok3 := findHitByID(hits, HuntMCPToolPoisoning); !ok3 {
+						t.Fatalf("expected %s hit for shell write %q, got %+v", tc.wantID, tc.target, hits)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestZeroWidthInjectionPhraseDetected(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -247,5 +279,77 @@ func TestCrossSessionTimestampInversionStillHits(t *testing.T) {
 	}
 	if !strings.Contains(hit.Summary, "out of order") {
 		t.Fatalf("expected out-of-order note in summary, got %q", hit.Summary)
+	}
+}
+
+func TestSourcePollDetectsSameInodeRewriteLarger(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	path := filepath.Join(t.TempDir(), "events.ndjson")
+	line := func(id string) string {
+		return `{"schema_version":"1","record_type":"event","event_id":"` + id + `","run_id":"r1","session_id":"s1","source_agent":"codex","source_type":"hook","actor":"assistant","event_type":"file.read","file_path":"a.txt","timestamp":"2026-01-01T00:00:00Z","endpoint":{"device_id":"dev1","username":"alice"}}` + "\n"
+	}
+	first := line("evt-rw-1")
+	if err := os.WriteFile(path, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src, err := NewNDJSONFileSource(FileSourceOptions{Path: path, DefaultDeviceID: "dev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep1, err := src.Poll(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.InsertedEvents < 1 {
+		t.Fatalf("expected first poll to ingest, got %+v", rep1)
+	}
+
+	// Rewrite the SAME file in place (O_TRUNC keeps the inode) with
+	// longer content whose prefix differs from the checkpointed prefix.
+	second := line("evt-rw-2") + line("evt-rw-3")
+	if len(second) <= len(first) {
+		t.Fatalf("rewrite fixture must be longer than original: %d <= %d", len(second), len(first))
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(second); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rep2, err := src.Poll(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep2.TamperDetected {
+		t.Fatalf("expected TamperDetected on same-inode larger rewrite, got %+v", rep2)
+	}
+	if rep2.InsertedEvents < 1 {
+		t.Fatalf("expected rewritten prefix events ingested after tamper reset, got %+v", rep2)
+	}
+	tampers, err := st.ListTamperEvents(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, te := range tampers {
+		if te.Kind == "log_rewritten" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected log_rewritten tamper row, got %+v", tampers)
 	}
 }

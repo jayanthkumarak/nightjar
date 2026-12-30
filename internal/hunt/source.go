@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -95,6 +96,8 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 	var offset int64
 	var cpInode uint64
 	var cpOffset int64
+	var cpTailHash string
+	var cpTailWindow int64
 	var cpExists bool
 	if !s.opts.IgnoreCheckpoint {
 		cp, ok, err := st.GetCheckpoint(ctx, s.opts.Path)
@@ -105,6 +108,8 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 			cpExists = true
 			cpInode = cp.Inode
 			cpOffset = cp.ByteOffset
+			cpTailHash = cp.TailHash
+			cpTailWindow = cp.TailWindow
 			switch {
 			case cp.Inode == inode && size < cp.ByteOffset:
 				// Same inode shrank: log truncation tamper!
@@ -163,6 +168,25 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 		}
 	} else {
 		size = fst.Size()
+	}
+
+	const tailWindow = 1024
+	// Same-inode rewrite detection (NJ-RT tail digest): a larger rewrite
+	// evades the shrink check, so verify the digest of the last
+	// cpTailWindow bytes ending at the checkpoint offset before seeking.
+	if cpExists && !s.opts.IgnoreCheckpoint && fInode == cpInode && offset == cpOffset && cpOffset > 0 && cpTailHash != "" && fst.Size() >= cpOffset {
+		if digest, _, derr := tailDigest(f, cpOffset, cpTailWindow); derr == nil && digest != cpTailHash {
+			rep.TamperDetected = true
+			if st != nil {
+				_ = st.RecordTamper(ctx, store.TamperEvent{
+					Kind:      "log_rewritten",
+					Target:    s.opts.Path,
+					Detail:    fmt.Sprintf("file rewritten on same inode %d: tail digest mismatch at offset %d", fInode, cpOffset),
+					CreatedAt: time.Now().UTC(),
+				})
+			}
+			offset = 0
+		}
 	}
 
 	if offset > 0 {
@@ -284,13 +308,18 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 	}
 
 	if !s.opts.IgnoreCheckpoint && newOffset != offset {
-		if err := st.SaveCheckpoint(ctx, store.Checkpoint{
+		cp := store.Checkpoint{
 			SourcePath: s.opts.Path,
 			Inode:      inode,
 			ByteOffset: newOffset,
 			FileSize:   size,
 			UpdatedAt:  time.Now().UTC(),
-		}); err != nil {
+		}
+		if digest, win, derr := tailDigest(f, newOffset, tailWindow); derr == nil {
+			cp.TailHash = digest
+			cp.TailWindow = win
+		}
+		if err := st.SaveCheckpoint(ctx, cp); err != nil {
 			return rep, fmt.Errorf("save checkpoint: %w", err)
 		}
 	}
@@ -334,6 +363,29 @@ func readBoundedLine(r *bufio.Reader, max int) (line []byte, total int64, oversi
 		}
 		return buf, total, oversized, complete, rerr
 	}
+}
+
+// tailDigest returns the hex sha256 of the last min(window, end) bytes
+// ending at end, read via ReadAt so the file seek position is untouched.
+// window is the effective window length actually hashed.
+func tailDigest(f *os.File, end, window int64) (string, int64, error) {
+	if end <= 0 || window <= 0 {
+		return "", 0, fmt.Errorf("tail digest: invalid end %d window %d", end, window)
+	}
+	if window > end {
+		window = end
+	}
+	start := end - window
+	buf := make([]byte, window)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && !(err == io.EOF && int64(n) == window) {
+		return "", 0, err
+	}
+	if int64(n) != window {
+		return "", 0, fmt.Errorf("tail digest: short read %d of %d", n, window)
+	}
+	sum := sha256.Sum256(buf)
+	return fmt.Sprintf("%x", sum), window, nil
 }
 
 func fileInode(fi os.FileInfo) uint64 {

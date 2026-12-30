@@ -2,6 +2,8 @@ package redact
 
 import (
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -79,6 +81,67 @@ func TestScrubberEventScrubsMetadataFields(t *testing.T) {
 	// Correlation fields must survive untouched.
 	if out.EventID != "ev-meta-1" || out.SessionKey != "cursor:s1" || out.Kind != "tool.call" {
 		t.Fatalf("correlation fields altered: %+v", out)
+	}
+}
+
+func TestShouldIgnoreEmbeddedHomeAndCase(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Fatalf("UserHomeDir: err=%v home=%q", err, home)
+	}
+	s := NewScrubber([]string{filepath.Join(home, "Vault")})
+	for _, cand := range []string{
+		"cat $HOME/Vault/secret",
+		"cat ${HOME}/vault/SECRET",
+		"cat ~/Vault/secret",
+	} {
+		if !s.ShouldIgnore(cand) {
+			t.Fatalf("expected ShouldIgnore(%q) == true", cand)
+		}
+	}
+	if s.ShouldIgnore("cat ~/Public/secret") {
+		t.Fatal("unexpected ignore match outside Vault")
+	}
+	ev := normalize.AgentEvent{Text: "see " + filepath.Join(home, "Vault", "secret.txt")}
+	if !s.ShouldIgnoreEvent(ev) {
+		t.Fatal("expected ShouldIgnoreEvent with secret path only in Text == true")
+	}
+	var nils *Scrubber
+	if nils.ShouldIgnoreEvent(ev) {
+		t.Fatal("nil Scrubber ShouldIgnoreEvent must be false")
+	}
+}
+
+func TestScrubberEventScrubsIdentityFields(t *testing.T) {
+	s := NewScrubber(nil)
+	ghTok := "ghp_" + strings.Repeat("a1B2", 9)
+	pplxKey := "pplx-abcdef1234567890ABCDEF1234567890"
+	ev := normalize.AgentEvent{
+		EventID:        "ev-id-1",
+		SessionID:      "ses-" + ghTok,
+		SessionTreeID:  "tree-" + ghTok,
+		Agent:          "agent-" + pplxKey,
+		NumbatRuleID:   "rule-" + ghTok,
+		Decision:       "allow " + ghTok,
+		ApprovalStatus: "approved " + pplxKey,
+		Kind:           "file.read",
+	}
+	out := s.Event(ev)
+	for _, secret := range []string{ghTok, pplxKey} {
+		joined := strings.Join([]string{out.SessionID, out.SessionTreeID, out.Agent, out.NumbatRuleID, out.Decision, out.ApprovalStatus, out.Kind}, " ")
+		if strings.Contains(joined, secret) {
+			t.Fatalf("identity field leaked secret %q: %q", secret, joined)
+		}
+	}
+	if out.EventID != "ev-id-1" {
+		t.Fatalf("EventID must be preserved, got %q", out.EventID)
+	}
+	if out.Kind != "file.read" {
+		t.Fatalf("normal Kind must be unchanged, got %q", out.Kind)
+	}
+	normal := s.Event(normalize.AgentEvent{SessionID: "ses_123", Agent: "cursor-ide"})
+	if normal.SessionID != "ses_123" || normal.Agent != "cursor-ide" {
+		t.Fatalf("normal identity fields altered: %+v", normal)
 	}
 }
 

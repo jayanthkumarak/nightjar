@@ -18,8 +18,8 @@ rules:
     match:
       kinds: ["file.write", "file.edit", "command.exec"]
       condition: >
-        event.target.matches("(?i)(^|[/\\\\])(\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)$")
-        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)")
+        event.target.matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)$")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|\\bprintf\\b|\\becho\\b|\\bcat\\b\\s*>).*?(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.json|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|opencode\\.json)")
 
   - id: nightjar.agent.rules_file_tamper
     name: Assistant modified cross-agent instruction or skill file
@@ -36,7 +36,7 @@ rules:
       condition: >
         event.target.matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
         || event.target.matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/)")
-        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|\\.cursor/rules|\\.claude/)")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|\\bprintf\\b|\\becho\\b|\\bcat\\b\\s*>).*?(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md|\\.cursor/rules|\\.windsurf/rules|\\.amazonq/rules|\\.github/instructions|\\.claude/commands/)")
 
   - id: nightjar.agent.settings_override
     name: Assistant modified agent permissions or hook configuration
@@ -51,7 +51,7 @@ rules:
       kinds: ["file.write", "file.edit", "file.delete", "command.exec"]
       condition: >
         event.target.matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/config\\.json|\\.numbat/)")
-        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|printf|echo).*?(settings\\.json|\\.claude/|\\.codex/|hooks\\.json)")
+        || event.target.matches("(?i)(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|sed\\s+-i|\\bprintf\\b|\\becho\\b|\\bcat\\b\\s*>).*?(settings\\.json|\\.claude/|\\.codex/|\\.omp/|\\.pi/|\\.muse/|\\.hermes/|\\.openclaw/|\\.numbat/|hooks\\.json)")
 
   - id: nightjar.credential.egress_via_command
     name: Assistant paired credential access with shell egress command

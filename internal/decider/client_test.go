@@ -145,6 +145,34 @@ func TestValidateResponseRejectsUnknownChoiceAndBadProbs(t *testing.T) {
 	if err := ValidateResponse(nanProb, questions); err == nil {
 		t.Fatal("expected NaN probability to be rejected")
 	}
+	bogusKey := base()
+	ans = bogusKey.Answers["alert_disposition"]
+	ans.Probabilities = map[string]float64{"suppress_fp": 0.9, "bogus_key": 0.1}
+	bogusKey.Answers["alert_disposition"] = ans
+	if err := ValidateResponse(bogusKey, questions); err == nil {
+		t.Fatal("expected probability with bogus key to be rejected")
+	}
+
+	// Score validation: Inf and out-of-range scores rejected. The baseline
+	// severity question defines 5 ordered criteria levels, so max score is 4.
+	scoreQuestions := map[string]Question{"severity": FixedLenses()[hunt.LensIDBaselineAgent].Questions["severity"]}
+	scoreResp := func(score float64, probs map[string]float64) Response {
+		return Response{Model: "guardian-1-decider", Answers: map[string]Answer{
+			"severity": {Type: "score", Score: &score, Probabilities: probs},
+		}}
+	}
+	if err := ValidateResponse(scoreResp(2.0, map[string]float64{"0": 0.1, "2": 0.9}), scoreQuestions); err != nil {
+		t.Fatalf("expected valid score response to pass, got %v", err)
+	}
+	if err := ValidateResponse(scoreResp(math.Inf(1), nil), scoreQuestions); err == nil {
+		t.Fatal("expected Inf score to be rejected")
+	}
+	if err := ValidateResponse(scoreResp(99, nil), scoreQuestions); err == nil {
+		t.Fatal("expected score 99 to be rejected when criteria has 5 levels (max 4)")
+	}
+	if err := ValidateResponse(scoreResp(2.0, map[string]float64{"bogus": 1.0}), scoreQuestions); err == nil {
+		t.Fatal("expected score probability with bogus key to be rejected")
+	}
 }
 
 func TestMultiLensWebGroundingAndMode1Gate(t *testing.T) {
@@ -180,12 +208,17 @@ func TestMultiLensWebGroundingAndMode1Gate(t *testing.T) {
 				answers[name] = map[string]any{"type": "noul", "noul": 0.92}
 			case "choice":
 				choice := "block"
+				other := "allow"
 				if name == "tactic" {
 					choice = "supply_chain"
+					other = "benign"
+				} else if name == "alert_disposition" {
+					choice = "suppress_fp"
+					other = "escalate_l2"
 				}
 				answers[name] = map[string]any{
 					"type": "choice", "choice": choice, "confidence": 0.95,
-					"probabilities": map[string]float64{choice: 0.95, "other": 0.05},
+					"probabilities": map[string]float64{choice: 0.95, other: 0.05},
 				}
 			case "score":
 				answers[name] = map[string]any{

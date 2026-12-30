@@ -11,6 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -330,13 +333,19 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	// then immediately scrub hunt summaries so raw secrets never leak into
 	// verdict reasons, alerts, or triage prompts.
 	hits := hunt.Evaluate(ctx, p.cfg.Store, events)
+	// Events touching operator-ignored paths must never reach the triage
+	// packet, L3 prefetch, or Agent API. Hunts above still run over the
+	// FULL event set so deterministic floors fire locally; only egress
+	// paths below use keptEvents.
+	scrubber := redact.NewScrubber(p.cfg.IgnorePaths)
 	if len(hits) > 0 {
-		scrubber := redact.NewScrubber(p.cfg.IgnorePaths)
 		for i := range hits {
 			hits[i].Summary, _ = scrubber.Text(hits[i].Summary)
+			hits[i].Summary = replaceIgnoredPaths(hits[i].Summary, p.cfg.IgnorePaths)
 		}
 	}
 	out.HuntHits = hits
+	keptEvents := filterIgnoredEvents(events, p.cfg.IgnorePaths)
 
 	// 2. Build mandatory redacted evidence slice + enforce IgnorePaths.
 	slice := hunt.BuildEvidenceSlice(sessionKey, ses.SessionTreeID, events, hits, p.cfg.IgnorePaths, p.cfg.MaxSliceChars)
@@ -368,6 +377,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 		sb.WriteString("LOCAL_HUNT_SIGNALS:\n")
 		for _, h := range hits {
 			cleanSummary, _ := scrubber.Text(h.Summary)
+			cleanSummary = replaceIgnoredPaths(cleanSummary, p.cfg.IgnorePaths)
 			fmt.Fprintf(&sb, "- [%s] %s (%s): %s\n", h.Severity, h.HuntID, h.Category, cleanSummary)
 		}
 		slice.Content = sb.String()
@@ -432,7 +442,8 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				Guardian:      decResp,
 				HuntHits:      hits,
 				EvidenceSlice: slice,
-				FullEvents:    events,
+				FullEvents:    keptEvents,
+				IgnorePaths:   p.cfg.IgnorePaths,
 			}
 			l2, err := p.cfg.Triage.RunL2(ctx, pkt)
 			if err == nil {
@@ -443,7 +454,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 					Summary:     l2.Summary,
 				})
 				if reconciled.ShouldEscalateL3 {
-					pkt.WebIntel = p.prefetchL3WebIntel(ctx, events, slice.Content)
+					pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
 					reason := reconciled.DisagreementReason
 					if reason == "" {
 						reason = fmt.Sprintf("selective L3 deep investigation (L2=%s, severity=%s, guardian_malicious=%.2f)",
@@ -456,7 +467,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				}
 			} else if base.ShouldEscalateL3 {
 				// Even if L2 errors on a critical incident, escalate straight to L3.
-				pkt.WebIntel = p.prefetchL3WebIntel(ctx, events, slice.Content)
+				pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
 				l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
 				if err3 == nil {
 					out.L3Report = &l3
@@ -553,6 +564,82 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 	}
 }
 
+// filterIgnoredEvents drops every event touching an operator-ignored path
+// (project path, target, tool input/result, or text). With no ignore paths
+// configured it returns events unchanged.
+func filterIgnoredEvents(events []normalize.AgentEvent, ignorePaths []string) []normalize.AgentEvent {
+	if len(ignorePaths) == 0 {
+		return events
+	}
+	scrubber := redact.NewScrubber(ignorePaths)
+	kept := make([]normalize.AgentEvent, 0, len(events))
+	for _, ev := range events {
+		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult, ev.Text) {
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	return kept
+}
+
+// expandIgnoreVariant returns the home-expanded form of an ignore path
+// (~/, $HOME/, ${HOME}/ prefixes), or p unchanged when not expandable.
+func expandIgnoreVariant(p string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	switch {
+	case p == "~" || p == "$HOME" || p == "${HOME}":
+		return home
+	case strings.HasPrefix(p, "~/"):
+		return filepath.Join(home, p[2:])
+	case strings.HasPrefix(p, "$HOME/"):
+		return filepath.Join(home, p[len("$HOME/"):])
+	case strings.HasPrefix(p, "${HOME}/"):
+		return filepath.Join(home, p[len("${HOME}/"):])
+	}
+	return p
+}
+
+// replaceIgnoredPaths replaces every occurrence of each raw ignore path and
+// its home-expanded form (case-sensitive, then case-insensitive) with
+// [IGNORED_PATH]. Longest variants run first so prefixes do not shadow
+// longer paths.
+func replaceIgnoredPaths(s string, ignores []string) string {
+	if s == "" || len(ignores) == 0 {
+		return s
+	}
+	seen := make(map[string]struct{})
+	var variants []string
+	for _, ig := range ignores {
+		for _, v := range []string{ig, expandIgnoreVariant(ig)} {
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; !dup {
+				seen[v] = struct{}{}
+				variants = append(variants, v)
+			}
+		}
+	}
+	sort.Slice(variants, func(i, j int) bool { return len(variants[i]) > len(variants[j]) })
+	for _, v := range variants {
+		s = strings.ReplaceAll(s, v, "[IGNORED_PATH]")
+		// Case-insensitive pass: locate v in the lowercased string and
+		// splice the replacement into the original-cased string.
+		lowerV := strings.ToLower(v)
+		for {
+			idx := strings.Index(strings.ToLower(s), lowerV)
+			if idx < 0 {
+				break
+			}
+			s = s[:idx] + "[IGNORED_PATH]" + s[idx+len(v):]
+		}
+	}
+	return s
+}
+
 // prefetchL3WebIntel runs a fast, strictly redacted Perplexity Agent API lookup
 // on non-local external URLs/domains observed in an escalated session so Muse
 // Wonder L3 receives verified reputation context in web-intel.json without
@@ -562,7 +649,9 @@ func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.Ag
 	if agentCli == nil || !agentCli.IsConfigured() {
 		return ""
 	}
-	indicators := triage.ExtractExternalIndicators(events, sliceContent)
+	// Agent client method additionally re-filters ignored events internally;
+	// callers pass keptEvents (already filtered) as defense in depth.
+	indicators := agentCli.ExtractExternalIndicators(events, sliceContent)
 	if len(indicators) == 0 {
 		return ""
 	}

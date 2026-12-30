@@ -172,9 +172,18 @@ func RunDetectorTune(ctx context.Context, opts TuneOptions) (Result, error) {
 		if err != nil {
 			return Result{}, fmt.Errorf("mkdir redacted export dir: %w", err)
 		}
+		// Live runs consume the export once Gleaner finishes, so the
+		// private temp dir is removed on return. DryRun keeps it
+		// because the printed command references its --input path.
+		defer func() {
+			if !opts.DryRun {
+				os.RemoveAll(exportDir)
+			}
+		}()
 		exportPath = filepath.Join(exportDir, "records.redacted.ndjson")
 		lines, redactions, err = ExportRedactedNDJSON(opts.SourceNDJSON, exportPath, opts.IgnorePaths)
 		if err != nil {
+			os.RemoveAll(exportDir)
 			return Result{}, fmt.Errorf("export redacted records for gleaner compare: %w", err)
 		}
 	}

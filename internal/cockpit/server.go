@@ -6,6 +6,7 @@ package cockpit
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
@@ -128,6 +129,13 @@ func New(cfg Config) (*Server, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err == nil {
 		csrfToken = hex.EncodeToString(buf)
+	} else {
+		// Fail closed: crypto/rand failure must NEVER leave the CSRF token
+		// empty (that would silently disable the browser-mutation guard).
+		// Derive a non-empty token from time+pid+hostname instead.
+		host, _ := os.Hostname()
+		sum := sha256.Sum256([]byte(time.Now().UTC().String() + strconv.Itoa(os.Getpid()) + host))
+		csrfToken = hex.EncodeToString(sum[:])
 	}
 
 	s := &Server{
@@ -235,7 +243,7 @@ func (s *Server) Handler() http.Handler {
 				writeJSONError(w, http.StatusForbidden, "cross-origin mutation blocked by loopback guard")
 				return
 			}
-			if r.Header.Get("Origin") != "" && s.csrfToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Nightjar-CSRF")), []byte(s.csrfToken)) != 1 {
+			if (r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "") && s.csrfToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Nightjar-CSRF")), []byte(s.csrfToken)) != 1 {
 				writeJSONError(w, http.StatusForbidden, "CSRF token missing or invalid")
 				return
 			}
@@ -908,16 +916,13 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	sc := redact.NewScrubber(ign)
 	slice := hunt.BuildEvidenceSlice(sessionKey, treeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
 
-	scrub := func(v string) string {
-		clean, _ := sc.Text(v)
-		return clean
-	}
-
 	timeline := make([]RedactedTimelineEvent, 0, len(evs))
 	for _, ev := range evs {
 		if sc.ShouldIgnore(ev.Target, ev.ProjectPath) {
 			continue
 		}
+		// Scrub every field (Actor/MCPServer/MCPTool included) before encoding.
+		ev = sc.Event(ev)
 		timeline = append(timeline, RedactedTimelineEvent{
 			EventID:      ev.EventID,
 			SessionKey:   ev.SessionKey,
@@ -925,16 +930,16 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 			TS:           ev.TS,
 			Kind:         ev.Kind,
 			Actor:        ev.Actor,
-			Target:       scrub(ev.Target),
+			Target:       ev.Target,
 			MCPServer:    ev.MCPServer,
 			MCPTool:      ev.MCPTool,
 			Decision:     ev.Decision,
 			ExitCode:     int(ev.ExitCode),
 			NumbatRuleID: ev.NumbatRuleID,
 			Severity:     ev.Severity,
-			Text:         scrub(ev.Text),
-			ToolInput:    scrub(ev.ToolInput),
-			ToolResult:   scrub(ev.ToolResult),
+			Text:         ev.Text,
+			ToolInput:    ev.ToolInput,
+			ToolResult:   ev.ToolResult,
 		})
 	}
 
@@ -1129,7 +1134,13 @@ func (s *Server) handleGateTest(w http.ResponseWriter, r *http.Request) {
 	cleanTarget, _ := sc.Text(body.Target)
 
 	var dec decider.GateDecision
-	if s.cfg.Gate != nil {
+	if sc.ShouldIgnore(body.TrustedIntent, body.ActionSummary, body.Content) {
+		dec = decider.GateDecision{
+			Action:           "ask",
+			Reason:           "content touches operator-ignored path; not sent to Guardian",
+			FailSafeFallback: true,
+		}
+	} else if s.cfg.Gate != nil {
 		dec = s.cfg.Gate.EvaluateGate(r.Context(), decider.GateRequest{
 			Agent:         agent,
 			TrustedIntent: cleanIntent,
@@ -1242,14 +1253,17 @@ type investigateRequest struct {
 }
 
 func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
-		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Save your key in macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY before launching Nightjar.")
-		return
-	}
 	alertID := strings.TrimSpace(r.PathValue("id"))
 	if alertID == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing alert id")
 		return
+	}
+	var body investigateRequest
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
 	}
 	rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
 	if err != nil {
@@ -1260,10 +1274,21 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusNotFound, "alert not found")
 		return
 	}
-
-	var body investigateRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body)
+	if sess, hasSess, sessErr := s.cfg.Store.GetSession(r.Context(), rec.SessionKey); sessErr == nil && hasSess && sess.UnscoredReason == "ignored_path" {
+		writeJSONError(w, http.StatusConflict, "session excluded by operator ignore paths")
+		return
+	}
+	s.mu.RLock()
+	ign := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+	events, _ := s.cfg.Store.GetSessionTreeEvents(r.Context(), rec.SessionTreeID, rec.SessionKey)
+	if slice := hunt.BuildEvidenceSlice(rec.SessionKey, rec.SessionTreeID, events, nil, ign, hunt.DefaultMaxSliceChars); slice.SkippedReason == "ignored_path" {
+		writeJSONError(w, http.StatusConflict, "session excluded by operator ignore paths")
+		return
+	}
+	if s.cfg.AgentAPI == nil || !s.cfg.AgentAPI.IsConfigured() {
+		writeJSONError(w, http.StatusServiceUnavailable, "Perplexity Agent API is not configured. Save your key in macOS Keychain (`security add-generic-password -U -a \"$USER\" -s \"nightjar.perplexity.api_key\" -w`) or export PERPLEXITY_API_KEY before launching Nightjar.")
+		return
 	}
 	effort := strings.TrimSpace(body.Effort)
 	if effort == "" {
@@ -1292,6 +1317,25 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 			t2 = t2[:900] + "...[truncated]"
 		}
 		fmt.Fprintf(&ctxBuf, "L2 Triage: %s\n", t2)
+	}
+	{
+		scrubber := redact.NewScrubber(ign)
+		filtered := make([]normalize.AgentEvent, 0, len(events))
+		for _, ev := range events {
+			if scrubber.ShouldIgnoreEvent(ev) {
+				continue
+			}
+			filtered = append(filtered, ev)
+		}
+		var indicators []string
+		if s.cfg.AgentAPI != nil {
+			indicators = s.cfg.AgentAPI.ExtractExternalIndicators(filtered, "")
+		} else {
+			indicators = triage.ExtractExternalIndicators(filtered, "")
+		}
+		if len(indicators) > 0 {
+			fmt.Fprintf(&ctxBuf, "External indicators: %s\n", strings.Join(indicators, ", "))
+		}
 	}
 	question := strings.TrimSpace(body.Question)
 	if question == "" {

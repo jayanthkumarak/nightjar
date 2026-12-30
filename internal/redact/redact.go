@@ -131,14 +131,27 @@ func expandPath(p string) string {
 	return filepath.Clean(p)
 }
 
-// canonicalPath expands p and resolves symlinks when the path exists,
-// falling back to the cleaned expanded path otherwise.
+// canonicalPath expands p and resolves symlinks when the path or its
+// deepest existing ancestor can be resolved, rejoining any unresolved
+// remainder so non-existent leaves under a symlinked tree still match.
 func canonicalPath(p string) string {
 	expanded := expandPath(p)
 	if resolved, err := filepath.EvalSymlinks(expanded); err == nil {
 		return filepath.Clean(resolved)
 	}
-	return filepath.Clean(expanded)
+	cur := expanded
+	var remainder []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(expanded)
+		}
+		remainder = append([]string{filepath.Base(cur)}, remainder...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(filepath.Join(append([]string{resolved}, remainder...)...))
+		}
+	}
 }
 
 func hasPathPrefixFold(s, prefix string) bool {
@@ -154,12 +167,24 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 	if s == nil || len(s.ignorePaths) == 0 {
 		return false
 	}
+	home, _ := os.UserHomeDir()
+	expandEmbedded := func(c string) string {
+		if home == "" {
+			return c
+		}
+		c = strings.ReplaceAll(c, "${HOME}/", home+"/")
+		c = strings.ReplaceAll(c, "$HOME/", home+"/")
+		c = strings.ReplaceAll(c, "~/", home+"/")
+		return c
+	}
 	for _, candidate := range paths {
 		if candidate == "" {
 			continue
 		}
-		exp := expandPath(candidate)
-		canon := canonicalPath(candidate)
+		candidateExpanded := expandEmbedded(candidate)
+		exp := expandPath(candidateExpanded)
+		canon := canonicalPath(candidateExpanded)
+		lower := strings.ToLower(candidateExpanded)
 		for _, ig := range s.ignorePaths {
 			igCanon := canonicalPath(ig)
 			if strings.EqualFold(exp, ig) || strings.EqualFold(canon, igCanon) {
@@ -168,13 +193,24 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 			if hasPathPrefixFold(exp, ig+string(os.PathSeparator)) || hasPathPrefixFold(canon, igCanon+string(os.PathSeparator)) {
 				return true
 			}
-			// Also match unexpanded path substrings (e.g. ~/.private inside a command).
-			if ig != "" && (strings.Contains(candidate, ig) || strings.Contains(candidate, igCanon)) {
+			// Also match (case-insensitively) path substrings embedded in
+			// free text/commands, e.g. `cat ~/Vault/x` or text-only paths.
+			if ig != "" && (strings.Contains(candidate, ig) || strings.Contains(candidate, igCanon) ||
+				strings.Contains(lower, strings.ToLower(ig)) || strings.Contains(lower, strings.ToLower(igCanon))) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// ShouldIgnoreEvent reports whether ev touches an operator-ignored path in
+// any of its path- or text-bearing fields (including Text-only mentions).
+func (s *Scrubber) ShouldIgnoreEvent(ev normalize.AgentEvent) bool {
+	if s == nil {
+		return false
+	}
+	return s.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult, ev.Text)
 }
 
 // RedactionCount returns how many secret replacements this Scrubber has made.
@@ -315,6 +351,16 @@ func (s *Scrubber) Event(ev normalize.AgentEvent) normalize.AgentEvent {
 	ev.Text, _ = s.Text(ev.Text)
 	ev.ToolInput, _ = s.Text(ev.ToolInput)
 	ev.ToolResult, _ = s.Text(ev.ToolResult)
+	// Identity/metadata fields can carry pasted secrets too; scrub them
+	// like free text. EventID and TS are correlation keys and stay intact.
+	// Kind normal values (e.g. file.read) don't match secret patterns.
+	ev.SessionID, _ = s.Text(ev.SessionID)
+	ev.SessionTreeID, _ = s.Text(ev.SessionTreeID)
+	ev.Agent, _ = s.Text(ev.Agent)
+	ev.NumbatRuleID, _ = s.Text(ev.NumbatRuleID)
+	ev.Decision, _ = s.Text(ev.Decision)
+	ev.ApprovalStatus, _ = s.Text(ev.ApprovalStatus)
+	ev.Kind, _ = s.Text(ev.Kind)
 	ev.Raw = ""
 	return ev
 }

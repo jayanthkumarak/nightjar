@@ -508,10 +508,23 @@ func ValidateResponse(resp Response, questions map[string]Question) error {
 		if !ok {
 			return fmt.Errorf("decider response missing answer for question %q", name)
 		}
-		// Any probability map present must hold only probabilities in [0,1].
+		// Any probability map present must hold only probabilities in [0,1]
+		// under keys defined for this question.
 		for k, p := range ans.Probabilities {
 			if p < 0 || p > 1 || math.IsNaN(p) || math.IsInf(p, 0) {
 				return fmt.Errorf("question %q: probability %q=%v out of [0,1]", name, k, p)
+			}
+			if allowed := allowedProbabilityKeys(q); len(allowed) > 0 {
+				found := false
+				for _, a := range allowed {
+					if k == a || strings.EqualFold(k, a) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return fmt.Errorf("question %q: probability key %q not in allowed choices %v", name, k, allowed)
+				}
 			}
 		}
 		switch q.Type {
@@ -550,8 +563,11 @@ func ValidateResponse(resp Response, questions map[string]Question) error {
 				return err
 			}
 		case "score":
-			if ans.Score == nil || math.IsNaN(*ans.Score) {
+			if ans.Score == nil || math.IsNaN(*ans.Score) || math.IsInf(*ans.Score, 0) {
 				return fmt.Errorf("question %q: missing score", name)
+			}
+			if maxScore := maxScoreFor(q); *ans.Score < 0 || *ans.Score > maxScore {
+				return fmt.Errorf("question %q: score %v out of [0,%v]", name, *ans.Score, maxScore)
 			}
 			if err := validateProbSum(name, ans.Probabilities); err != nil {
 				return err
@@ -591,6 +607,42 @@ func allowedChoices(q Question) []string {
 		return out
 	}
 	return nil
+}
+
+// maxScoreFor derives the maximum valid score for a score question from its
+// ordered criteria levels (len(levels)-1, e.g. 5 levels -> max 4), defaulting
+// to 4 when the question defines no criteria.
+func maxScoreFor(q Question) float64 {
+	if n := len(allowedChoices(q)); n > 0 {
+		return float64(n - 1)
+	}
+	return 4
+}
+
+// allowedProbabilityKeys returns the keys permitted in a question's
+// probability map: the defined choices for choice questions, and the numeric
+// level keys ("0".."max") unioned with any defined criteria keys for score
+// questions (Guardian emits numeric level keys for scores whose criteria are
+// descriptive level labels). Empty when the question defines no choices.
+func allowedProbabilityKeys(q Question) []string {
+	allowed := allowedChoices(q)
+	if q.Type == "score" {
+		maxScore := int(maxScoreFor(q))
+		seen := make(map[string]bool, len(allowed)+maxScore+1)
+		out := make([]string, 0, len(allowed)+maxScore+1)
+		for i := 0; i <= maxScore; i++ {
+			k := strconv.Itoa(i)
+			seen[k] = true
+			out = append(out, k)
+		}
+		for _, a := range allowed {
+			if !seen[a] {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
+	return allowed
 }
 
 func probabilityFor(probs map[string]float64, choice string) (float64, bool) {

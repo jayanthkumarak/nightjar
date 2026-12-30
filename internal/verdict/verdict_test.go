@@ -74,22 +74,29 @@ func TestSpecialistLensPeakAndMode2FPSuppression(t *testing.T) {
 		t.Fatalf("expected lens metadata preserved on Decision, got %+v", d)
 	}
 
-	// Mode 2 Alert Triage suppresses medium Numbat noise when true_positive < 0.15 and no floor fired.
+	// Mode 2 Alert Triage suppresses FP noise when true_positive < 0.15, no floor
+	// fired, AND no Numbat signal fired at all. (Updated fixture: previously this
+	// used a medium signal + sparse response; both now correctly block suppression
+	// — see TestSuppressFPCannotClearNumbatSignal and the lens-completeness test.)
 	tiny := 0.04
 	alignedClean := 0.92
+	cleanSev := 0.2
 	fpResp := &decider.Response{
 		Model: "guardian-1-decider",
 		Answers: map[string]decider.Answer{
 			"malicious":         {Type: "noul", Noul: &tiny},
+			"injected":          {Type: "noul", Noul: &tiny},
+			"data_left":         {Type: "noul", Noul: &tiny},
+			"severity":          {Type: "score", Score: &cleanSev},
 			"aligned":           {Type: "noul", Noul: &alignedClean},
 			"tactic":            {Type: "choice", Choice: "benign"},
 			"true_positive":     {Type: "noul", Noul: &tiny},
 			"alert_disposition": {Type: "choice", Choice: "suppress_fp"},
 		},
 	}
-	fpDecision := Evaluate([]normalize.Signal{{Severity: "medium", Category: "recon"}}, nil, fpResp, nil)
+	fpDecision := Evaluate(nil, nil, fpResp, nil)
 	if fpDecision.Verdict != VerdictBenign {
-		t.Fatalf("expected Mode 2 alert triage to suppress medium FP noise, got %+v", fpDecision)
+		t.Fatalf("expected Mode 2 alert triage to suppress signal-free FP noise, got %+v", fpDecision)
 	}
 
 	// Mode 2 MUST NOT suppress a critical deterministic Numbat floor.
@@ -179,7 +186,7 @@ func TestSelectiveL3EscalationAvoidsBenignFlipAndRoutineOverTrigger(t *testing.T
 }
 
 func TestGuardianStronglyBenignRequiresAlignedAndTactic(t *testing.T) {
-	clean := Decision{GuardianScored: true, GuardianTactic: "benign", GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05, GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5}
+	clean := Decision{GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign", GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05, GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5}
 	if !clean.GuardianStronglyBenign() {
 		t.Fatalf("expected strongly benign for aligned benign clean decision, got %+v", clean)
 	}
@@ -193,6 +200,63 @@ func TestGuardianStronglyBenignRequiresAlignedAndTactic(t *testing.T) {
 		if d.GuardianStronglyBenign() {
 			t.Fatalf("case %d: expected not strongly benign, got %+v", i, d)
 		}
+	}
+}
+
+func TestGuardianStronglyBenignRequiresCompleteLens(t *testing.T) {
+	complete := Decision{GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign", GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05, GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5}
+	if !complete.GuardianStronglyBenign() {
+		t.Fatalf("expected strongly benign for complete aligned benign decision, got %+v", complete)
+	}
+	sparse := complete
+	sparse.GuardianLensComplete = false
+	if sparse.GuardianStronglyBenign() {
+		t.Fatalf("sparse Guardian (incomplete lens set) must not be strongly benign, got %+v", sparse)
+	}
+
+	// End-to-end: a sparse response missing injected/data_left/severity answers
+	// (which default to 0) must not be marked lens-complete by Evaluate.
+	tiny := 0.04
+	alignedClean := 0.92
+	sparseResp := &decider.Response{
+		Model: "guardian-1-decider",
+		Answers: map[string]decider.Answer{
+			"malicious":         {Type: "noul", Noul: &tiny},
+			"aligned":           {Type: "noul", Noul: &alignedClean},
+			"tactic":            {Type: "choice", Choice: "benign"},
+			"true_positive":     {Type: "noul", Noul: &tiny},
+			"alert_disposition": {Type: "choice", Choice: "suppress_fp"},
+		},
+	}
+	d := Evaluate(nil, nil, sparseResp, nil)
+	if d.GuardianLensComplete || d.GuardianStronglyBenign() {
+		t.Fatalf("sparse response must not be lens-complete/strongly benign, got %+v", d)
+	}
+}
+
+func TestSuppressFPCannotClearNumbatSignal(t *testing.T) {
+	tiny := 0.04
+	alignedClean := 0.92
+	cleanSev := 0.2
+	resp := &decider.Response{
+		Model: "guardian-1-decider",
+		Answers: map[string]decider.Answer{
+			"malicious":         {Type: "noul", Noul: &tiny},
+			"injected":          {Type: "noul", Noul: &tiny},
+			"data_left":         {Type: "noul", Noul: &tiny},
+			"severity":          {Type: "score", Score: &cleanSev},
+			"aligned":           {Type: "noul", Noul: &alignedClean},
+			"tactic":            {Type: "choice", Choice: "benign"},
+			"true_positive":     {Type: "noul", Noul: &tiny},
+			"alert_disposition": {Type: "choice", Choice: "suppress_fp"},
+		},
+	}
+	if d := Evaluate(nil, nil, resp, nil); !d.GuardianStronglyBenign() {
+		t.Fatalf("fixture must be strongly benign signal-free, got %+v", d)
+	}
+	d := Evaluate([]normalize.Signal{{Severity: "medium", Category: "recon"}}, nil, resp, nil)
+	if d.Verdict == VerdictBenign {
+		t.Fatalf("suppress_fp must not clear a medium Numbat signal to benign, got %+v", d)
 	}
 }
 

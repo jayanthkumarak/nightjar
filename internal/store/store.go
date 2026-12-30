@@ -80,6 +80,8 @@ type Checkpoint struct {
 	Inode      uint64    `json:"inode"`
 	ByteOffset int64     `json:"byte_offset"`
 	FileSize   int64     `json:"file_size"`
+	TailHash   string    `json:"tail_hash"`
+	TailWindow int64     `json:"tail_window"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
