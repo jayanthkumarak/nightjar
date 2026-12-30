@@ -979,6 +979,8 @@ func cmdTune(args []string) error {
 		ConfigPath:   *cfgPath,
 		RulesDir:     *rulesDir,
 		CanaryMode:   *canary,
+		IgnorePaths:  splitCSV(*ignoreCSV),
+		ZeroDataRet:  *zdr,
 		DryRun:       *dryRun,
 	})
 	if err != nil {

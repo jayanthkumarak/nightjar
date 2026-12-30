@@ -281,16 +281,17 @@ func StageCaseWorkspaceWithPolicy(baseDir string, pkt Packet, l2 *Report, escala
 		canonicalAgent = pkt.Agent
 	}
 	brief := map[string]any{
-		"session_key":              pkt.SessionKey,
-		"agent":                    pkt.Agent,
-		"canonical_agent":          canonicalAgent,
-		"escalation_reason":        scrub(escalationReason),
-		"mechanical_severity":      pkt.Decision.Severity,
-		"mechanical_floor":         pkt.Decision.SeverityFloor,
-		"mechanical_verdict_note":  "Mechanical floor prevents silent deletion; it is NOT proof of malicious intent. Decide strictly from observed timeline evidence and Guardian calibration.",
-		"mechanical_trigger":       scrub(pkt.Decision.Reason),
-		"triggered_hunts":          hunts,
-		"trusted_user_intent":      scrub(pkt.EvidenceSlice.Signals.TrustedIntent),
+		"case_nonce":              nonce,
+		"session_key":             pkt.SessionKey,
+		"agent":                   pkt.Agent,
+		"canonical_agent":         canonicalAgent,
+		"escalation_reason":       scrub(escalationReason),
+		"mechanical_severity":     pkt.Decision.Severity,
+		"mechanical_floor":        pkt.Decision.SeverityFloor,
+		"mechanical_verdict_note": "Mechanical floor prevents silent deletion; it is NOT proof of malicious intent. Decide strictly from observed timeline evidence and Guardian calibration.",
+		"mechanical_trigger":      scrub(pkt.Decision.Reason),
+		"triggered_hunts":         hunts,
+		"trusted_user_intent":     scrub(pkt.EvidenceSlice.Signals.TrustedIntent),
 		"threat_flags": map[string]any{
 			"lethal_trifecta":         pkt.EvidenceSlice.Signals.LethalTrifecta,
 			"hidden_unicode_count":    pkt.EvidenceSlice.Signals.HiddenUnicodeCount,
@@ -403,7 +404,7 @@ func StageCaseWorkspaceWithPolicy(baseDir string, pkt Packet, l2 *Report, escala
 		intelDoc := map[string]any{
 			"case_nonce": nonce,
 			"source":     "perplexity_agent_api_web_grounding",
-			"summary": scrub(pkt.WebIntel),
+			"summary":    scrub(pkt.WebIntel),
 		}
 		if err := writeJSONFile(filepath.Join(caseDir, "web-intel.json"), intelDoc); err != nil {
 			return "", nil, err

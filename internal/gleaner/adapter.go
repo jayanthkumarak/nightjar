@@ -33,6 +33,8 @@ type TuneOptions struct {
 	SourceNDJSON string
 	ConfigPath   string
 	RulesDir     string
+	IgnorePaths  []string
+	ZeroDataRet  bool   // mirror Mode 3: fail clearly for ZDR orgs rather than handing Gleaner any input
 	CanaryMode   string // "report" | "open-prs"
 	DryRun       bool
 }
