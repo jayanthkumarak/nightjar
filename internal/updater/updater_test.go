@@ -443,3 +443,87 @@ func TestGleanerPinnedCargoCommitAndAutoLoop(t *testing.T) {
 		t.Fatalf("expected .gleaner.rev=%s, got %q (err=%v)", gleanerSHA, string(rawRev), err)
 	}
 }
+
+func TestCargoInstallCommandIsolatedFromCWD(t *testing.T) {
+	t.Setenv("CARGO_HOME", "/evil")
+	t.Setenv("RUSTC_WRAPPER", "/evil-wrap")
+	t.Setenv("RUSTC_WORKSPACE_WRAPPER", "/evil-wrap2")
+	t.Setenv("CARGO_BUILD_RUSTC_WRAPPER", "/evil2")
+	t.Setenv("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/evil3")
+	t.Setenv("RUSTFLAGS", "--cfg evil")
+	t.Setenv("PATH", "/usr/bin")
+
+	workDir := t.TempDir()
+	cargoHome := filepath.Join(workDir, "cargo-home")
+	installRoot := filepath.Join(workDir, "install")
+	sha := "d8acdce8ea480ce3066ddd59e9630e3c44960227"
+	cmd := newCargoInstallCommand(context.Background(), "/usr/local/bin/cargo", "https://github.com/perplexityai/gleaner", sha, installRoot, workDir, cargoHome)
+
+	if cmd.Dir != workDir {
+		t.Fatalf("expected cmd.Dir=%q, got %q", workDir, cmd.Dir)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !strings.Contains(joined, "--config") || !strings.Contains(joined, `build.rustc-wrapper=""`) || !strings.Contains(joined, `build.rustc-workspace-wrapper=""`) {
+		t.Fatalf("expected --config rustc-wrapper overrides in args, got %q", joined)
+	}
+	for _, want := range []string{"install", "--locked", "--force", "--git", "https://github.com/perplexityai/gleaner", "--rev", sha, "--root", installRoot, "gleaner"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected arg %q in %q", want, joined)
+		}
+	}
+
+	env := make(map[string]string)
+	for _, entry := range cmd.Env {
+		key, value, _ := strings.Cut(entry, "=")
+		env[key] = value
+		if strings.HasPrefix(key, "CARGO_") {
+			switch key {
+			case "CARGO_HOME", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER":
+			default:
+				t.Fatalf("unexpected CARGO_ env entry %q", entry)
+			}
+		}
+		if key == "RUSTFLAGS" {
+			t.Fatalf("RUSTFLAGS must be scrubbed, got %q", entry)
+		}
+	}
+	if got := env["CARGO_HOME"]; got != cargoHome {
+		t.Fatalf("expected CARGO_HOME=%q, got %q", cargoHome, got)
+	}
+	for _, key := range []string{"RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"} {
+		value, ok := env[key]
+		if !ok || value != "" {
+			t.Fatalf("expected %s= (empty), got %q (present=%v)", key, value, ok)
+		}
+	}
+	if got := env["PATH"]; got != "/usr/bin" {
+		t.Fatalf("expected PATH preserved as /usr/bin, got %q", got)
+	}
+}
+
+func TestResolveTrustedCargoRejectsCWDShim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX /bin/sh")
+	}
+	repoDir := t.TempDir()
+	shim := filepath.Join(repoDir, "cargo")
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\necho shim cargo\n"), 0o755); err != nil {
+		t.Fatalf("write cargo shim: %v", err)
+	}
+	t.Chdir(repoDir)
+	t.Setenv("PATH", repoDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if _, err := resolveTrustedCargo(); err == nil {
+		t.Fatal("expected resolveTrustedCargo to reject CWD-local cargo shim, got nil error")
+	} else if !strings.Contains(err.Error(), "untrusted cargo path") {
+		t.Fatalf("expected untrusted cargo path error, got %v", err)
+	}
+
+	// Pure boundary checks for the inside-CWD predicate.
+	if !isPathInsideDir(filepath.Join(repoDir, "cargo"), repoDir) {
+		t.Fatal("expected cargo inside repo dir to be inside")
+	}
+	if isPathInsideDir(filepath.Join(repoDir+"-evil", "cargo"), repoDir) {
+		t.Fatal("sibling prefix dir must not count as inside")
+	}
+}

@@ -152,6 +152,112 @@ func TestCockpitUpdatesEndpointAndCSRFGuard(t *testing.T) {
 	}
 }
 
+func newUpdatesTestServer(t *testing.T) (*cockpit.Server, *httptest.Server) {
+	t.Helper()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	mgr := updater.NewManager(updater.Policy{
+		Mode:       updater.ModeCheck,
+		InstallDir: t.TempDir(),
+		Store:      st,
+	})
+	srv, err := cockpit.New(cockpit.Config{
+		Store:   st,
+		Updater: mgr,
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts
+}
+
+func TestCockpitBlocksDNSRebindingHost(t *testing.T) {
+	srv, _ := newUpdatesTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7744/api/updates", nil)
+	req.Host = "rebind.attacker.example:7744"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on DNS-rebinding Host, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCockpitBlocksCrossPortOriginOnApply(t *testing.T) {
+	_, ts := newUpdatesTestServer(t)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://127.0.0.1:1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("cross-port POST /api/updates/apply: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-port Origin, got %d", resp.StatusCode)
+	}
+}
+
+func TestCockpitApplyRejectsEmptyAndMalformedBody(t *testing.T) {
+	_, ts := newUpdatesTestServer(t)
+
+	// (a) Empty body, no Origin: must not trigger a default "all" apply.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("empty POST /api/updates/apply: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty apply body, got %d", resp.StatusCode)
+	}
+
+	// (b) Malformed JSON with same-origin Origin.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{not-json`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", ts.URL)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("malformed POST /api/updates/apply: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed apply body, got %d", resp.StatusCode)
+	}
+
+	// (c) Unknown tool with same-origin Origin.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"bogus"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", ts.URL)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("bogus-tool POST /api/updates/apply: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on bogus tool, got %d", resp.StatusCode)
+	}
+}
+
+func TestCockpitSameOriginApplyAccepted(t *testing.T) {
+	_, ts := newUpdatesTestServer(t)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/updates/apply", strings.NewReader(`{"tool":"numbat","dry_run":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", ts.URL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("same-origin POST /api/updates/apply: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on same-origin apply, got %d", resp.StatusCode)
+	}
+}
+
 type stubDeepRunner struct {
 	gotGuardian bool
 	gotL2       bool
@@ -342,5 +448,3 @@ func TestCockpitAlertsAttributeRealEventDatesAndSortChronologically(t *testing.T
 			nov6, body.Alerts[1].AlertID, body.Alerts[1].OccurredAt)
 	}
 }
-
-

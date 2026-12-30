@@ -123,7 +123,7 @@ func TestFullEndToEndDemoPipelineAndCockpitAPI(t *testing.T) {
 
 	// 6. Verify same-origin human feedback persists cleanly.
 	fbReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/alerts/"+firstAlertID+"/feedback", bytes.NewBufferString(`{"disposition":"confirmed_tp","note":"verified in demo"}`))
-	fbReq.Header.Set("Origin", "http://127.0.0.1:7744")
+	fbReq.Header.Set("Origin", ts.URL)
 	fbReq.Header.Set("Content-Type", "application/json")
 	fbResp, err := http.DefaultClient.Do(fbReq)
 	if err != nil {

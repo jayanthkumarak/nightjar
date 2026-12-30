@@ -15,6 +15,9 @@
 //     replacing the live binary; the previous binary is preserved as `.prev`.
 //   - Source installs for Gleaner (when no prebuilt release exists) pin an exact
 //     40-character hex commit SHA with `cargo install --locked`.
+//   - Source installs run cargo in a private temp dir with a private CARGO_HOME,
+//     scrubbed env, and rustc-wrapper overrides so repo `.cargo/config.toml` is
+//     never loaded.
 package updater
 
 import (
@@ -777,18 +780,21 @@ func (m *Manager) applyCargoPinnedCommit(ctx context.Context, st ToolStatus, tar
 			return fmt.Errorf("cargo install pinned commit %s: %w", sha[:12], err)
 		}
 	} else {
-		cargoPath, err := exec.LookPath("cargo")
+		cargoPath, err := resolveTrustedCargo()
 		if err != nil {
-			return errors.New("cargo not found on PATH; install Rust (https://rustup.rs) to build Gleaner from its pinned commit, or wait for prebuilt Gleaner GitHub Releases")
+			return err
+		}
+		workDir, err := os.MkdirTemp("", "nightjar-cargo-*")
+		if err != nil {
+			return fmt.Errorf("create private cargo work dir: %w", err)
+		}
+		defer os.RemoveAll(workDir)
+		cargoHome := filepath.Join(workDir, "cargo-home")
+		if err := os.MkdirAll(cargoHome, 0o700); err != nil {
+			return fmt.Errorf("create private CARGO_HOME: %w", err)
 		}
 		repoURL := fmt.Sprintf("https://github.com/%s", m.policy.GleanerRepo)
-		cmd := exec.CommandContext(ctx, cargoPath,
-			"install", "--locked", "--force",
-			"--git", repoURL,
-			"--rev", sha,
-			"--root", installRoot,
-			"gleaner",
-		)
+		cmd := newCargoInstallCommand(ctx, cargoPath, repoURL, sha, installRoot, workDir, cargoHome)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("cargo install --locked --rev %s failed: %w (%s)", sha[:12], err, truncateOutput(string(out), 320))
@@ -809,6 +815,97 @@ func (m *Manager) applyCargoPinnedCommit(ctx context.Context, st ToolStatus, tar
 	res.VerifiedSHA256 = sha
 	res.Message = fmt.Sprintf("installed gleaner pinned commit %s via cargo --locked", sha[:12])
 	return nil
+}
+
+// isolatedCargoEnv returns environ scrubbed of cargo/rustc-wrapper controls,
+// with a private CARGO_HOME and wrappers explicitly disabled. Cargo config
+// and env-based wrappers from the caller's environment (or a cloned repo)
+// must never influence a pinned source install.
+func isolatedCargoEnv(cargoHome string, environ []string) []string {
+	out := make([]string, 0, len(environ)+5)
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "CARGO_") || key == "RUSTC_WRAPPER" || key == "RUSTC_WORKSPACE_WRAPPER" || key == "RUSTFLAGS" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out,
+		"CARGO_HOME="+cargoHome,
+		"CARGO_BUILD_RUSTC_WRAPPER=",
+		"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+		"RUSTC_WRAPPER=",
+		"RUSTC_WORKSPACE_WRAPPER=",
+	)
+}
+
+// newCargoInstallCommand builds the pinned cargo install invocation running
+// in workDir (a private temp dir, never Nightjar's inherited CWD) with a
+// private CARGO_HOME and explicit empty rustc-wrapper overrides, so cargo
+// never discovers a repo `.cargo/config.toml`.
+func newCargoInstallCommand(ctx context.Context, cargoPath, repoURL, sha, installRoot, workDir, cargoHome string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, cargoPath,
+		"install", "--locked", "--force",
+		"--git", repoURL,
+		"--rev", sha,
+		"--root", installRoot,
+		"--config", `build.rustc-wrapper=""`,
+		"--config", `build.rustc-workspace-wrapper=""`,
+		"gleaner",
+	)
+	cmd.Dir = workDir
+	cmd.Env = isolatedCargoEnv(cargoHome, os.Environ())
+	return cmd
+}
+
+// isPathInsideDir reports whether path is dir itself or inside dir's tree,
+// comparing on a separator boundary so sibling prefix names do not match.
+func isPathInsideDir(path, dir string) bool {
+	path = filepath.Clean(path)
+	dir = filepath.Clean(dir)
+	if path == dir {
+		return true
+	}
+	prefix := dir + string(filepath.Separator)
+	if dir == string(filepath.Separator) {
+		prefix = dir
+	}
+	return strings.HasPrefix(path, prefix)
+}
+
+// resolveTrustedCargo locates cargo on PATH but refuses a binary inside the
+// process current working directory tree (e.g. a repo-local `./cargo` shim)
+// or one that is not a regular file.
+func resolveTrustedCargo() (string, error) {
+	found, err := exec.LookPath("cargo")
+	if err != nil {
+		return "", errors.New("cargo not found on PATH; install Rust (https://rustup.rs) to build Gleaner from its pinned commit, or wait for prebuilt Gleaner GitHub Releases")
+	}
+	abs, err := filepath.Abs(found)
+	if err != nil {
+		abs = found
+	}
+	resolved := abs
+	if evaluated, err := filepath.EvalSymlinks(abs); err == nil {
+		resolved = evaluated
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		cwdResolved := cwd
+		if evaluated, err := filepath.EvalSymlinks(cwd); err == nil {
+			cwdResolved = evaluated
+		}
+		if isPathInsideDir(resolved, cwd) || isPathInsideDir(resolved, cwdResolved) || isPathInsideDir(abs, cwd) || isPathInsideDir(abs, cwdResolved) {
+			return "", fmt.Errorf("untrusted cargo path %q: cargo inside the current working directory is not trusted", resolved)
+		}
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("untrusted cargo path %q: %w", resolved, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("untrusted cargo path %q: not a regular file", resolved)
+	}
+	return resolved, nil
 }
 
 func (m *Manager) refreshNumbatHooks(ctx context.Context, numbatBin string) (string, error) {

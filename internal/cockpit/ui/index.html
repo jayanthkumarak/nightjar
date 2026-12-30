@@ -2393,7 +2393,7 @@
     msg.className = "status-note";
     msg.textContent = "Checking upstream releases...";
     try {
-      const res = await api("/api/updates/check", { method: "POST" });
+      const res = await api("/api/updates/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       if (seq !== updOpSeq) return;
       state.updates = res.report;
       renderUpdates();
@@ -2498,7 +2498,7 @@
     btn.disabled = true;
     btn.textContent = "Running...";
     try {
-      state.purple = await api("/api/purple/run", { method: "POST" });
+      state.purple = await api("/api/purple/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       renderPurple();
       await loadOverview();
       showToast("All 5 offline suites verified.", "ok");

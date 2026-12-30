@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -210,20 +211,49 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		if !isLoopbackHostHeader(r.Host) {
+			writeJSONError(w, http.StatusForbidden, "non-loopback Host blocked")
+			return
 		}
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
 			if !isAllowedLoopbackOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "cross-origin mutation blocked by loopback guard")
 				return
 			}
+			if r.ContentLength != 0 {
+				mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil || mediaType != "application/json" {
+					writeJSONError(w, http.StatusUnsupportedMediaType, "mutation requires application/json")
+					return
+				}
+			}
 		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
 
+func isLoopbackHostHeader(hostHeader string) bool {
+	host := strings.TrimSpace(hostHeader)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 func isAllowedLoopbackOrigin(r *http.Request) bool {
+	if fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); fetchSite != "" && !strings.EqualFold(fetchSite, "same-origin") && !strings.EqualFold(fetchSite, "none") {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true // non-browser CLI / Tern Luau fetch
@@ -232,8 +262,10 @@ func isAllowedLoopbackOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Host != "" && strings.EqualFold(u.Host, r.Host)
 }
 
 // ListenAndServe binds the cockpit server (defaulting to loopback 127.0.0.1:7744)
@@ -1458,11 +1490,20 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body updateApplyRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
 	}
 	if strings.TrimSpace(body.Tool) == "" {
-		body.Tool = "all"
+		writeJSONError(w, http.StatusBadRequest, "tool is required (all, numbat, or gleaner)")
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(body.Tool)) {
+	case "all", "numbat", "gleaner":
+		body.Tool = strings.ToLower(strings.TrimSpace(body.Tool))
+	default:
+		writeJSONError(w, http.StatusBadRequest, "tool is required (all, numbat, or gleaner)")
+		return
 	}
 	summary, err := s.cfg.Updater.Apply(r.Context(), updater.ApplyOptions{
 		Tool:         body.Tool,
