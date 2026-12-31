@@ -367,12 +367,16 @@ func shortenHomePath(p string) string {
 	if err != nil || home == "" {
 		return p
 	}
-	cleanHome := filepath.Clean(home)
-	if p == cleanHome {
+	slashHome := strings.TrimRight(filepath.ToSlash(filepath.Clean(home)), "/")
+	slashP := filepath.ToSlash(filepath.Clean(p))
+	if slashHome == "" {
+		return p
+	}
+	if slashP == slashHome {
 		return "~"
 	}
-	if strings.HasPrefix(p, cleanHome+string(filepath.Separator)) {
-		return "~/" + filepath.ToSlash(strings.TrimPrefix(p, cleanHome+string(filepath.Separator)))
+	if strings.HasPrefix(slashP, slashHome+"/") {
+		return "~/" + strings.TrimPrefix(slashP, slashHome+"/")
 	}
 	return p
 }
