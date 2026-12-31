@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 166" width="920" height="166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <!-- Card 1 -->
+  <rect x="4" y="6" width="218" height="154" rx="11" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="4" y="6" width="218" height="5" rx="2.5" fill="#2563eb"/>
+  <text x="20" y="34" font-size="10.5" font-weight="700" fill="#2563eb" letter-spacing="0.8">MULTI-MODEL LIFT</text>
+  <text x="20" y="80" font-size="38" font-weight="800" fill="#0f172a">3.1×</text>
+  <text x="20" y="102" font-size="12" font-weight="600" fill="#1e293b">vs. a single frontier AI</text>
+  <text x="20" y="124" font-size="10.5" fill="#475569">Letta 6h: +11.5% mixed vs +3.7%</text>
+  <text x="20" y="142" font-size="10" fill="#64748b">~50% over single-model teams</text>
+
+  <!-- Card 2 -->
+  <rect x="235" y="6" width="218" height="154" rx="11" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="235" y="6" width="218" height="5" rx="2.5" fill="#0d9488"/>
+  <text x="251" y="34" font-size="10.5" font-weight="700" fill="#0d9488" letter-spacing="0.8">COORDINATION GAIN</text>
+  <text x="251" y="80" font-size="38" font-weight="800" fill="#0f172a">3.4×</text>
+  <text x="251" y="102" font-size="12" font-weight="600" fill="#1e293b">on the exact same AI</text>
+  <text x="251" y="124" font-size="10.5" fill="#475569">Letta: +12.6% → +42.3% lift</text>
+  <text x="251" y="142" font-size="10" fill="#64748b">Team design beats model swaps</text>
+
+  <!-- Card 3 -->
+  <rect x="466" y="6" width="218" height="154" rx="11" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="466" y="6" width="218" height="5" rx="2.5" fill="#d97706"/>
+  <text x="482" y="34" font-size="10.5" font-weight="700" fill="#b45309" letter-spacing="0.8">NIGHTJAR BUILD &amp; REVIEW</text>
+  <text x="482" y="80" font-size="36" font-weight="800" fill="#0f172a">2.6m</text>
+  <text x="482" y="102" font-size="12" font-weight="600" fill="#1e293b">for 4 parallel build slices</text>
+  <text x="482" y="124" font-size="10.5" fill="#475569">45 files (+4,078 lines), 0 conflicts</text>
+  <text x="482" y="142" font-size="10" fill="#64748b">Under $2 for 3-family review</text>
+
+  <!-- Card 4 -->
+  <rect x="697" y="6" width="218" height="154" rx="11" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="697" y="6" width="218" height="5" rx="2.5" fill="#dc2626"/>
+  <text x="713" y="34" font-size="10.5" font-weight="700" fill="#b91c1c" letter-spacing="0.8">SINGLE-REVIEWER CAP</text>
+  <text x="713" y="80" font-size="38" font-weight="800" fill="#0f172a">≤ 50%</text>
+  <text x="713" y="102" font-size="12" font-weight="600" fill="#1e293b">bugs caught by any 1 AI</text>
+  <text x="713" y="124" font-size="10.5" fill="#475569">Nightjar: best AI found 6 of 12</text>
+  <text x="713" y="142" font-size="10" fill="#64748b">Metavert: 4.3% 3-way overlap</text>
+</svg>

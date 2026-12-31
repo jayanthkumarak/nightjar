@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <!-- Layer 1: Frontier Lead + Shared Contract Board -->
+  <rect x="20" y="10" width="540" height="84" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="38" y="33" font-size="11" font-weight="800" fill="#1d4ed8" letter-spacing="0.8">1. FRONTIER LEAD ARCHITECT (GEMINI 4 NEON)</text>
+  <text x="38" y="54" font-size="12.5" font-weight="600" fill="#0f172a">Owns the plan, tricky core logic (60-line verdict math), and all user docs</text>
+  <text x="38" y="74" font-size="11" fill="#475569">Divides the rest into 4 non-overlapping file sets · never lets workers collide</text>
+
+  <rect x="586" y="10" width="314" height="84" rx="12" fill="#fefce8" stroke="#ca8a04" stroke-width="1.4" stroke-dasharray="5 3"/>
+  <text x="604" y="33" font-size="11" font-weight="800" fill="#a16207" letter-spacing="0.8">SHARED RULEBOOK (~100 LINES)</text>
+  <text x="604" y="54" font-size="12" font-weight="600" fill="#0f172a">Pinned data shapes &amp; safety rules</text>
+  <text x="604" y="74" font-size="11" fill="#475569">Replaces noisy chat · saves thousands of tokens</text>
+
+  <line x1="560" y1="52" x2="584" y2="52" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrBlue)"/>
+
+  <!-- Down arrows to 4 workers -->
+  <line x1="120" y1="94" x2="120" y2="124" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="340" y1="94" x2="340" y2="124" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="560" y1="94" x2="560" y2="124" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="780" y1="94" x2="780" y2="124" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <!-- Layer 2: 4 Parallel Fast Workers -->
+  <rect x="20" y="128" width="204" height="84" rx="10" fill="#f8fafc" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="34" y="149" font-size="10.5" font-weight="800" fill="#0f766e">WORKER 1 · FAST AI</text>
+  <text x="34" y="168" font-size="12" font-weight="700" fill="#0f172a">Triage &amp; Network Safety</text>
+  <text x="34" y="186" font-size="10.5" fill="#475569">Edit-only · 2m 08s</text>
+  <text x="34" y="201" font-size="10" fill="#64748b">Owns internal/triage/*</text>
+
+  <rect x="245" y="128" width="204" height="84" rx="10" fill="#f8fafc" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="259" y="149" font-size="10.5" font-weight="800" fill="#0f766e">WORKER 2 · FAST AI</text>
+  <text x="259" y="168" font-size="12" font-weight="700" fill="#0f172a">Privacy &amp; Detection Rules</text>
+  <text x="259" y="186" font-size="10.5" fill="#475569">Edit-only · 2m 11s</text>
+  <text x="259" y="201" font-size="10" fill="#64748b">Owns gleaner, redact, rules</text>
+
+  <rect x="470" y="128" width="204" height="84" rx="10" fill="#f8fafc" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="484" y="149" font-size="10.5" font-weight="800" fill="#0f766e">WORKER 3 · FAST AI</text>
+  <text x="484" y="168" font-size="12" font-weight="700" fill="#0f172a">Setup &amp; OS Installers</text>
+  <text x="484" y="186" font-size="10.5" fill="#475569">Edit-only · 2m 35s</text>
+  <text x="484" y="201" font-size="10" fill="#64748b">Owns CLI, scripts, CI</text>
+
+  <rect x="695" y="128" width="205" height="84" rx="10" fill="#f8fafc" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="709" y="149" font-size="10.5" font-weight="800" fill="#0f766e">WORKER 4 · FAST AI</text>
+  <text x="709" y="168" font-size="12" font-weight="700" fill="#0f172a">Database &amp; Dashboard UI</text>
+  <text x="709" y="186" font-size="10.5" fill="#475569">Edit-only · 1m 25s</text>
+  <text x="709" y="201" font-size="10" fill="#64748b">Owns store, engine, UI</text>
+
+  <!-- Exception-only peer line -->
+  <line x1="224" y1="170" x2="245" y2="170" stroke="#0d9488" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <line x1="449" y1="170" x2="470" y2="170" stroke="#0d9488" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <line x1="674" y1="170" x2="695" y2="170" stroke="#0d9488" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="460" y="229" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f766e">Peers message each other ONLY for real blockers or surprises (zero routine status chatter)</text>
+
+  <!-- Layer 3: Single Verification Barrier -->
+  <line x1="460" y1="235" x2="460" y2="253" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <rect x="20" y="256" width="880" height="54" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="40" y="278" font-size="11" font-weight="800" fill="#334155" letter-spacing="0.8">3. SINGLE AUTOMATED VERIFICATION BARRIER (31 SECONDS TOTAL)</text>
+  <text x="40" y="298" font-size="11.5" fill="#1e293b">Format once · 243 race tests · 5 attack simulations · 83 rule tests · 6 OS builds (macOS / Linux / Windows)</text>
+
+  <!-- Arrows to 3 Independent Auditors -->
+  <line x1="165" y1="310" x2="165" y2="334" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="460" y1="310" x2="460" y2="334" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="755" y1="310" x2="755" y2="334" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <!-- Layer 4: Cross-Family Adversarial Gate -->
+  <rect x="20" y="338" width="282" height="82" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="1.5"/>
+  <text x="36" y="359" font-size="10.5" font-weight="800" fill="#b45309">JUDGE A · ANTHROPIC FAMILY</text>
+  <text x="36" y="378" font-size="12.5" font-weight="700" fill="#0f172a">Claude Sonnet 5.6</text>
+  <text x="36" y="396" font-size="11" fill="#475569">Reads compact diff only (~$0.55)</text>
+  <text x="36" y="411" font-size="10.5" font-weight="600" fill="#b45309">Caught 4 high-severity bugs</text>
+
+  <rect x="319" y="338" width="282" height="82" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="335" y="359" font-size="10.5" font-weight="800" fill="#1d4ed8">JUDGE B · GOOGLE FAMILY</text>
+  <text x="335" y="378" font-size="12.5" font-weight="700" fill="#0f172a">Gemini 4 Helium</text>
+  <text x="335" y="396" font-size="11" fill="#475569">Reads compact diff only (~$0.15)</text>
+  <text x="335" y="411" font-size="10.5" font-weight="600" fill="#1d4ed8">Caught 6 bugs (3 unique to Helium)</text>
+
+  <rect x="618" y="338" width="282" height="82" rx="10" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="634" y="359" font-size="10.5" font-weight="800" fill="#b91c1c">SECURITY GATE · RED TEAM + SAST</text>
+  <text x="634" y="378" font-size="12.5" font-weight="700" fill="#0f172a">Hinoki One + OpenGrep 2.2</text>
+  <text x="634" y="396" font-size="11" fill="#475569">98 scanner hits + live probes (~$1.20)</text>
+  <text x="634" y="411" font-size="10.5" font-weight="600" fill="#b91c1c">Caught 3 security issues + 5 CVEs</text>
+</svg>
