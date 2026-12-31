@@ -459,7 +459,7 @@ func acquireSingleInstanceLock(dbPath string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open single-instance lock %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(f); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("another nightjar watch instance is already running (lock held: %s): %w", lockPath, err)
 	}

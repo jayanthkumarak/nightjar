@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"syscall"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
@@ -90,7 +89,7 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 		}
 		return rep, fmt.Errorf("stat %s: %w", s.opts.Path, err)
 	}
-	inode := fileInode(fi)
+	inode := fileID(s.opts.Path, fi)
 	size := fi.Size()
 
 	var offset int64
@@ -146,7 +145,7 @@ func (s *NDJSONFileSource) Poll(ctx context.Context, st store.Store) (IngestRepo
 	if err != nil {
 		return rep, fmt.Errorf("stat opened %s: %w", s.opts.Path, err)
 	}
-	fInode := fileInode(fst)
+	fInode := fileID(s.opts.Path, fst)
 	if cpExists && !s.opts.IgnoreCheckpoint && fInode == cpInode && offset > fst.Size() {
 		rep.TamperDetected = true
 		if st != nil {
@@ -386,11 +385,4 @@ func tailDigest(f *os.File, end, window int64) (string, int64, error) {
 	}
 	sum := sha256.Sum256(buf)
 	return fmt.Sprintf("%x", sum), window, nil
-}
-
-func fileInode(fi os.FileInfo) uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-		return st.Ino
-	}
-	return 0
 }
