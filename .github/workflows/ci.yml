@@ -116,6 +116,7 @@ jobs:
               throw "install.ps1 -Version 'bad/tag' unexpectedly installed: $installedBin"
           }
           Write-Host "install.ps1 smoke passed: -Help ok, bad version rejected (exit $exitCode) without installing."
+          exit 0
 
   installer-smoke:
     name: installer-smoke
