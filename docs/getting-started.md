@@ -163,14 +163,13 @@ make up            # == ./bin/nightjar up --repo .
 
 ### Cockpit tour
 
-Open `http://127.0.0.1:7744` in your browser (the server binds loopback only — `127.0.0.1`, `localhost`, or `::1` — and blocks cross-origin mutations). The embedded monochrome Apple HIG Cockpit (`internal/cockpit/`, `//go:embed ui/index.html`) has four tabs:
+Open `http://127.0.0.1:7744` in your browser (the server binds loopback only — `127.0.0.1`, `localhost`, or `::1` — and blocks cross-origin mutations). The embedded monochrome Apple HIG Cockpit (`internal/cockpit/`, `//go:embed ui/index.html`) has three top-level views (keys `1`–`3`):
 
-| Tab (`data-tab`) | What you do there |
+| View | What you do there |
 | --- | --- |
-| `Triage` | The alert queue: plain-English headlines, severity floors, Guardian lens scores, L2/L3 reports, alert feedback (confirm/dismiss/ignore-path/escalate), inline web-grounded investigation per alert, and on-demand L3 deep triage. |
-| `Modes & Gate` | Guardian's 4 operational modes and the Mode 1 pre-action gate sandbox (`POST /api/gate/test`): try an action/content payload and see `allow`/`ask`/`block`. |
-| `Agents & Updates` | The 12 agent families, discovered tamper-watched configs, and Numbat/Gleaner update check/apply (`POST /api/updates/check`, `POST /api/updates/apply`). |
-| `Verification` | The offline purple-team proof: run the 5-suite harness (`GET /api/purple`, `POST /api/purple/run`) and read the scorecard. |
+| `Triage` | The alert queue: plain-English headlines, what triggered the alert, what you asked vs. what the agent did, the Guardian quick-scan strip, L2/L3 analyst stages, alert feedback (confirm/dismiss/ignore-path/escalate), inline web-grounded investigation, and on-demand L3 deep triage. |
+| `Activity` | Every session Nightjar has normalised — searchable by prompt, workspace, agent, or alert; per-session prompt, command/file/MCP/network event filters, and full event timeline. The Session coverage KPI links straight here. |
+| `System` | One scannable page for the rest: Guardian modes + Mode 1 gate sandbox (`POST /api/gate/test`), the 12 agent families and tamper-watched configs, Numbat/Gleaner update check/apply, and the offline purple-team scorecard (`GET /api/purple`). |
 
 Live updates arrive over SSE (`GET /api/events`, `text/event-stream`). Without `up`, serve the Cockpit alone over an existing database with `nightjar cockpit` (`--addr 127.0.0.1:7744`, `--db`, `--no-open`, `--auto-update`, `--update-interval`, `--ignore-paths`).
 
