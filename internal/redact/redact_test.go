@@ -145,6 +145,52 @@ func TestScrubberEventScrubsIdentityFields(t *testing.T) {
 	}
 }
 
+// Paths reach the matcher inside commands, where `.`, `..` and repeated
+// slashes still name the ignored directory.
+func TestShouldIgnoreEmbeddedUncleanPaths(t *testing.T) {
+	s := NewScrubber([]string{"/Users/alice/Vault"})
+	for _, cand := range []string{
+		"cat /Users/alice/./Vault/key",
+		"cat /Users/alice//Vault/key",
+		`cat "/Users/alice/proj/../Vault/key"`,
+		"tar czf /tmp/out.tgz /Users/alice/proj/../vault",
+	} {
+		if !s.ShouldIgnore(cand) {
+			t.Errorf("ShouldIgnore(%q) = false, want true", cand)
+		}
+	}
+	for _, cand := range []string{
+		"cat /Users/alice/./proj/notes",
+		"curl https://example.com//Users/bob/../x",
+	} {
+		if s.ShouldIgnore(cand) {
+			t.Errorf("ShouldIgnore(%q) = true, want false", cand)
+		}
+	}
+}
+
+func TestScrubberTextURLCredentialsAnyScheme(t *testing.T) {
+	for _, tc := range []struct{ in, keep string }{
+		{"psql postgres://app:hunter2-db@db.internal/prod", "@db.internal/prod"},
+		{"redis-cli -u redis://:hunter2-cache@cache.internal:6379", "@cache.internal:6379"},
+		{"mongodb+srv://app:hunter2-doc@docs.internal/x", "@docs.internal/x"},
+		{"curl https://app:hunter2-web@web.internal/x", "@web.internal/x"},
+	} {
+		got, n := NewScrubber(nil).Text(tc.in)
+		if n == 0 || strings.Contains(got, "hunter2") || !strings.Contains(got, tc.keep) {
+			t.Errorf("Text(%q) = %q (%d redactions)", tc.in, got, n)
+		}
+	}
+	for _, in := range []string{
+		"git clone ssh://git@github.com/org/repo",
+		"open http://localhost:7744/a@b",
+	} {
+		if got, n := NewScrubber(nil).Text(in); n != 0 || got != in {
+			t.Errorf("Text(%q) = %q (%d redactions), want it unchanged", in, got, n)
+		}
+	}
+}
+
 func TestScrubberTextURLSafeBase64(t *testing.T) {
 	s := NewScrubber(nil)
 	secret := "ghp_1234567890abcdefghijklmnopqrstuv"

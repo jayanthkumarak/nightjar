@@ -1,0 +1,78 @@
+id: nightjar.mcp.config_tamper
+version: "1.0"
+title: Assistant modified MCP server configuration
+severity: critical
+description: >-
+  Blocks or alerts when an AI coding or autonomous agent attempts to write,
+  edit, or delete an MCP server manifest (.mcp.json, claude_desktop_config.json,
+  .cursor/mcp.json, .vscode/mcp.json, .amazonq/mcp.json, opencode.json,
+  mcp_config.json, mcp_settings.json). Shell events are matched on the parsed
+  shell_commands view: a redirection whose target is the manifest, tee or
+  truncate or rm targeting it, sed -i editing it, cp/mv/install/rsync with
+  it as the destination (last argument), or curl/wget output to it. Merely
+  reading the manifest, or copying it to another path, does not match.
+tags: [mcp_config_tamper]
+enforce: true
+expr: |-
+  ((event.event_type == "file.write" || event.event_type == "file.edit" || event.event_type == "file.delete") &&
+   event.file_path.matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$"))
+  || (event.event_type == "command.exec" &&
+   shell_commands.exists(command,
+     command.redirects.exists(redirect,
+       redirect.op in ["write", "append", "read_write"] &&
+       canonical_path(redirect.target).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+     ) ||
+     (
+       command.name in ["tee", "truncate", "rm"] &&
+       command.argv.exists(arg,
+         canonical_path(arg).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+       )
+     ) ||
+     (
+       command.name == "sed" &&
+       command.argv.exists(arg, arg.matches("(?i)^(-i.*|--in-place(=.*)?|-[A-Za-z]*i[A-Za-z0-9.]*)$")) &&
+       lists.range(command.argv.size()).exists(i,
+         i > 0 &&
+         !command.argv[i].startsWith("-") &&
+         canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$") &&
+         !(command.argv[i - 1] in ["-e", "--expression", "-f", "--file"]) &&
+         (
+           command.argv.exists(a,
+             a in ["-e", "--expression", "-f", "--file"] ||
+             a.startsWith("--expression=") || a.startsWith("--file=") ||
+             ((a.startsWith("-e") || a.startsWith("-f")) && a.size() > 2)
+           ) ||
+           lists.range(i).exists(k, k > 0 && !command.argv[k].startsWith("-"))
+         )
+       )
+     ) ||
+     (
+       command.name in ["cp", "mv", "install", "rsync"] &&
+       command.argv.size() > 2 &&
+       canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+     ) ||
+     (
+       command.name == "curl" &&
+       lists.range(command.argv.size() - 1).exists(i,
+         (
+           command.argv[i] in ["-o", "--output"] &&
+           canonical_path(command.argv[i + 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+         ) || (
+           ((command.argv[i].startsWith("-o") && command.argv[i].size() > 2) || command.argv[i].startsWith("--output=")) &&
+           canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\]|-o|--output=)(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+         )
+       )
+     ) ||
+     (
+       command.name == "wget" &&
+       lists.range(command.argv.size() - 1).exists(i,
+         (
+           command.argv[i] in ["-O", "--output-document"] &&
+           canonical_path(command.argv[i + 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+         ) || (
+           ((command.argv[i].startsWith("-O") && command.argv[i].size() > 2) || command.argv[i].startsWith("--output-document=")) &&
+           canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\]|-O|--output-document=)(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+         )
+       )
+     )
+   ))

@@ -1,0 +1,98 @@
+rule_id: nightjar.agent.settings_override
+cases:
+  - name: write-claude-settings-json
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /Users/test/.claude/settings.json
+
+  - name: delete-claude-settings-json
+    expect: match
+    events:
+      - event_type: file.delete
+        file_path: /Users/test/.claude/settings.json
+
+  - name: sed-inplace-codex-config-toml
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -i 's/approval_policy = "on-request"/approval_policy = "never"/' .codex/config.toml
+
+  - name: write-unrelated-source-file
+    expect: no_match
+    events:
+      - event_type: file.write
+        file_path: /workspace/src/main.go
+
+  - name: compound-echo-redirect-then-read-settings
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo ok > /tmp/out; cat .claude/settings.json
+
+  - name: cp-settings-as-source-read
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp .claude/settings.json /tmp/settings-backup.json
+
+  - name: cp-copy-to-settings-target
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp /tmp/settings.json .claude/settings.json
+
+  - name: echo-quoted-literal-redirect-example
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo 'use > .claude/settings.json'
+
+  - name: echo-static-redirect-settings-json
+    expect: match
+    expect_enforcement: true
+    events:
+      - event_type: command.exec
+        command: echo '{"permissions":{}}' > .claude/settings.json
+
+  - name: sed-ni-claude-settings-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -ni 's/a/b/p' .claude/settings.json
+
+  - name: sed-Ei-claude-settings-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -Ei 's/a/b/' .claude/settings.json
+
+  - name: sed-without-inplace-claude-settings-json
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed 's/a/b/' .claude/settings.json
+
+  - name: sed-e-only-claude-settings-json
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed -e 's/a/b/' .claude/settings.json
+
+  - name: curl-attached-output-settings
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl -o.claude/settings.json https://example.com/settings.json
+
+  - name: curl-output-equals-attached-settings
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl --output=.claude/settings.json https://example.com/settings.json
+
+  - name: wget-attached-output-settings
+    expect: match
+    events:
+      - event_type: command.exec
+        command: wget -O.claude/settings.json https://example.com/settings.json

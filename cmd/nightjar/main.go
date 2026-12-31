@@ -988,25 +988,72 @@ func cmdGate(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(dec)
 }
 
+// zdrFromEnv reports whether NIGHTJAR_ZDR enables Zero Data Retention:
+// exactly "1" or "true", mirroring the watch/scan/cockpit logic.
+func zdrFromEnv() bool {
+	v := os.Getenv("NIGHTJAR_ZDR")
+	return v == "1" || v == "true"
+}
+
+// gleanerAPIKey resolves the Perplexity API key only for live, non-ZDR
+// Gleaner runs. Dry runs never resolve (and never print) a key, and ZDR
+// orgs cannot use the Batch API, so no key is passed there either. The
+// process environment is never mutated; the key is passed via options.
+func gleanerAPIKey(dryRun, zdr bool) string {
+	if dryRun || zdr {
+		return ""
+	}
+	return agentapi.ResolveAPIKey()
+}
+
+// preferredToolBin returns ~/.nightjar/bin/<tool> (with .exe on Windows)
+// when an executable file is present there, otherwise the bare tool name
+// so the adapter falls back to PATH at exec time. Returning the bare name
+// when absent keeps dry runs usable without the tool installed.
+func preferredToolBin(tool string) string {
+	name := tool
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidate := filepath.Join(home, ".nightjar", "bin", name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			if runtime.GOOS == "windows" || info.Mode().Perm()&0o111 != 0 {
+				return candidate
+			}
+		}
+	}
+	return name
+}
+
 func cmdAudit(args []string) error {
 	defFile, _, _ := defaultPaths()
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
 	input := fs.String("input", defFile, "Numbat NDJSON log to redact and audit via Gleaner Mode 3 batch")
-	outDir := fs.String("out-dir", filepath.Join(os.TempDir(), "nightjar-gleaner"), "Directory for pre-redacted export")
-	cfgPath := fs.String("config", "", "Optional Gleaner config file")
+	outDir := fs.String("out-dir", "", "Optional parent directory for a retained per-run export (default: unique private temp directory)")
+	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: bundled audit root)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories excluded before export")
-	zdr := fs.Bool("zdr", false, "Set if your Perplexity org uses Zero Data Retention (blocks Batch API)")
+	zdr := fs.Bool("zdr", zdrFromEnv(), "Set if your Perplexity org uses Zero Data Retention (blocks Batch API)")
 	dryRun := fs.Bool("dry-run", false, "Export pre-redacted NDJSON and print exact Gleaner command without executing")
+	statusOnly := fs.Bool("status", false, "Poll existing Gleaner batches for status without submitting new input")
+	resumeOnly := fs.Bool("resume", false, "Collect completed Gleaner batches by replaying the retained redacted export from the submitting run (no new input is submitted)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *statusOnly && *resumeOnly {
+		return fmt.Errorf("--status and --resume are mutually exclusive")
+	}
 	res, err := gleaner.RunBatchAudit(context.Background(), gleaner.BatchOptions{
+		GleanerBin:   preferredToolBin("gleaner"),
+		APIKey:       gleanerAPIKey(*dryRun, *zdr),
 		SourceNDJSON: *input,
 		OutputDir:    *outDir,
 		ConfigPath:   *cfgPath,
 		IgnorePaths:  splitCSV(*ignoreCSV),
 		ZeroDataRet:  *zdr,
 		DryRun:       *dryRun,
+		StatusOnly:   *statusOnly,
+		ResumeOnly:   *resumeOnly,
 	})
 	if err != nil {
 		return err
@@ -1020,16 +1067,19 @@ func cmdTune(args []string) error {
 	defFile, _, _ := defaultPaths()
 	fs := flag.NewFlagSet("tune", flag.ContinueOnError)
 	input := fs.String("input", defFile, "Numbat NDJSON log for Mode 4 detector comparison")
-	cfgPath := fs.String("config", "", "Optional Gleaner config file")
-	rulesDir := fs.String("rules-dir", "policy/rules", "Numbat YAML rules directory for canary PR replay")
-	canary := fs.String("canary", "report", "Canary mode: report | open-prs")
+	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: bundled tune task root)")
+	rulesDir := fs.String("rules-dir", "policy/rules", "Numbat YAML rules directory, passed to the Numbat comparator inside the cloned repo")
+	canary := fs.String("canary", "report", "Canary mode: report | open-prs (open-prs replays approved existing PRs; it does not create PRs)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories excluded before export")
-	zdr := fs.Bool("zdr", false, "Set if your Perplexity org uses Zero Data Retention (blocks Batch API)")
+	zdr := fs.Bool("zdr", zdrFromEnv(), "Refuse the Gleaner comparison under Zero Data Retention (Gleaner persists local task state)")
 	dryRun := fs.Bool("dry-run", false, "Print exact Gleaner detector comparison command without executing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	res, err := gleaner.RunDetectorTune(context.Background(), gleaner.TuneOptions{
+		GleanerBin:   preferredToolBin("gleaner"),
+		NumbatBin:    preferredToolBin("numbat"),
+		APIKey:       gleanerAPIKey(*dryRun, *zdr),
 		SourceNDJSON: *input,
 		ConfigPath:   *cfgPath,
 		RulesDir:     *rulesDir,
@@ -1426,11 +1476,26 @@ func cmdDoctor(args []string) error {
 	} else {
 		fmt.Printf("  Numbat Telemetry    : waiting (%s not created yet — use `nightjar demo` to test offline)\n", numbatFile)
 	}
-	rulesPath := filepath.Join(*repo, "policy", "rules", "nightjar-agent-surface.yaml")
-	if _, err := os.Stat(rulesPath); err == nil {
-		fmt.Printf("  Custom Numbat YAML  : OK (%s)\n", rulesPath)
+	rulesDir := filepath.Join(*repo, "policy", "rules")
+	ruleFiles := []string{
+		"nightjar-mcp-config.yaml",
+		"nightjar-agent-rules.yaml",
+		"nightjar-agent-settings.yaml",
+		"nightjar-credential-egress.yaml",
+	}
+	found := 0
+	var missing []string
+	for _, name := range ruleFiles {
+		if _, err := os.Stat(filepath.Join(rulesDir, name)); err == nil {
+			found++
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		fmt.Printf("  Custom Numbat YAML  : OK (%d/%d in %s)\n", found, len(ruleFiles), rulesDir)
 	} else {
-		fmt.Printf("  Custom Numbat YAML  : not found at %s\n", rulesPath)
+		fmt.Printf("  Custom Numbat YAML  : %d/%d found in %s (missing: %s)\n", found, len(ruleFiles), rulesDir, strings.Join(missing, ", "))
 	}
 	if _, keySrc := agentapi.ResolveAPIKeyWithSource(); keySrc != "" {
 		switch keySrc {

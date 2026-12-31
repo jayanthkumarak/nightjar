@@ -70,10 +70,11 @@ var secretPatterns = []patternSpec{
 		re:    regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})`),
 		group: 1,
 	},
-	// URL embedded credentials (https://user:pass@host).
+	// URL embedded credentials for any scheme (https://user:pass@host,
+	// postgres://user:pass@host, redis://:pass@host).
 	{
 		label: "URL_CRED",
-		re:    regexp.MustCompile(`(?i)https?://([^/\s:@]+:[^/\s@]+)@`),
+		re:    regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://([^/\s:@]*:[^/\s@]+)@`),
 		group: 1,
 	},
 	// Generic env/config secret assignments.
@@ -167,6 +168,10 @@ func hasPathPrefixFold(s, prefix string) bool {
 	return strings.EqualFold(s[:len(prefix)], prefix)
 }
 
+// embeddedPathRe finds absolute paths inside free text, so `/a/./b` and
+// `/a/x/../b` compare equal to an ignored `/a/b`.
+var embeddedPathRe = regexp.MustCompile("/[^\\s\"'`;|&<>(),]*")
+
 // ShouldIgnore reports whether either projectPath or target falls inside an
 // operator-configured excluded path.
 func (s *Scrubber) ShouldIgnore(paths ...string) bool {
@@ -191,6 +196,10 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 		exp := expandPath(candidateExpanded)
 		canon := canonicalPath(candidateExpanded)
 		lower := strings.ToLower(candidateExpanded)
+		cleaned := lower
+		if strings.Contains(lower, "/.") || strings.Contains(lower, "//") {
+			cleaned = embeddedPathRe.ReplaceAllStringFunc(lower, filepath.Clean)
+		}
 		for _, ig := range s.ignorePaths {
 			// NJ-RT-19 dot-guard: skip degenerate entries entirely.
 			if ig == "" || ig == "." || ig == "/" {
@@ -209,7 +218,8 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 			// Also match (case-insensitively) path substrings embedded in
 			// free text/commands, e.g. `cat ~/Vault/x` or text-only paths.
 			if ig != "" && (strings.Contains(candidate, ig) || strings.Contains(candidate, igCanon) ||
-				strings.Contains(lower, strings.ToLower(ig)) || strings.Contains(lower, strings.ToLower(igCanon))) {
+				strings.Contains(lower, strings.ToLower(ig)) || strings.Contains(lower, strings.ToLower(igCanon)) ||
+				strings.Contains(cleaned, strings.ToLower(ig)) || strings.Contains(cleaned, strings.ToLower(igCanon))) {
 				return true
 			}
 		}

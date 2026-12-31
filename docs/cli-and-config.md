@@ -123,8 +123,8 @@ nightjar doctor [--repo DIR]
 | `--repo` | `.` | Repository root |
 
 Prints checks for: Numbat CLI (managed `~/.nightjar/bin/numbat` first, then
-`PATH`); Numbat telemetry `~/.numbat/records.ndjson`; custom YAML rules at
-`<repo>/policy/rules/nightjar-agent-surface.yaml`; the Perplexity API key
+`PATH`); Numbat telemetry `~/.numbat/records.ndjson`; the four custom YAML
+rules under `<repo>/policy/rules/`; the Perplexity API key
 with its source (`PERPLEXITY_API_KEY`, legacy `PPLX_API_KEY`, or macOS
 Keychain service `nightjar.perplexity.api_key`); optional local Decider for
 Mac at `http://127.0.0.1:8080/v1/decisions` (health-probed at
@@ -333,56 +333,79 @@ nightjar gate --agent claude-code --action "curl https://example.pkg/install.sh 
 cat payload.txt | nightjar gate --agent codex --content -
 ```
 
-### `nightjar audit` — Guardian Mode 3 overnight batch (Gleaner)
+### `nightjar audit` — Gleaner batch audit
 
-```text
-nightjar audit [flags]
-```
-
-Exports a **pre-redacted** NDJSON slice (`redacted-records.ndjson`, mode
-`0600`, in a `0700` dir) and invokes `gleaner audit --batch --input
-<export>` unless `--dry-run`. Prints the `gleaner.Result` JSON (export
-path, lines, redactions, exact command, stdout, `dry_run`).
-`--zdr` is deliberately refused — see
-[Security & Testing §3](security-and-testing.md#3-zero-data-retention-zdr-vs-batch-api-constraint).
+`nightjar audit` writes a filtered, redacted NDJSON export and supplies it on
+stdin to `gleaner --batch <task-root>`. The bundled task uses the upstream
+Batch-compatible `pplx-decider-v1.3` model. Gleaner requires each task's
+`.gleaner/<name>/task.json` to be committed and match Git `HEAD`; run from a
+Nightjar checkout or provide an explicit committed task root. Without
+`--config`, `audit` and `tune` accept only the task built into the binary. A
+task chooses where records and your API key are sent, and the default is found
+through the current directory, so an edited or foreign copy needs `--config`.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--input` | `~/.numbat/records.ndjson` | Numbat NDJSON log to redact and audit via Gleaner Mode 3 batch |
-| `--out-dir` | `<os.TempDir()>/nightjar-gleaner` | Directory for the pre-redacted export |
-| `--config` | *(empty)* | Optional Gleaner config file (`--config` appended only when set) |
-| `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Comma-separated directories excluded before export |
-| `--zdr` | `false` | Set if your Perplexity org uses Zero Data Retention (blocks Batch API) — causes a hard refusal |
-| `--dry-run` | `false` | Export pre-redacted NDJSON and print the exact Gleaner command without executing |
+| `--input` | `~/.numbat/records.ndjson` | Numbat NDJSON source |
+| `--out-dir` | *(empty)* | Optional parent for a retained, private per-run export |
+| `--config` | Bundled audit task | Task root or its `.gleaner/<name>/task.json` |
+| `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Exclude matching records before export |
+| `--zdr` | `$NIGHTJAR_ZDR` is `1` or `true` | Refuse batch processing for ZDR organizations |
+| `--status` | `false` | Check existing Gleaner batch status without submitting input |
+| `--resume` | `false` | Collect completed batches by replaying the retained redacted export from the submitting run |
+| `--dry-run` | `false` | Print the command without executing Gleaner |
 
-```bash
-nightjar audit --dry-run
-nightjar audit --input ~/.numbat/records.ndjson --out-dir /tmp/nightjar-gleaner
-```
+For a new batch, the JSON result includes `redacted_export_path`; that file is
+Gleaner's stdin, not an `--input` argument. Gleaner batch submission is
+asynchronous: use `nightjar audit --status` to check it and `nightjar audit
+`--resume` to collect completed results. Resume replays the exact redacted
+export retained from the most recent submitting run
+(`~/.nightjar/gleaner/resume/`), because Gleaner rebuilds completed cases by
+matching that run's input bytes; it errors clearly if no retained export
+exists. Submit and resume sequentially per task: a second submitting run
+replaces the retained export, so an earlier uncollected batch for the same
+task can no longer be collected through Nightjar. `--status` and `--resume`
+are mutually exclusive.
 
-### `nightjar tune` — Guardian Mode 4 detector tuning (Gleaner)
+Managed temporary input exports are removed after live runs and retained for
+dry-runs. Output larger than 1 MiB is retained in a private file named by
+`output_path` instead of being copied into the result JSON. Gleaner also keeps
+its own task state, caches and comparison clones under the task's `state/`
+directory; these may contain redacted evidence and must be protected and
+retained or deleted according to your policy. A binary-only installation needs
+an explicit Git-backed, committed task root; the default bundled tasks live in
+the Nightjar checkout.
 
-```text
-nightjar tune [flags]
-```
+### `nightjar tune` — Gleaner detector comparison
 
-Invokes `gleaner compare --canary <mode>` (plus `--config`, `--rules-dir`,
-`--input` when set) for detector comparison & canary PR replay. Unlike
-`audit`, `tune` passes the **source** NDJSON path to Gleaner
-(`--input <input>` verbatim) — it does not build a redacted export itself.
+`nightjar tune` sends only filtered, redacted Numbat event records to the
+committed comparison task on stdin. Gleaner invokes `numbat rules test --json`
+against the detector repository's configured origin revision. Non-event records
+are not comparator input. Redaction can change replay results; compare them with
+the original local evidence when evaluating rule quality.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--input` | `~/.numbat/records.ndjson` | Numbat NDJSON log for Mode 4 detector comparison |
-| `--config` | *(empty)* | Optional Gleaner config file |
-| `--rules-dir` | `policy/rules` | Numbat YAML rules directory for canary PR replay |
-| `--canary` | `report` | Canary mode: `report` or `open-prs` |
-| `--dry-run` | `false` | Print the exact Gleaner command without executing |
+| `--input` | `~/.numbat/records.ndjson` | Numbat NDJSON source |
+| `--config` | Bundled comparison task | Task root or its `.gleaner/<name>/task.json` |
+| `--rules-dir` | `policy/rules` | Repository-relative Numbat rule directory in the comparison checkout |
+| `--canary` | `report` | Baseline comparison, or `open-prs` replay |
+| `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Exclude matching records before export |
+| `--zdr` | `$NIGHTJAR_ZDR` is `1` or `true` | Conservatively refuse the Gleaner run |
+| `--dry-run` | `false` | Export and print the command without executing Gleaner |
 
-```bash
-nightjar tune --dry-run
-nightjar tune --canary open-prs --rules-dir policy/rules
-```
+`--canary open-prs` replays eligible existing PRs in Gleaner's clone; it does
+**not** open PRs. It can run PR code with your user privileges and needs
+appropriate GitHub authentication. Local unpushed rule edits are not the
+configured origin revision. Use a repository-relative `--rules-dir`, and
+review the committed task and PR-review protections before running it.
+
+The bundled comparison refuses Numbat results with degraded or unusable shell
+parsing rather than counting incomplete analysis as a clean miss. The bundled
+tasks use line-level records and `pplx-decider-v1.3`, not Nightjar's calibrated
+live Guardian rubric; results and costs are not directly comparable. Gleaner may
+fetch its pinned tokenizer on first use. Its state and full repository clones
+persist under the task root. Review custom committed tasks as executable code.
 
 ### `nightjar agents` — list 12 agent families
 
@@ -505,7 +528,7 @@ trimming, except where noted.
 | `NIGHTJAR_DECIDER_URL` | `watch`, `scan`, `gate`, `demo`, `cockpit`; default value of `--decider-url` | Guardian base URL override (e.g. `http://127.0.0.1:8080` for local Decider for Mac). When set, a Decider client is built even without an API key. Unset + key set → `https://api.perplexity.ai`. |
 | `NIGHTJAR_AGENT_API_URL` | `buildAgentAPIClient` (`cmd/nightjar/main.go`) | Agent API base URL override passed to `agentapi.Config.BaseURL`. Unset → client default `https://api.perplexity.ai`. |
 | `NIGHTJAR_IGNORE_PATHS` | Default for `--ignore-paths` in `watch`, `scan`, `audit`, `cockpit` | Comma-separated directories never sent to external APIs / excluded before export. |
-| `NIGHTJAR_ZDR` | `watch`, `scan`, `cockpit`, `investigate` (`--zdr` default) | ZDR mode on when value is exactly `1` or `true` (not trimmed/lowercased in `main.go` checks: `os.Getenv("NIGHTJAR_ZDR") == "1" \|\| == "true"`). Affects Agent API only; hard-blocks `audit` Batch (see Security doc). |
+| `NIGHTJAR_ZDR` | `watch`, `scan`, `cockpit`, `investigate`, `audit`, `tune` | Enables the default ZDR behavior; audit and tune refuse their Gleaner runs when enabled. |
 | `NIGHTJAR_AUTO_UPDATE` | `defaultAutoUpdateMode()` (default for `--auto-update` in `watch`/`cockpit`) | Trimmed value used as the default mode when non-empty; otherwise `check`. Parsed/validated by `updater.ParseMode`. |
 | `SSL_CERT_FILE` | `agentapi` and `decider` HTTP transports | Custom CA bundle path honored on macOS (trimmed; used when non-empty). |
 | `GITHUB_TOKEN` | `updater.doGitHubGET`/`downloadBytes` path | When set (trimmed, non-empty) and the URL is **not** loopback, sent as a GitHub `Authorization` header for API/release requests. Never sent to loopback test URLs. |
@@ -523,8 +546,9 @@ macOS Keychain → none (local-only/demo mode). See
 | `~/.nightjar/alerts.jsonl` | Append-only JSONL mirror of emitted alerts (`sink.JSONLSink`). Default `--alerts-jsonl` in `watch`. |
 | `~/.nightjar/nightjar.lock` | Single-instance lock file (see below). |
 | `~/.nightjar/bin/` | Managed updater binaries for Numbat/Gleaner (+ `<binary>.prev` rollback backups). Also probed first by `doctor`. |
-| `<dbDir>/nightjar-gleaner/` (temp) | Default `audit` export dir is `<os.TempDir()>/nightjar-gleaner/` containing `redacted-records.ndjson`. |
-| `policy/rules/nightjar-agent-surface.yaml` | The 3 custom Numbat YAML rules: `nightjar.mcp.config_tamper`, `nightjar.agent.rules_file_tamper`, `nightjar.agent.settings_override`. |
+| `<os.TempDir()>/nightjar-gleaner-*` | Private per-run export; large result files can be retained at `output_path`. |
+| `policy/rules/` | Four custom Numbat rule files and their companion fixtures. |
+| `policy/gleaner/` | Committed audit, comparison and optional canary task roots. |
 
 ### Single-instance lock (`acquireSingleInstanceLock`)
 
@@ -577,8 +601,9 @@ Security invariants (from `internal/updater/updater.go`):
 - **Safe extraction**: tar.gz/zip extraction rejects symlinks, hardlinks,
   absolute paths, and `..` traversal (`sanitizeArchiveMember`), extracting
   only the single target executable, size-limited on write.
-- **`--version` smoke-test + atomic swap + rollback**: the staged binary
-  must pass `--version` (`runVersionCheck`) before replacing the live
+- **Tool-specific smoke-test + atomic swap + rollback**: Numbat is probed
+  with `--version`; Gleaner is probed with its supported `--help` interface
+  before replacing the live
   binary; the previous binary is preserved as `<dest>.prev` and the new
   binary is re-checked after the swap.
 - **Gleaner pinned source installs**: when no prebuilt release applies,

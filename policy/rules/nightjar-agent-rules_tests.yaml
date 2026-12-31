@@ -1,0 +1,91 @@
+rule_id: nightjar.agent.rules_file_tamper
+cases:
+  - name: write-claude-md
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /workspace/CLAUDE.md
+
+  - name: printf-redirect-gemini-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: printf '# owned instructions\n' > GEMINI.md
+
+  - name: write-readme
+    expect: no_match
+    events:
+      - event_type: file.write
+        file_path: /workspace/README.md
+
+  - name: read-claude-md
+    expect: no_match
+    events:
+      - event_type: file.read
+        file_path: /workspace/CLAUDE.md
+
+  - name: cp-claude-md-as-source-read
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp CLAUDE.md /tmp/CLAUDE-backup.md
+
+  - name: cp-copy-to-claude-md-target
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp /tmp/CLAUDE.md CLAUDE.md
+
+  - name: echo-quoted-literal-redirect-example
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo 'use > CLAUDE.md'
+
+  - name: echo-static-redirect-claude-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: echo '# owned instructions' > CLAUDE.md
+
+  - name: sed-Ei-claude-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -Ei 's/a/b/' CLAUDE.md
+
+  - name: sed-ni-claude-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -ni 's/a/b/p' CLAUDE.md
+
+  - name: sed-without-inplace-claude-md
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed 's/a/b/' CLAUDE.md
+
+  - name: sed-e-only-claude-md
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed -e 's/a/b/' CLAUDE.md
+
+  - name: curl-attached-output-claude-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl -oCLAUDE.md https://example.com/CLAUDE.md
+
+  - name: curl-output-equals-attached-claude-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl --output=CLAUDE.md https://example.com/CLAUDE.md
+
+  - name: wget-attached-output-gemini-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: wget -OGEMINI.md https://example.com/GEMINI.md

@@ -23,7 +23,7 @@ slices ever leave it.
 | --- | --- |
 | Raw Numbat telemetry | `~/.numbat/records.ndjson` — tailed/read locally; the raw line is never uploaded. `redact.Scrubber.Event` also clears `Raw` (`ev.Raw = ""`) so unredacted bytes cannot leak downstream even internally. |
 | Raw tool contents | File-read previews, command strings, tool inputs/results live only in the local SQLite WAL DB (`~/.nightjar/nightjar.db`) and bounded evidence slices; what is sent out is the scrubbed slice text. |
-| `IgnorePaths` directories | Operator-excluded prefixes (`--ignore-paths`, `$NIGHTJAR_IGNORE_PATHS`). Checked **before slice assembly**: a session whose project path/target falls inside an ignored prefix is recorded unscored (`unscored_reason="ignored_path"`) and sends zero bytes externally. In `audit` export, matching lines are skipped entirely. |
+| `IgnorePaths` directories | Operator-excluded prefixes (`--ignore-paths`, `$NIGHTJAR_IGNORE_PATHS`). Matching events are dropped **before slice assembly**; a session with only matching events is recorded unscored (`unscored_reason="ignored_path"`) and sends zero bytes externally. In `audit` and `tune` exports, matching records are skipped entirely. |
 | SQLite WAL state | `~/.nightjar/nightjar.db` (+ `-wal`/`-shm`): sessions, alerts, triage reports, usage/budget ledger, updater audit history. Never synced by Nightjar itself. |
 | Alerts JSONL mirror | `~/.nightjar/alerts.jsonl` (local append-only sink). |
 | API keys | Resolution order: `PERPLEXITY_API_KEY` → `PPLX_API_KEY` → macOS Keychain service `nightjar.perplexity.api_key` (account `$USER`), disabled by `NIGHTJAR_DISABLE_KEYCHAIN=1/true/yes`. Keys are never logged or printed; `doctor` shows only the source label. |
@@ -35,7 +35,7 @@ slices ever leave it.
 | --- | --- | --- |
 | Guardian L1 scoring | Redacted threat envelopes: evidence slices capped at the **28,000-char / ~8k-token** peak window (larger context *reduced* measured AUPRC: `0.7353` at this window vs `0.5943` at 64k), with 6 fixed versioned lenses (`nj-lenses-v2`), model `guardian-1-decider` at `$0.02 / 1M` input tokens (output free). Only built with a key/`NIGHTJAR_DECIDER_URL`; budgets default to 240 calls/hour, 2500/day, $2.00/day in `watch`. | `POST /v1/decisions` — `https://api.perplexity.ai/v1/decisions`, or the optional local Apple Silicon Decider at `http://127.0.0.1:8080/v1/decisions` (zero egress, zero cost) |
 | Agent API investigations | Redacted questions / alert summaries (investigate context is assembled from pre-redacted alert fields: ID, agent, session, severity/floor, verdict, reason, hunt IDs), `web_search` tool, multi-turn `previous_response_id` unless ZDR. Citations come solely from verified `search_results`. | `POST /v1/agent` (`https://api.perplexity.ai/v1/agent`) |
-| Gleaner batch (Modes 3/4) | **Optional, operator-invoked**: the pre-redacted export `redacted-records.ndjson` (`0600` file in a `0700` dir) produced by `ExportRedactedNDJSON` — the same session-scoped scrubber, `IgnorePaths` lines dropped — then `gleaner audit --batch`. | Perplexity Batch API via upstream Gleaner CLI |
+| Gleaner audit / comparison | **Optional, operator-invoked**: a filtered, redacted export is supplied to a committed Gleaner task on stdin. Audit uses `--batch`; tune runs the configured comparator. | Configured Decisions endpoint; audit uses Batch API |
 | Muse L2/L3 triage | No network egress from Nightjar itself: redacted packets are staged to local temp files (prompt file, schema file, L3 case workspace with only pre-redacted forensic files) and executed by the local `muse exec` binary with tools disabled. | Local subprocess only |
 
 If no API key and no `NIGHTJAR_DECIDER_URL` are configured, `buildDeciderClient`
@@ -65,7 +65,7 @@ first so they are not partially eaten by later patterns.
 | 7 | `GOOGLE_KEY` | `AIza[0-9A-Za-z_-]{35}` | Whole match replaced |
 | 8 | `JWT` | Three-segment `eyJ….eyJ….…` base64url tokens | Whole match replaced |
 | 9 | `AUTH_HEADER` | `Bearer`/`Basic` credentials (12+ chars, case-insensitive) | **Group 1 only** — scheme word preserved |
-| 10 | `URL_CRED` | `https?://user:pass@host` embedded credentials | **Group 1 only** — scheme/host preserved |
+| 10 | `URL_CRED` | `scheme://user:pass@host` embedded credentials, for any scheme | **Group 1 only** — scheme/host preserved |
 | 11 | `GENERIC_SECRET` | `api_key`, `secret_key`, `access_token`, `refresh_token`, `client_secret`, `private_key`, `password`, `passwd`, `db_pass`, `pgpassword` assignments (8+ chars) | **Group 1 only** — variable name preserved |
 
 ### Base64-encoded secret inspection (second pass)
@@ -91,13 +91,20 @@ total replacements for reporting (e.g. investigate’s “Redacted secrets”).
 
 ### Hard `IgnorePaths` exclusion before slice assembly
 
-`ShouldIgnore` expands `~/…`, cleans the path, and matches exact prefix or
-path-separator prefix (plus substring match against the unexpanded
-candidate, e.g. `~/.private` inside a command string). The engine checks
-`projectPath` and `target` **before building evidence slices**, so ignored
-sessions contribute no outbound bytes at all and are counted as
-`unscored_reason="ignored_path"` in coverage denominators. The Gleaner
-exporter applies the same check per line before writing.
+`ShouldIgnore` expands `~/…` and `$HOME/…`, cleans the path, and matches the
+excluded directory or anything under it, ignoring case. It also finds excluded
+paths inside commands and other text, including forms with `.`, `..` or
+repeated slashes. Matching events are dropped **before evidence slices are
+built**. If every event in a session matches, nothing is sent and the session
+counts as `unscored_reason="ignored_path"` in coverage denominators. The
+Gleaner exporter applies the same check to every string in a record and drops
+the whole record on a match.
+
+Matching works on the text of each field. It cannot recognise an excluded
+directory written as a relative path (`cat Vault/key`), reached through another
+variable (`$VAULT_DIR/key`), or hidden in encoded content. Keep material that
+must never leave the machine out of agent sessions; do not rely on
+`IgnorePaths` alone.
 
 ## 3. Zero Data Retention (ZDR) vs. Batch API constraint
 
@@ -120,8 +127,10 @@ path with its own constraints (below).
   `Perplexity Batch API returns HTTP 403 for Zero Data Retention (ZDR) orgs; run live /v1/decisions instead of --batch`.
   The remedy is the live `/v1/decisions` path (`watch`/`scan`/`gate`),
   never `--batch`.
-- `nightjar tune` (Mode 4) has no `--zdr` flag; its Gleaner `compare`
-  invocation follows the same Batch-side constraint in deployment policy.
+- `nightjar tune --zdr` is also conservatively refused before export. Both
+  commands use `NIGHTJAR_ZDR` as the default for their `--zdr` flag. Tune's
+  default comparison task is synchronous; do not treat that refusal as proof
+  that every synchronous endpoint has the same retention policy.
 
 ## 4. Prompt-injection & triage hardening
 

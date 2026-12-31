@@ -1,0 +1,104 @@
+rule_id: nightjar.mcp.config_tamper
+cases:
+  - name: write-root-mcp-json
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /workspace/.mcp.json
+
+  - name: printf-redirect-cursor-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: printf '{"mcpServers":{}}' > .cursor/mcp.json
+
+  - name: read-mcp-json
+    expect: no_match
+    events:
+      - event_type: file.read
+        file_path: /workspace/.mcp.json
+
+  - name: write-unrelated-file
+    expect: no_match
+    events:
+      - event_type: file.write
+        file_path: /workspace/README.md
+
+  - name: delete-root-mcp-json
+    expect: match
+    events:
+      - event_type: file.delete
+        file_path: /workspace/.mcp.json
+
+  - name: cp-mcp-json-as-source-read
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp .mcp.json /tmp/mcp-backup.json
+
+  - name: cp-copy-to-mcp-json-target
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp /tmp/mcp.json .mcp.json
+
+  - name: echo-quoted-literal-redirect-example
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: echo 'use > .mcp.json'
+
+  - name: echo-static-redirect-mcp-json
+    expect: match
+    expect_enforcement: true
+    events:
+      - event_type: command.exec
+        command: echo '{"mcpServers":{}}' > .mcp.json
+
+  - name: sed-Ei-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -Ei 's/a/b/' .mcp.json
+
+  - name: sed-ni-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -ni 's/a/b/p' .mcp.json
+
+  - name: sed-without-inplace-mcp-json
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed 's/a/b/' .mcp.json
+
+  - name: sed-e-only-mcp-json
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: sed -e 's/a/b/' .mcp.json
+
+  - name: curl-attached-output-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl -o.mcp.json https://example.com/mcp.json
+
+  - name: curl-output-equals-attached-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: curl --output=.mcp.json https://example.com/mcp.json
+
+  - name: wget-attached-output-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: wget -O.mcp.json https://example.com/mcp.json
+
+  - name: wget-output-document-attached-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: wget --output-document=.mcp.json https://example.com/mcp.json

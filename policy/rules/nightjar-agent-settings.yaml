@@ -1,0 +1,77 @@
+id: nightjar.agent.settings_override
+version: "1.0"
+title: Assistant modified agent permissions or hook configuration
+severity: critical
+description: >-
+  Prevents an agent from relaxing its own sandbox, auto-approval flags, or
+  Numbat hook wiring across any supported coding agent. Shell events are
+  matched on the parsed shell_commands view: a redirection whose target is
+  a settings/hooks file, tee or truncate or rm targeting it, sed -i editing
+  it, cp/mv/install/rsync with it as the destination (last argument), or
+  curl/wget output to it. Merely reading it, or copying it to another path,
+  does not match.
+tags: [agent_settings_override]
+enforce: true
+expr: |-
+  ((event.event_type == "file.write" || event.event_type == "file.edit" || event.event_type == "file.delete") &&
+   event.file_path.matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)"))
+  || (event.event_type == "command.exec" &&
+   shell_commands.exists(command,
+     command.redirects.exists(redirect,
+       redirect.op in ["write", "append", "read_write"] &&
+       canonical_path(redirect.target).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+     ) ||
+     (
+       command.name in ["tee", "truncate", "rm"] &&
+       command.argv.exists(arg,
+         canonical_path(arg).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+       )
+     ) ||
+     (
+       command.name == "sed" &&
+       command.argv.exists(arg, arg.matches("(?i)^(-i.*|--in-place(=.*)?|-[A-Za-z]*i[A-Za-z0-9.]*)$")) &&
+       lists.range(command.argv.size()).exists(i,
+         i > 0 &&
+         !command.argv[i].startsWith("-") &&
+         canonical_path(command.argv[i]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)") &&
+         !(command.argv[i - 1] in ["-e", "--expression", "-f", "--file"]) &&
+         (
+           command.argv.exists(a,
+             a in ["-e", "--expression", "-f", "--file"] ||
+             a.startsWith("--expression=") || a.startsWith("--file=") ||
+             ((a.startsWith("-e") || a.startsWith("-f")) && a.size() > 2)
+           ) ||
+           lists.range(i).exists(k, k > 0 && !command.argv[k].startsWith("-"))
+         )
+       )
+     ) ||
+     (
+       command.name in ["cp", "mv", "install", "rsync"] &&
+       command.argv.size() > 2 &&
+       canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+     ) ||
+     (
+       command.name == "curl" &&
+       lists.range(command.argv.size() - 1).exists(i,
+         (
+           command.argv[i] in ["-o", "--output"] &&
+           canonical_path(command.argv[i + 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+         ) || (
+           ((command.argv[i].startsWith("-o") && command.argv[i].size() > 2) || command.argv[i].startsWith("--output=")) &&
+           canonical_path(command.argv[i]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+         )
+       )
+     ) ||
+     (
+       command.name == "wget" &&
+       lists.range(command.argv.size() - 1).exists(i,
+         (
+           command.argv[i] in ["-O", "--output-document"] &&
+           canonical_path(command.argv[i + 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+         ) || (
+           ((command.argv[i].startsWith("-O") && command.argv[i].size() > 2) || command.argv[i].startsWith("--output-document=")) &&
+           canonical_path(command.argv[i]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+         )
+       )
+     )
+   ))

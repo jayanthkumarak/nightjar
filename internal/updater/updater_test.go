@@ -67,6 +67,20 @@ func makeFakeExecutableScript(versionLine string, exitCode int) string {
 	return fmt.Sprintf("#!/bin/sh\necho %q\nexit %d\n", versionLine, exitCode)
 }
 
+// makeFakeGleanerScript mimics the installed/pinned Gleaner binary: it
+// rejects `--version` (exit 2) but answers `--help` with usage text
+// carrying the `--batch` marker.
+func makeFakeGleanerScript() string {
+	return "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--help\" ]; then\n" +
+		"echo \"Usage: gleaner [OPTIONS] --batch <DIR>\"\n" +
+		"echo \"    --batch <DIR>  Run in batch mode\"\n" +
+		"exit 0\n" +
+		"fi\n" +
+		"echo \"error: unexpected argument '$1'\" >&2\n" +
+		"exit 2\n"
+}
+
 func writeFakeBinary(t *testing.T, dir, name, versionLine string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -407,7 +421,7 @@ func TestGleanerPinnedCargoCommitAndAutoLoop(t *testing.T) {
 			}
 			cargoCalls.Add(1)
 			dest := filepath.Join(installRoot, "bin", "gleaner")
-			if err := os.WriteFile(dest, []byte(makeFakeExecutableScript("gleaner 0.1.0", 0)), 0o755); err != nil {
+			if err := os.WriteFile(dest, []byte(makeFakeGleanerScript()), 0o755); err != nil {
 				return "", err
 			}
 			return "installed gleaner", nil
@@ -622,5 +636,266 @@ func TestDetectInstalledSkipsExecOutsideManagedDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("managed PATH binary should have been executed: %v", err)
+	}
+}
+
+// Gleaner has no `--version`, so a release install is recognised from what was
+// recorded at install time. Without that, every check offers the same release
+// again and auto-update reinstalls it forever. The record must stop applying
+// once something else replaces the binary.
+func TestGleanerReleaseInstallIsRecognisedUntilBinaryChanges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX /bin/sh")
+	}
+	ctx := context.Background()
+	assetName := fmt.Sprintf("gleaner_0.2.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	archiveBytes, archiveSHA := buildTestTarGz(t, map[string]string{"gleaner": makeFakeGleanerScript()}, nil)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/perplexityai/gleaner/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName:     "v0.2.0",
+				PublishedAt: time.Now().UTC(),
+				Assets: []githubAsset{
+					{Name: assetName, Digest: "sha256:" + archiveSHA, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/checksums.txt":
+			fmt.Fprintf(w, "%s  %s\n", archiveSHA, assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	installDir := t.TempDir()
+	mgr := NewManager(Policy{
+		Mode:                   ModeCheck,
+		InstallDir:             installDir,
+		APIBaseURL:             srv.URL,
+		AllowInsecureLocalhost: true,
+	})
+	gleanerStatus := func() ToolStatus {
+		t.Helper()
+		rep, _ := mgr.Check(ctx) // this server offers no Numbat release
+		for _, st := range rep.Tools {
+			if st.Tool == ToolGleaner {
+				return st
+			}
+		}
+		t.Fatal("check reported no gleaner status")
+		return ToolStatus{}
+	}
+
+	summary, err := mgr.Apply(ctx, ApplyOptions{Tool: ToolGleaner})
+	if len(summary.Results) != 1 || summary.Results[0].Status != "updated" {
+		t.Fatalf("install gleaner release: err=%v results=%+v", err, summary.Results)
+	}
+	if st := gleanerStatus(); st.Status != "up_to_date" || st.InstalledVersion != "v0.2.0" {
+		t.Fatalf("installed release not recognised: %+v", st)
+	}
+
+	// Replace the binary outside Nightjar, for example with a source build.
+	rebuilt := []byte(makeFakeGleanerScript() + "# rebuilt\n")
+	if err := os.WriteFile(filepath.Join(installDir, "gleaner"), rebuilt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := gleanerStatus(); st.Status != "update_available" || st.InstalledVersion != "" {
+		t.Fatalf("replaced binary still reported as the recorded release: %+v", st)
+	}
+}
+
+// Regression: a cargo-era `.gleaner.rev` must not survive a release install
+// as the installed binary's identity. The release record is hash-bound to
+// the new binary; the `.rev` sidecar (and any 40-hex ledger row) is unbound
+// and describes the previous cargo binary, so on a check that falls through
+// to the cargo channel it must not resurface as a stale short SHA — let
+// alone compare equal to upstream `main` and suppress a real update.
+func TestGleanerReleaseInstallSupersedesStaleRevSidecar(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX /bin/sh")
+	}
+	ctx := context.Background()
+	staleSHA := strings.Repeat("a", 40) // pinned commit of the previous cargo install
+	assetName := fmt.Sprintf("gleaner_0.2.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	archiveBytes, archiveSHA := buildTestTarGz(t, map[string]string{"gleaner": makeFakeGleanerScript()}, nil)
+
+	var offerRelease atomic.Bool
+	offerRelease.Store(true)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/perplexityai/gleaner/releases/latest":
+			assets := []githubAsset{}
+			if offerRelease.Load() {
+				assets = []githubAsset{
+					{Name: assetName, Digest: "sha256:" + archiveSHA, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName:     "v0.2.0",
+				PublishedAt: time.Now().UTC(),
+				Assets:      assets,
+			})
+		case "/repos/perplexityai/gleaner/commits/main":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha":      staleSHA,
+				"html_url": "https://github.com/perplexityai/gleaner/commit/" + staleSHA,
+				"commit": map[string]any{
+					"message":   "Support Cursor & Codex transcript logs",
+					"committer": map[string]any{"date": time.Now().UTC()},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/checksums.txt":
+			fmt.Fprintf(w, "%s  %s\n", archiveSHA, assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	installDir := t.TempDir()
+	binPath := filepath.Join(installDir, "gleaner")
+	revPath := filepath.Join(installDir, ".gleaner.rev")
+	if err := os.WriteFile(binPath, []byte(makeFakeGleanerScript()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(revPath, []byte(staleSHA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(Policy{
+		Mode:                   ModeCheck,
+		InstallDir:             installDir,
+		APIBaseURL:             srv.URL,
+		AllowInsecureLocalhost: true,
+	})
+
+	// Cargo-only identity is preserved while no release record exists.
+	if got := mgr.detectInstalledCommit(ctx, ToolGleaner, binPath); got != staleSHA {
+		t.Fatalf("cargo-era .rev not honoured before release install: detectInstalledCommit = %q, want %q", got, staleSHA)
+	}
+
+	summary, err := mgr.Apply(ctx, ApplyOptions{Tool: ToolGleaner})
+	if len(summary.Results) != 1 || summary.Results[0].Status != "updated" {
+		t.Fatalf("install gleaner release: err=%v results=%+v", err, summary.Results)
+	}
+	if _, err := os.Stat(revPath); !os.IsNotExist(err) {
+		t.Fatalf("release install must remove stale .gleaner.rev (stat err=%v)", err)
+	}
+	if got := installedRelease(ToolGleaner, binPath); got != "v0.2.0" {
+		t.Fatalf("installed release identity = %q, want v0.2.0", got)
+	}
+
+	// Even if a stale `.rev` reappears (e.g. left by an older build), the
+	// hash-bound release identity supersedes it and any 40-hex ledger row.
+	if err := os.WriteFile(revPath, []byte(staleSHA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.detectInstalledCommit(ctx, ToolGleaner, binPath); got != "" {
+		t.Fatalf("stale .rev resurrected alongside a valid release identity: detectInstalledCommit = %q, want %q", got, "")
+	}
+	offerRelease.Store(false) // latest release now yields no matching asset
+
+	rep, _ := mgr.Check(ctx)
+	var gst ToolStatus
+	found := false
+	for _, cand := range rep.Tools {
+		if cand.Tool == ToolGleaner {
+			gst = cand
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("check reported no gleaner status")
+	}
+	if gst.InstalledVersion == staleSHA[:12] {
+		t.Fatalf("stale rev short SHA reported as installed version: %+v", gst)
+	}
+	if gst.InstalledVersion != "v0.2.0" || gst.Status != "update_available" || !gst.UpdateAvailable {
+		t.Fatalf("release identity not kept on cargo fallthrough: %+v", gst)
+	}
+}
+
+// Regression: real Gleaner rejects `--version` (exit 2) but supports
+// `--help`, so Gleaner probing must use `--help` (usage + `--batch`
+// marker) while Numbat keeps `--version`. Gleaner detection must not
+// fabricate a semantic version; the `.gleaner.rev` sidecar is its
+// version identity.
+func TestToolAwareProbeGleanerHelpNumbatVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stubs require POSIX /bin/sh")
+	}
+	ctx := context.Background()
+	writeScript := func(dir, name, script string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake binary %s: %v", name, err)
+		}
+		return p
+	}
+
+	// Gleaner accepting `--help` (with marker) but rejecting `--version`
+	// succeeds as Gleaner, with no fabricated semantic version.
+	gleanerDir := t.TempDir()
+	gleanerBin := writeScript(gleanerDir, "gleaner", makeFakeGleanerScript())
+	if _, err := runVersionCheck(ctx, gleanerBin); err == nil {
+		t.Fatalf("fixture sanity: fake gleaner should reject `--version`")
+	}
+	out, err := probeToolBinary(ctx, ToolGleaner, gleanerBin)
+	if err != nil {
+		t.Fatalf("gleaner `--help` probe should succeed: %v (%s)", err, out)
+	}
+	mgr := NewManager(Policy{InstallDir: gleanerDir})
+	p, ver := mgr.detectInstalled(ctx, ToolGleaner)
+	if p != gleanerBin {
+		t.Fatalf("detectInstalled(gleaner) path = %q, want %q", p, gleanerBin)
+	}
+	if ver != "" {
+		t.Fatalf("gleaner detection must not fabricate a version, got %q", ver)
+	}
+
+	// Invalid `--help` output (or a nonzero exit) fails the Gleaner probe.
+	invalid := map[string]string{
+		"no usage or marker":     "#!/bin/sh\necho \"hello\"\nexit 0\n",
+		"usage without --batch":  "#!/bin/sh\necho \"Usage: gleaner [OPTIONS]\"\nexit 0\n",
+		"--batch without usage":  "#!/bin/sh\necho \"gleaner --batch mode\"\nexit 0\n",
+		"help exits nonzero":     "#!/bin/sh\necho \"Usage: gleaner --batch\"\nexit 2\n",
+		"help rejected like ver": "#!/bin/sh\necho \"error: unexpected argument '--help'\" >&2\nexit 2\n",
+	}
+	for name, script := range invalid {
+		bin := writeScript(t.TempDir(), "gleaner", script)
+		if out, err := probeToolBinary(ctx, ToolGleaner, bin); err == nil {
+			t.Fatalf("invalid help %q should fail gleaner probe, got success (%s)", name, out)
+		}
+	}
+
+	// Numbat still uses `--version`: this fake rejects `--help` but
+	// answers `--version`, and detection derives its version from that.
+	numbatDir := t.TempDir()
+	numbatBin := writeScript(numbatDir, "numbat", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"numbat 0.3.0\"; exit 0; fi\necho \"error: unexpected argument '$1'\" >&2\nexit 2\n")
+	if _, err := runHelpCheck(ctx, numbatBin); err == nil {
+		t.Fatalf("fixture sanity: fake numbat should reject `--help`")
+	}
+	out, err = probeToolBinary(ctx, ToolNumbat, numbatBin)
+	if err != nil {
+		t.Fatalf("numbat `--version` probe should succeed: %v (%s)", err, out)
+	}
+	if got := parseVersionOutput(ToolNumbat, out); got != "v0.3.0" {
+		t.Fatalf("numbat parsed version = %q, want v0.3.0", got)
+	}
+	numbatMgr := NewManager(Policy{InstallDir: numbatDir})
+	p, ver = numbatMgr.detectInstalled(ctx, ToolNumbat)
+	if p != numbatBin || ver != "v0.3.0" {
+		t.Fatalf("detectInstalled(numbat) = (%q, %q), want (%q, v0.3.0)", p, ver, numbatBin)
 	}
 }

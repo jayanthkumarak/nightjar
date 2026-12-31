@@ -11,8 +11,10 @@
 //     release's `checksums.txt` AND (when present) the GitHub asset `digest`.
 //   - Archive extraction rejects symlinks, hardlinks, absolute paths, and `..`
 //     path traversal, extracting only the single target executable.
-//   - Every new binary is smoke-tested with `--version` before atomically
-//     replacing the live binary; the previous binary is preserved as `.prev`.
+//   - Every new binary is smoke-tested before atomically replacing the live
+//     binary (Numbat with `--version`; Gleaner, which rejects `--version`,
+//     with `--help`); the previous binary is preserved as `.prev` and
+//     restored on post-swap probe failure.
 //   - Source installs for Gleaner (when no prebuilt release exists) pin an exact
 //     40-character hex commit SHA with `cargo install --locked`.
 //   - Source installs run cargo in a private temp dir with a private CARGO_HOME,
@@ -555,8 +557,12 @@ func (m *Manager) checkGleaner(ctx context.Context, now time.Time) ToolStatus {
 	}
 
 	// Check sidecar or SQLite audit ledger for previously pinned commit SHA.
+	// A hash-bound release identity (installedVer, from the release sidecar)
+	// supersedes those unbound records: detectInstalledCommit reports no
+	// commit then, and the release version is kept instead of a stale
+	// short SHA from a previous cargo install.
 	installedRev := m.detectInstalledCommit(ctx, ToolGleaner, binPath)
-	if installedRev != "" {
+	if installedRev != "" && installedVer == "" {
 		if len(installedRev) >= 12 {
 			st.InstalledVersion = installedRev[:12]
 		} else {
@@ -708,9 +714,9 @@ func (m *Manager) applyGitHubRelease(ctx context.Context, st ToolStatus, targetD
 	}
 
 	// 4. Smoke-test staged binary BEFORE replacing the active executable.
-	smokeOut, err := runVersionCheck(ctx, stagedPath)
+	smokeOut, err := probeToolBinary(ctx, st.Tool, stagedPath)
 	if err != nil {
-		return fmt.Errorf("staged binary failed `--version` smoke test: %w (%s)", err, smokeOut)
+		return fmt.Errorf("staged binary failed `%s` smoke test: %w (%s)", probeArg(st.Tool), err, smokeOut)
 	}
 
 	// 5. Back up existing binary (if any) and atomically swap.
@@ -729,14 +735,27 @@ func (m *Manager) applyGitHubRelease(ctx context.Context, st ToolStatus, targetD
 	}
 
 	// 6. Post-swap verification with automatic rollback if broken.
-	if postOut, postErr := runVersionCheck(ctx, destBin); postErr != nil {
+	if postOut, postErr := probeToolBinary(ctx, st.Tool, destBin); postErr != nil {
 		if hadPrev {
 			_ = os.Rename(backupPath, destBin)
 		}
-		return fmt.Errorf("post-swap verification failed (rolled back): %w (%s)", postErr, postOut)
+		return fmt.Errorf("post-swap `%s` verification failed (rolled back): %w (%s)", probeArg(st.Tool), postErr, postOut)
 	}
 
 	msg := fmt.Sprintf("installed %s %s (SHA-256 %s verified)", st.Tool, st.LatestVersion, shortHex(actualSHA))
+	if st.Tool == ToolGleaner {
+		// Gleaner cannot report its own version, so record which release this is.
+		if err := recordInstalledRelease(st.Tool, destBin, st.LatestVersion); err != nil {
+			msg += fmt.Sprintf("; could not record the installed version, so it will be offered again: %v", err)
+		}
+		// The release record above supersedes any cargo-era `.rev` sidecar:
+		// leaving it would resurrect the stale pinned commit as this
+		// binary's identity on checks that fall through to the cargo channel.
+		revSidecar := filepath.Join(filepath.Dir(destBin), fmt.Sprintf(".%s.rev", st.Tool))
+		if err := os.Remove(revSidecar); err != nil && !os.IsNotExist(err) {
+			msg += fmt.Sprintf("; could not remove stale pinned-revision sidecar: %v", err)
+		}
+	}
 
 	// 7. Optional Numbat hook refresh + TamperMonitor re-baselining.
 	if st.Tool == ToolNumbat && (opts.RefreshHooks || m.policy.RefreshNumbatHooks) {
@@ -807,8 +826,8 @@ func (m *Manager) applyCargoPinnedCommit(ctx context.Context, st ToolStatus, tar
 	if _, err := os.Stat(destBin); err != nil {
 		return fmt.Errorf("expected binary %s after cargo install: %w", destBin, err)
 	}
-	if smokeOut, err := runVersionCheck(ctx, destBin); err != nil {
-		return fmt.Errorf("installed gleaner failed `--version` check: %w (%s)", err, smokeOut)
+	if smokeOut, err := probeToolBinary(ctx, st.Tool, destBin); err != nil {
+		return fmt.Errorf("installed gleaner failed `%s` check: %w (%s)", probeArg(st.Tool), err, smokeOut)
 	}
 
 	// Persist pinned commit sidecar so subsequent checks know exact commit installed.
@@ -934,8 +953,7 @@ func (m *Manager) detectInstalled(ctx context.Context, tool string) (string, str
 	if m.policy.InstallDir != "" {
 		p := filepath.Join(m.policy.InstallDir, binName)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			out, _ := runVersionCheck(ctx, p)
-			return p, parseVersionOutput(tool, out)
+			return p, m.probeInstalledVersion(ctx, tool, p)
 		}
 		return "", ""
 	}
@@ -943,8 +961,7 @@ func (m *Manager) detectInstalled(ctx context.Context, tool string) (string, str
 	// 2. Managed ~/.nightjar/bin takes priority over global PATH.
 	managed := filepath.Join(m.DefaultInstallDir(), binName)
 	if info, err := os.Stat(managed); err == nil && !info.IsDir() {
-		out, _ := runVersionCheck(ctx, managed)
-		return managed, parseVersionOutput(tool, out)
+		return managed, m.probeInstalledVersion(ctx, tool, managed)
 	}
 
 	// 3. Fall back to system PATH, but never execute an unmanaged PATH hit:
@@ -954,15 +971,27 @@ func (m *Manager) detectInstalled(ctx context.Context, tool string) (string, str
 		if !isManagedBinPath(p, m.DefaultInstallDir()) {
 			return p, ""
 		}
-		out, _ := runVersionCheck(ctx, p)
-		return p, parseVersionOutput(tool, out)
+		return p, m.probeInstalledVersion(ctx, tool, p)
 	}
 	return "", ""
 }
 
+// probeInstalledVersion returns the version identity of a managed binary.
+// Numbat reports its own through `--version`. Gleaner cannot, so its identity
+// is what was recorded at install: a release here, or the pinned commit that
+// checkGleaner reads through detectInstalledCommit.
+func (m *Manager) probeInstalledVersion(ctx context.Context, tool, p string) string {
+	if tool == ToolGleaner {
+		return installedRelease(tool, p)
+	}
+	out, _ := runVersionCheck(ctx, p)
+	return parseVersionOutput(tool, out)
+}
+
 // managedBinDirs lists directories whose binaries Nightjar may execute for
-// `--version` probing: the install dir (and its bin subdir), the user's
-// ~/.local/bin, and standard system install prefixes. Cleaned and deduped.
+// tool-aware probing (`--version` for Numbat, `--help` for Gleaner): the
+// install dir (and its bin subdir), the user's ~/.local/bin, and standard
+// system install prefixes. Cleaned and deduped.
 func managedBinDirs(installDir string) []string {
 	candidates := []string{}
 	if installDir != "" {
@@ -1015,8 +1044,59 @@ func isManagedBinPath(p, installDir string) bool {
 	return false
 }
 
+func releaseSidecar(tool, binPath string) string {
+	return filepath.Join(filepath.Dir(binPath), fmt.Sprintf(".%s.release", tool))
+}
+
+// recordInstalledRelease binds tag to the exact bytes installed at binPath.
+func recordInstalledRelease(tool, binPath, tag string) error {
+	sum, err := fileSHA256(binPath)
+	if err != nil {
+		return err
+	}
+	return writeFileBytes(releaseSidecar(tool, binPath), []byte(tag+" "+sum+"\n"), 0o600)
+}
+
+// installedRelease returns the recorded tag while the binary is still the one
+// that was installed. A binary replaced since then has no known release.
+func installedRelease(tool, binPath string) string {
+	raw, err := os.ReadFile(releaseSidecar(tool, binPath))
+	if err != nil {
+		return ""
+	}
+	tag, want, ok := strings.Cut(strings.TrimSpace(string(raw)), " ")
+	if !ok {
+		return ""
+	}
+	if got, err := fileSHA256(binPath); err != nil || got != want {
+		return ""
+	}
+	return tag
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func (m *Manager) detectInstalledCommit(ctx context.Context, tool, binPath string) string {
 	if binPath != "" {
+		// A hash-bound release record is this binary's identity and
+		// supersedes unbound 40-hex records (the `.rev` sidecar and ledger
+		// rows), which may describe a previous cargo install of a different
+		// binary. Report no pinned commit so callers keep the release
+		// version instead of resurrecting a stale short SHA.
+		if installedRelease(tool, binPath) != "" {
+			return ""
+		}
 		sidecar := filepath.Join(filepath.Dir(binPath), fmt.Sprintf(".%s.rev", tool))
 		if raw, err := os.ReadFile(sidecar); err == nil {
 			rev := strings.TrimSpace(string(raw))
@@ -1530,8 +1610,49 @@ func runVersionCheck(ctx context.Context, binPath string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+func runHelpCheck(ctx context.Context, binPath string) (string, error) {
+	hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(hCtx, binPath, "--help")
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// probeArg names the probe flag for a tool, for error messages.
+func probeArg(tool string) string {
+	if tool == ToolGleaner {
+		return "--help"
+	}
+	return "--version"
+}
+
+// probeToolBinary smoke-tests a binary with the probe its tool actually
+// supports. Numbat keeps `--version` (and version parsing of its output).
+// Gleaner rejects `--version` (exit 2), so it is probed with `--help`
+// under the same bounded context and must print recognizable usage
+// carrying the `--batch` marker; no semantic version is derived from it.
+func probeToolBinary(ctx context.Context, tool, binPath string) (string, error) {
+	if tool != ToolGleaner {
+		return runVersionCheck(ctx, binPath)
+	}
+	out, err := runHelpCheck(ctx, binPath)
+	if err != nil {
+		return out, err
+	}
+	if !looksLikeGleanerHelp(out) {
+		return out, fmt.Errorf("unrecognized gleaner `--help` output: missing usage line or `--batch` marker")
+	}
+	return out, nil
+}
+
+func looksLikeGleanerHelp(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "usage:") && strings.Contains(lower, "--batch")
+}
+
 // parseVersionOutput extracts a normalized version token (e.g. `v0.3.0`) from
-// outputs such as `numbat 0.3.0`, `numbat version v0.3.0`, or `gleaner 0.1.0`.
+// outputs such as `numbat 0.3.0` or `numbat version v0.3.0`. Gleaner never
+// reaches here: it has no `--version` output to parse.
 func parseVersionOutput(tool, raw string) string {
 	line := strings.TrimSpace(strings.Split(raw, "\n")[0])
 	if line == "" {

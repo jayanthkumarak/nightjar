@@ -8,7 +8,7 @@ AI coding and autonomous agents now run with real credentials, real files, and o
 
 ```mermaid
 flowchart TD
-    Agents["12 AI Agent Families<br/>(Claude Code, Codex, Cursor, Windsurf, Copilot, OMP, Muse, …)"] --> Numbat["Numbat CLI (v0.3.0+)<br/>0.5.0-schema NDJSON · 51 CEL + 3 custom YAML rules"]
+    Agents["12 AI Agent Families<br/>(Claude Code, Codex, Cursor, Windsurf, Copilot, OMP, Muse, …)"] --> Numbat["Numbat CLI (v0.3.0+)<br/>0.5.0-schema NDJSON · built-in CEL + 4 custom YAML rules"]
     Agents --> Tamper["SHA-256 Tamper Monitor<br/>auto-discovered agent configs & hooks"]
     Numbat --> Redact["Mandatory Secret Redactor + Hard IgnorePaths<br/>11 pattern classes + base64 decode · session aliases"]
     Tamper --> Redact
@@ -21,11 +21,11 @@ flowchart TD
 ```
 
 1. **Collect & watch for tampering.** Numbat streams normalized agent telemetry (`~/.numbat/records.ndjson`, schema `0.5.0`) with inode/offset checkpointing and log-truncation detection, while Nightjar continuously SHA-256 hashes installed hook, MCP, and rules files across all 12 agent families.
-2. **Scrub before storage or egress.** Eleven credential pattern classes plus base64-decoded secret inspection replace literals with deterministic, session-scoped aliases (`[REDACTED:AWS_KEY_1]`). Operator `IgnorePaths` drop sensitive directories before any evidence slice is assembled.
+2. **Scrub before external analysis.** Credential-pattern and base64 inspection replace detected literals with session-scoped aliases (`[REDACTED:AWS_KEY_1]`); operator `IgnorePaths` filter matching evidence. The local database stores incoming fields as received, so protect it as sensitive data. Pattern-based redaction is not a guarantee that every secret is detected.
 3. **Slice to the empirical accuracy peak.** Related parent and sub-agent sessions are stitched into session trees, evaluated by 5 stateful cross-session hunts, pinned with `TRUSTED_USER_INTENT`, and capped at ~8,000 tokens (`28,000` chars) — Guardian 1 Decider's measured peak band (`0.7353` AUPRC at 8k vs `0.5943` at 64k).
 4. **Score across all 4 Guardian modes.** Six immutable, versioned branched-attention lenses (`nj-lenses-v2`) power Mode 1 pre-action gating, Mode 2 alert triage, Mode 3 liberal multi-lens live + overnight batch audits, and Mode 4 closed-loop rule tuning.
 5. **Lock the floor, escalate selectively.** Deterministic severity floors prevent prompt-injected L2 models from dismissing real compromises. Benign Guardian + L2 consensus avoids noisy wakeups; genuine L1/L2 disagreements, elevated `needs_review` cases, and corroborated critical breaches auto-escalate to an isolated L3 case workspace running an Analysis of Competing Hypotheses (ACH) playbook.
-6. **Investigate and operate locally.** Plain-English alert headlines, web-grounded Perplexity Agent API (`POST /v1/agent`) lookups with verified citations, Mode 1 gate testing, SHA-256-verified Numbat/Gleaner updates, and the offline 5-suite purple-team harness all run from one loopback Cockpit (`http://127.0.0.1:7744`) or the CLI.
+6. **Investigate and operate locally.** Alert headlines, optional Perplexity Agent API (`POST /v1/agent`) investigations, Mode 1 gate testing, tool updates, and the offline 5-suite purple-team harness run from the loopback Cockpit (`http://127.0.0.1:7744`) or CLI.
 
 ## 60-second quickstart
 
@@ -69,11 +69,11 @@ Prints a compact status line plus the Cockpit URL for OMP, Muse, Claude Code, Co
 
 ## Key capabilities
 
-- **12 built-in agent profiles:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents — with automatic config discovery (`nightjar agents`) and 3 custom Numbat CEL rules in [`policy/rules/nightjar-agent-surface.yaml`](policy/rules/nightjar-agent-surface.yaml).
-- **Mandatory privacy boundary:** Zero-leak secret scrubbing, base64 second-pass inspection, hard `IgnorePaths`, and ZDR enforcement (`NIGHTJAR_ZDR=1`).
+- **12 built-in agent profiles:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents — with automatic config discovery (`nightjar agents`) and four custom Numbat CEL rules in [`policy/rules/`](policy/rules/).
+- **Privacy controls:** Secret-pattern and base64 inspection, `IgnorePaths`, and ZDR-aware processing. The local database may contain sensitive source fields; redaction is not exhaustive.
 - **4-mode Guardian + web-grounded Agent API:** Fast L1 scoring at `$0.02 / 1M` input tokens (`guardian-1-decider`) paired with live citation-backed CVE/IOC investigation (`nightjar investigate` and inline Cockpit drawer via `POST /v1/agent`).
 - **Hardened triage & process controls:** Non-overridable severity floors, 128-bit nonce framing, strict JSON schema + URL stripping, Muse runner caps (`2` concurrent / `200` per day), and an exclusive single-instance `flock` (`~/.nightjar/nightjar.lock`).
-- **Verified toolchain updater:** `nightjar update` installs Numbat and Gleaner over an HTTPS GitHub host allowlist with dual SHA-256 verification, symlink/traversal-free extraction, `--version` smoke tests, `.prev` rollback backups, and optional `numbat hook install` + tamper re-baselining.
+- **Toolchain updater:** Numbat release archives are checksum-verified; Gleaner is built with Cargo from a pinned commit. Each tool uses its supported smoke-test interface. Hook refresh is optional.
 - **Offline purple-team proof:** `make purple` runs 5 adversarial suites (`TP=30/30, FP=0/100`, `6/6` evasion/tamper vectors, `0/8` canary leaks, L2 hijack defense, and `5,000`-event flood/recovery) in under a second with zero network calls.
 - **Swappable enterprise seams:** `hunt.IngestSource`, `store.Store`, `decider.Client`, `triage.Runner`, and `sink.AlertSink` isolate workstation defaults from fleet/SIEM backends.
 
@@ -97,8 +97,8 @@ All 17 subcommands (`./bin/nightjar <command>`):
 | **Investigate** | `investigate` | Run web-grounded threat lookups via Perplexity Agent API (`POST /v1/agent`) |
 | **Guardian** | `gate` | Mode 1 synchronous pre-read / pre-action hook gate (`allow \| ask \| block`) |
 | **Guardian** | `audit` | Mode 3 pre-redacted overnight batch sweep via Gleaner |
-| **Guardian** | `tune` | Mode 4 detector comparison and `canary: "open-prs"` rule replay via Gleaner |
-| **Maintain** | `update` | Check or install SHA-256-verified Numbat and Gleaner updates |
+| **Guardian** | `tune` | Compare Numbat rules through Gleaner; optionally replay approved open PRs |
+| **Maintain** | `update` | Check or install Numbat releases and the pinned Gleaner source build |
 | **Verify** | `purple` | Run the 5-suite offline purple-team self-test harness |
 
 Full flag tables, environment variables, storage paths, and Cockpit routes: [`docs/cli-and-config.md`](docs/cli-and-config.md).

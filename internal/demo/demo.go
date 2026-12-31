@@ -1026,7 +1026,7 @@ func newDemoUpdaterServer() *httptest.Server {
 	numbatTar, numbatSHA := buildDemoTarGz("numbat", "#!/bin/sh\necho \"numbat 0.3.0\"\n")
 
 	gleanerAsset := fmt.Sprintf("gleaner_0.2.0-demo_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
-	gleanerTar, gleanerSHA := buildDemoTarGz("gleaner", "#!/bin/sh\necho \"gleaner 0.2.0-demo\"\n")
+	gleanerTar, gleanerSHA := buildDemoTarGz("gleaner", "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'Usage: gleaner [OPTIONS] [TASK_ROOT]\\n      --batch   Submit lines for batch processing\\n'; else echo \"gleaner 0.2.0-demo\"; fi\n")
 
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

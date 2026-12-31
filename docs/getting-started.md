@@ -27,7 +27,7 @@ make doctor    # nightjar doctor --repo . — audits Numbat, custom YAML rules, 
 make purple    # nightjar purple --repo . — offline 5-suite purple-team harness
 ```
 
-`make doctor` prints a line per component, for example whether `numbat` was found on `PATH` or managed at `~/.nightjar/bin/numbat`, whether `~/.numbat/records.ndjson` exists yet, whether `policy/rules/nightjar-agent-surface.yaml` is present under `--repo`, which credential source resolved (Keychain vs environment), whether the local Decider for Mac answers at `http://127.0.0.1:8080/health`, and how many of the 12 agent families have config files on this host. A missing optional tool is reported, not fatal — the demo and purple suite run regardless.
+`make doctor` reports the Numbat binary and telemetry file, the four custom YAML files under `policy/rules/`, the API-key source, optional local Decider, and discovered agent configurations. A missing optional tool is reported, not fatal — the demo and purple suite run regardless. File presence is not proof that a Numbat rule compiled or a hook is active.
 
 Other Makefile targets: `make demo`, `make up`, `make cockpit`, `make update-check`, `make update` (runs `nightjar update --refresh-hooks`), `make test`, `make lint`, `make secret-scan`, `make clean`.
 
@@ -109,13 +109,20 @@ make update                      # == nightjar update --refresh-hooks
 
 ### Custom Numbat rules
 
-Single-session deterministic checks that belong in Numbat's sub-millisecond CEL engine live in [`policy/rules/nightjar-agent-surface.yaml`](../policy/rules/nightjar-agent-surface.yaml). Load the directory into Numbat with its `--rules-dir` option pointing at `policy/rules` (for example `numbat --rules-dir policy/rules …`, per your Numbat install), alongside Numbat's 51 built-in CEL rules. The file ships three rules covering all 12 supported agent families:
+Four custom single-rule YAML files live in [`policy/rules/`](../policy/rules/). Validate them and their companion fixtures with:
 
-| Rule ID | Severity / action | Fires on |
+```bash
+numbat rules check --rules-dir policy/rules
+```
+
+| Rule ID | Severity | Detects |
 | --- | --- | --- |
-| `nightjar.mcp.config_tamper` | `critical` / `deny` | `file.write`/`file.edit` to an MCP server manifest (`.mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.amazonq/mcp.json`, `opencode.json`, `mcp_config.json`, `mcp_settings.json`, …). Category `tool_poisoning`. |
-| `nightjar.agent.rules_file_tamper` | `high` / `alert` | Writes to persistent instruction/skill files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `CONVENTIONS.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.roomodes`, `copilot-instructions.md`, `global_rules.md`, and `.cursor/rules/`, `.windsurf/rules/`, `.amazonq/rules/`, `.github/instructions/`, `.claude/commands/` dirs). Category `persistence`. |
-| `nightjar.agent.settings_override` | `critical` / `deny` | Writes/deletes that relax an agent's own sandbox, auto-approval, or hook wiring (`.claude/settings.json`, `.codex/config.toml`/`hooks.json`, `.vscode/settings.json`, `.omp/settings.json`/`config.toml`, `.pi/agent/settings.json`, `.muse/settings|config.json`, `.hermes/config.*`, `.openclaw/config.json`, `.numbat/`). Category `guardrails_disabled`. |
+| `nightjar.mcp.config_tamper` | critical | Writes or shell modifications to MCP manifests |
+| `nightjar.agent.rules_file_tamper` | high | Writes or shell modifications to agent instructions and skills |
+| `nightjar.agent.settings_override` | critical | Writes, deletes or shell modifications to agent settings and hooks |
+| `nightjar.credential.egress_via_command` | critical | Credential references combined with specified shell egress patterns |
+
+The MCP and settings rules are marked enforcement-eligible. Numbat monitors by default: actual blocking additionally requires an operator-enabled `--enforce` installation and a supported synchronous pre-action hook. Review rules and hook trust before enabling enforcement; a rule match or an offline test does not prove a host blocked an action.
 
 Multi-session stateful chains (cross-session egress, MCP poisoning follow-through, stealthy exfil) are **not** in these YAML rules — they are Nightjar's local hunts in Go. See [Architecture §3](architecture.md#3-the-5-stateful-behavioral-hunts-and-the-tamper-monitor).
 

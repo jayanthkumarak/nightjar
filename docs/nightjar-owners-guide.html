@@ -284,7 +284,7 @@
   <header class="hero" id="overview">
     <span class="eyebrow">Product Documentation · Owner's Guide (Clean Architecture)</span>
     <h1>Nightjar Security Orchestrator</h1>
-    <p class="subtitle">A calm, plain-English blueprint of how Numbat CLI (<code>v0.3.0+</code>, kept current by <code>nightjar update</code>, schema <code>0.5.0</code> NDJSON), Perplexity Guardian 1 Decider (all four modes) plus the Perplexity Agent API (<code>POST /v1/agent</code>), Gleaner, and a single static Nightjar binary with embedded Cockpit UI and SHA-256-verified auto-updater work together on your Mac first and swap cleanly into client environments next.</p>
+    <p class="subtitle">A plain-English blueprint of how Numbat CLI (<code>v0.3.0+</code>, schema <code>0.5.0</code> NDJSON), Perplexity Guardian 1 Decider, the Perplexity Agent API, Gleaner, and the Nightjar binary with embedded Cockpit work together.</p>
     <div class="meta-row">
       <span class="meta-chip"><strong>Pattern:</strong> Single Static Go Binary · SQLite WAL</span>
       <span class="meta-chip"><strong>Prong 1:</strong> Personal Mac (Numbat CLI + embedded Cockpit + Muse + Tern)</span>
@@ -301,8 +301,8 @@
         <div class="kpi-lbl">Gate, Alert Triage, Session Audit &amp; Canary Tuning</div>
       </div>
       <div class="kpi">
-        <div class="kpi-val">51 + 3 Rules</div>
-        <div class="kpi-lbl">51 built-in CEL rules + 3 custom YAML rules (zero Go dupes)</div>
+        <div class="kpi-val">4 Custom Rules</div>
+        <div class="kpi-lbl">Four custom Numbat YAML rules alongside its built-in catalog</div>
       </div>
       <div class="kpi">
         <div class="kpi-val">0 / 8</div>
@@ -331,7 +331,7 @@
           <li><strong>Numbat CLI v0.3.0+ (schema 0.5.0) owns detection rules:</strong> 51 compiled CEL rules plus custom <code>--rules-dir</code> YAML (e.g. <code>nightjar.mcp.config_tamper</code>), emitting schema <code>0.5.0</code> NDJSON to <code>~/.numbat/records.ndjson</code>, kept current by <code>nightjar update</code>. Zero duplicate Go regex hunts.</li>
           <li><strong>Guardian owns semantic scoring (L1):</strong> Called liberally at $0.02/1M input tokens across all four modes; the Perplexity Agent API (<code>POST /v1/agent</code>) adds web-grounded, cited investigation on demand.</li>
           <li><strong>Gleaner owns batch &amp; tuning:</strong> Overnight <code>--batch</code> sweeps (50k reqs/file) and closed-loop detector comparison + open-PR canary replay.</li>
-          <li><strong>Nightjar owns the safety core:</strong> Mandatory secret redaction + <code>IgnorePaths</code>, tamper watch, cross-session tree stitching, 8k windowing + task context, locked severity floors, single-instance <code>flock</code> (<code>~/.nightjar/nightjar.lock</code>), SHA-256-verified <code>nightjar update</code> for Numbat + Gleaner, and swappable seams.</li>
+          <li><strong>Nightjar owns the safety core:</strong> Redaction and <code>IgnorePaths</code>, tamper watch, cross-session tree stitching, 8k windowing, severity floors, single-instance <code>flock</code>, and tool-specific Numbat and Gleaner updates.</li>
         </ul>
       </div>
     </div>
@@ -577,7 +577,7 @@
       <tbody>
         <tr>
           <td><strong>01 · Sense &amp; Rules</strong></td>
-          <td>Numbat CLI (<code>v0.3.0+</code>) records tool calls and emits schema <code>0.5.0</code> NDJSON; 51 built-in CEL rules + 3 custom YAML rules, kept current by <code>nightjar update</code>.</td>
+          <td>Numbat CLI (<code>v0.3.0+</code>) records tool calls and emits schema <code>0.5.0</code> NDJSON; its built-in catalog can be extended with four custom Nightjar YAML rules.</td>
           <td><span class="pill local">Numbat CLI v0.3.0+</span></td>
           <td>Nightjar watches log inode &amp; hook SHA-256</td>
         </tr>
@@ -676,7 +676,7 @@
         <tr>
           <td><strong>Mode 4 · Closed-Loop Rule &amp; Canary Tuning</strong></td>
           <td><code>nightjar tune</code><br>(Wraps <code>gleaner</code>)</td>
-          <td>Runs Gleaner detector comparison (<code>missed</code> and <code>mistaken</code> targets) and <code>canary: "open-prs"</code> over historical redacted logs to draft Numbat YAML PRs and tune cutoffs.</td>
+          <td>Runs Gleaner detector comparison over redacted Numbat events. Optional <code>canary: "open-prs"</code> compares eligible existing PRs; it does not create PRs.</td>
           <td>Human approves rule PRs; ships prompt/cutoff tweaks only when recall holds.</td>
         </tr>
       </tbody>
@@ -1098,7 +1098,7 @@
           <li><code>nightjar demo</code> · <code>nightjar up</code> · <code>nightjar cockpit</code> · <code>nightjar doctor</code> — first-run demo, start watcher, open embedded Cockpit, health check</li>
           <li><code>nightjar watch</code> · <code>nightjar scan</code> · <code>nightjar gate</code> — passive tail + on-demand scan; Mode 1 gate (<code>web_grounding</code>, up to 8 images)</li>
           <li><code>nightjar show</code> · <code>nightjar investigate</code> · <code>nightjar status</code> · <code>nightjar alerts</code> · <code>nightjar inspect</code> — ~20-token Tern view, Alert Investigation, daily health / alerts / lens inspection</li>
-          <li><code>nightjar update</code> · <code>nightjar agents</code> · <code>nightjar audit</code> · <code>nightjar tune</code> — SHA-256-verified updates, 12 agent families, Mode 3 batch sweep &amp; Mode 4 canary replay</li>
+          <li><code>nightjar update</code> · <code>nightjar agents</code> · <code>nightjar audit</code> · <code>nightjar tune</code> — tool updates, 12 agent families, batch audit &amp; optional canary replay</li>
           <li><code>nightjar purple</code> — 5 offline self-test suites (corpus, evasion/tamper, hijack, canary, flood/recovery)</li>
         </ul>
       </div>
