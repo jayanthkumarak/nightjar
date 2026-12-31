@@ -1,129 +1,158 @@
 # Nightjar
 
-AI coding and autonomous agents now run with real credentials, real files, and outbound network tools. A prompt injection in a repository file, a poisoned MCP tool response, a hidden-Unicode rules-file backdoor, or a silently disabled hook can turn a developer's assistant into an exfiltration channel.
+**Local-first security monitoring for AI coding agents.**
 
-**Nightjar** is a thin, local-first security orchestrator that watches AI agent activity on your workstation — one static Go binary (Apache-2.0), an embedded WAL-mode SQLite database, zero Docker, and zero cloud infrastructure required. Fresh installs run with `--triage off` (zero mandatory accounts); Guardian L1 and modular L2/L3 analysts are opt-in. **macOS & Linux: GA · Windows: Preview.**
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+![Platforms: macOS & Linux GA · Windows Preview](https://img.shields.io/badge/Platforms-macOS_%26_Linux_GA_%C2%B7_Windows_Preview-2ea44f)
+![Single Go Binary · Zero Cloud Required](https://img.shields.io/badge/Runtime-Single_Go_Binary-555555)
+
+AI coding agents read your files, hold your credentials, run shell commands, and install tools. A hidden prompt injection in a repo file, a tampered MCP config, or a silently disabled hook can turn an assistant into a data-exfiltration path.
+
+**Nightjar** is a single static binary that runs quietly on your laptop with an embedded database and a local browser dashboard (**Cockpit** at `http://127.0.0.1:7744`). No Docker, no cloud account, and no paid subscription required to start.
+
+---
 
 ## How it works
 
 ```mermaid
-flowchart TD
-    Agents["12 AI Agent Families<br/>(Claude Code, Codex, Cursor, Windsurf, Copilot, OMP, Muse, …)"] --> Numbat["Numbat CLI (v0.3.0+)<br/>0.5.0-schema NDJSON · built-in CEL + 4 custom YAML rules"]
-    Agents --> Tamper["SHA-256 Tamper Monitor<br/>auto-discovered agent configs & hooks"]
-    Numbat --> Redact["Mandatory Secret Redactor + Hard IgnorePaths<br/>11 pattern classes + base64 decode · session aliases"]
-    Tamper --> Redact
-    Redact --> Slice["~8k-Token Threat Envelope + 5 Stateful Hunts<br/>TRUSTED_USER_INTENT · Lethal Trifecta · Hidden Unicode"]
-    Slice --> Guardian["Perplexity Guardian 1 Decider<br/>4 operational modes · 6 fixed lenses (nj-lenses-v2)"]
-    Guardian --> Floor["Authoritative Verdict Floor<br/>downstream LLMs cannot downgrade severity"]
-    Floor --> Triage["Selective L2 / L3 Triage<br/>Muse Ember/Wonder (ACH) · OMP · Perplexity Agent API"]
-    Triage --> Cockpit["Monochrome Loopback Cockpit<br/>http://127.0.0.1:7744 (JSON + SSE)"]
-    Triage --> Sinks["Local Sinks<br/>SQLite WAL · JSONL · macOS Notify · Tern plugin"]
+flowchart LR
+    A["AI Coding Agents<br/>Claude · Codex · Cursor · 12 families"] --> B["Local Watch & Redact<br/>Numbat rules · tamper check · secret scrub"]
+    B --> C["Verdict & Optional Triage<br/>Locked severity floor · modular L1/L2/L3"]
+    C --> D["Local Cockpit<br/>http://127.0.0.1:7744 · decision timeline"]
 ```
 
-1. **Collect & watch for tampering.** Numbat streams normalized agent telemetry (`~/.numbat/records.ndjson`, schema `0.5.0`) with inode/offset checkpointing and log-truncation detection, while Nightjar continuously SHA-256 hashes installed hook, MCP, and rules files across all 12 agent families.
-2. **Scrub before external analysis.** Credential-pattern and base64 inspection replace detected literals with session-scoped aliases (`[REDACTED:AWS_KEY_1]`); operator `IgnorePaths` filter matching evidence. The local database stores incoming fields as received, so protect it as sensitive data. Pattern-based redaction is not a guarantee that every secret is detected.
-3. **Slice to the empirical accuracy peak.** Related parent and sub-agent sessions are stitched into session trees, evaluated by 5 stateful cross-session hunts, pinned with `TRUSTED_USER_INTENT`, and capped at ~8,000 tokens (`28,000` chars) — Guardian 1 Decider's measured peak band (`0.7353` AUPRC at 8k vs `0.5943` at 64k).
-4. **Score across all 4 Guardian modes.** Six immutable, versioned branched-attention lenses (`nj-lenses-v2`) power Mode 1 pre-action gating, Mode 2 alert triage, Mode 3 liberal multi-lens live + overnight batch audits, and Mode 4 closed-loop rule tuning.
-5. **Lock the floor, escalate selectively.** Deterministic severity floors prevent prompt-injected L2 models from dismissing real compromises. Benign Guardian + L2 consensus avoids noisy wakeups; genuine L1/L2 disagreements, elevated `needs_review` cases, and corroborated critical breaches auto-escalate to an isolated L3 case workspace running an Analysis of Competing Hypotheses (ACH) playbook.
-6. **Investigate and operate locally.** Alert headlines, optional Perplexity Agent API (`POST /v1/agent`) investigations, Mode 1 gate testing, tool updates, and the offline 5-suite purple-team harness run from the loopback Cockpit (`http://127.0.0.1:7744`) or CLI.
+1. **Watch locally:** Reads normalized agent activity (via [Numbat](https://github.com/perplexityai/numbat)) and continuously checks your agent configs, hooks, and MCP manifests for unexpected edits.
+2. **Protect privacy first:** Scrubs detected secrets and filters out directories you mark in `IgnorePaths` before any optional external model sees evidence.
+3. **Lock the floor:** Deterministic rules and cross-session hunts set a minimum severity floor that downstream AI models can explain or escalate — never silently dismiss.
+4. **Review in one calm view:** Every alert shows a chronological decision timeline in your local loopback Cockpit, with optional web-grounded investigation and one-click feedback.
 
-## 60-second quickstart
+---
 
-### 0. Install a verified release binary or use the AI-agent prompt
+## Get started in 60 seconds
 
-- **macOS / Linux (GA):** [`scripts/install.sh`](scripts/install.sh) (verifies SHA-256 + `gh` attestation, smoke-tests before swap, zero `sudo`)
-- **Windows (Preview):** [`scripts/install.ps1`](scripts/install.ps1)
-- **AI-Agent-Native Deploy:** copy [`docs/agent-install-prompt.md`](docs/agent-install-prompt.md) (or open [`site/index.html`](site/index.html)) — explicit consent gates, zero secrets in chat.
-- **Initialize local config:** `nightjar init --non-interactive --triage off` writes `~/.nightjar/config.yaml` (`0600`, rejects plaintext API keys).
+### Option 1 — Ask your AI coding agent to install it
 
-### 1. Run the isolated demo (zero setup, touches nothing on disk)
+Copy the scoped prompt from **[`docs/agent-install-prompt.md`](docs/agent-install-prompt.md)** (or open **[`site/index.html`](site/index.html)**) and paste it into Claude Code, Codex, Cursor, Windsurf, OMP, or Muse.
+
+It enforces explicit human consent before every change, verifies SHA-256 checksums and GitHub attestations, uses zero `sudo`, and **never asks you to paste an API key into chat**.
+
+### Option 2 — Install with the verified CLI script
+
+**macOS & Linux (GA):**
 
 ```bash
-make demo
+tmp=$(mktemp -d)
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/jayanthkumarak/nightjar/v1.0.0-rc.1/scripts/install.sh \
+  -o "$tmp/install.sh"
+sh "$tmp/install.sh" --version v1.0.0-rc.1 && rm -rf "$tmp"
+
+export PATH="$HOME/.nightjar/bin:$PATH"
+nightjar init --non-interactive --triage off
+nightjar doctor && nightjar purple
 ```
 
-Boots the full pipeline inside a temporary sandbox with built-in Guardian and Agent API emulators and opens the live Cockpit at `http://127.0.0.1:7744`. Real `~/.numbat` and `~/.nightjar` files are never touched. Use the demo ribbon to trigger live attacks — including an on-disk `.claude/settings.json` hook tamper and an L2 prompt-hijack attempt — or pass `--live-api`, `--live-muse`, or `--triage-backend perplexity-agent`.
+<details>
+<summary>Windows PowerShell (Preview) &amp; Build from Source</summary>
 
-### 2. Start live workstation protection
+**Windows PowerShell (Preview):**
+
+```powershell
+$tmp = New-Item -ItemType Directory -Path ([System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "nj-" + [guid]::NewGuid().ToString("N")))
+Invoke-WebRequest -UseBasicParsing `
+  https://raw.githubusercontent.com/jayanthkumarak/nightjar/v1.0.0-rc.1/scripts/install.ps1 `
+  -OutFile "$tmp\install.ps1"
+& "$tmp\install.ps1" -Version v1.0.0-rc.1
+Remove-Item -Recurse -Force $tmp
+
+$env:PATH = "$env:LOCALAPPDATA\Nightjar\bin;$env:PATH"
+nightjar init --non-interactive --triage off
+nightjar doctor
+nightjar purple
+```
+
+**Build from source (requires Go 1.26+):**
 
 ```bash
-make doctor
+git clone https://github.com/jayanthkumarak/nightjar.git
+cd nightjar
+make build
+./bin/nightjar init --non-interactive --triage off
+make doctor && make purple
 ```
 
-Configure a key from the [Perplexity API Console](https://console.perplexity.ai) using **macOS Keychain** (recommended) or an environment variable (resolution order: `PERPLEXITY_API_KEY` → `PPLX_API_KEY` → macOS Keychain):
+</details>
+
+### Option 3 — Try the zero-risk interactive demo
 
 ```bash
-# Recommended on macOS (prompts for secret; picked up automatically within 60s)
-security add-generic-password -U -a "$USER" -s "nightjar.perplexity.api_key" -w
-
-# Alternative: environment variable (Linux or macOS)
-export PERPLEXITY_API_KEY="pplx-..."
+nightjar demo
 ```
 
-On Apple Silicon Macs you can also point Nightjar at Perplexity's local Decider for Mac (`export NIGHTJAR_DECIDER_URL=http://127.0.0.1:8080`) for zero-cost local Mode 1–4 Decisions without an API key. Then start live protection:
+Launches an isolated sandbox with built-in emulators and opens the live Cockpit at `http://127.0.0.1:7744` — your real files and configs are never touched. Trigger simulated attacks (hook tampering, secret exfiltration, and an AI triage hijack attempt) directly from the demo bar.
 
-```bash
-make up
-```
+---
 
-### 3. Check posture from any AI agent or Tern (~20 tokens)
+## Why Nightjar
 
-```bash
-./bin/nightjar show
-```
+- **Zero-account baseline:** Fresh installs default `--triage` to `off`. Local rules, 5 stateful cross-session hunts, SQLite storage, and Cockpit run completely offline at `$0`.
+- **Modular AI analysis when you want it:** Optionally add Perplexity Guardian (L1) and pick any independent L2/L3 provider (`openai-compat`, `perplexity-agent`, `muse`, `omp`) in `~/.nightjar/config.yaml`. Plaintext API keys in `config.yaml` are rejected at load time.
+- **Built-in self-verification:** `nightjar purple` runs 5 offline adversarial test suites (detection accuracy, evasion/tamper, prompt-injection hijack defense, secret-leak canaries, and crash recovery) in under a second with zero network calls.
+- **12 AI agent families supported:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents.
+- **Honest privacy boundaries:** Pattern-based redaction and `IgnorePaths` run before external calls (all-ignored sessions alert locally only). The local SQLite database (`0600`) stores incoming telemetry fields as received and should be treated as sensitive.
 
-Prints a compact status line plus the Cockpit URL for OMP, Muse, Claude Code, Codex, and the native Tern terminal plugin (`plugins/tern-nightjar/`). See [`docs/getting-started.md`](docs/getting-started.md) for full setup, custom Numbat YAML rules, `SSL_CERT_FILE`, and Tern installation.
+---
 
-## Key capabilities
+## Everyday commands
 
-- **12 built-in agent profiles:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents — with automatic config discovery (`nightjar agents`) and four custom Numbat CEL rules in [`policy/rules/`](policy/rules/).
-- **Privacy controls:** Secret-pattern and base64 inspection, `IgnorePaths`, and ZDR-aware processing (ZDR/`--triage-offline` forces openai-compat triage loopback-only; it does not enforce retention on the `muse`/`omp` subprocesses). The local database may contain sensitive source fields; redaction is not exhaustive.
-- **4-mode Guardian + web-grounded Agent API:** Fast L1 scoring at `$0.02 / 1M` input tokens (`guardian-1-decider`) paired with live citation-backed CVE/IOC investigation (`nightjar investigate` and inline Cockpit drawer via `POST /v1/agent`).
-- **Hardened triage & process controls:** Non-overridable severity floors, 128-bit nonce framing, strict JSON schema + URL stripping, Muse runner caps (`2` concurrent / `200` per day), and an exclusive single-instance `flock` (`~/.nightjar/nightjar.lock`).
-- **Toolchain updater:** Numbat release archives are checksum-verified; Gleaner is built with Cargo from a pinned commit. Each tool uses its supported smoke-test interface. Hook refresh is optional.
-- **Offline purple-team proof:** `make purple` runs 5 adversarial suites (`TP=30/30, FP=0/100`, `6/6` evasion/tamper vectors, `0/8` canary leaks, L2 hijack defense, and `5,000`-event flood/recovery) in under a second with zero network calls.
-- **Swappable enterprise seams:** `hunt.IngestSource`, `store.Store`, `decider.Client`, `triage.Runner`, and `sink.AlertSink` isolate workstation defaults from fleet/SIEM backends.
+| Command | What it does |
+| --- | --- |
+| `nightjar demo` | Run the isolated sandbox demo and open Cockpit |
+| `nightjar init` | Create private `~/.nightjar/config.yaml` (`0600`, no raw keys) |
+| `nightjar up` | Start live monitoring, tamper watch, and Cockpit |
+| `nightjar doctor` | Check tools, embedded rules, credentials, and discovered agents |
+| `nightjar show` | Print a compact ~20-token status line for terminals and AI agents |
+| `nightjar purple` | Run the 5-suite offline purple-team self-test |
+| `nightjar update` | Check or install verified Numbat and Gleaner updates |
 
-## CLI overview
-
-All 17 subcommands (`./bin/nightjar <command>`):
+<details>
+<summary>All 19 CLI commands</summary>
 
 | Group | Command | Purpose |
 | --- | --- | --- |
-| **Run** | `demo` | Isolated end-to-end sandbox demo with built-in emulators and live Cockpit |
-| **Run** | `up` | Live local protection: Numbat watcher, tamper guard, triage, and Cockpit |
-| **Run** | `cockpit` | Serve the loopback Cockpit UI and JSON/SSE API over an existing SQLite DB |
-| **Run** | `watch` | Tail `~/.numbat/records.ndjson` with liberal all-session Guardian scoring; `--triage` defaults to `off` (override via `~/.nightjar/config.yaml` or `--l2-provider`/`--l3-provider`), `--triage-offline` forces openai-compat loopback-only |
-| **Setup** | `init` | Write non-destructive `~/.nightjar/config.yaml` (`0600`, rejects plaintext API keys) |
-| **Meta** | `version` | Print binary version and `goos/goarch` |
-| **Run** | `scan` | One-shot scan of a Numbat NDJSON file or directory |
-| **Inspect** | `doctor` | Audit Numbat, custom YAML rules, API key / Keychain, local Decider, tools, and 12 agents |
-| **Inspect** | `show` | Print a ~20-token posture brief + Cockpit URL for AI agents and Tern |
-| **Inspect** | `status` | Show event/session coverage, Guardian spend, and tamper counts |
-| **Inspect** | `alerts` | List recent alerts from the local SQLite ledger |
-| **Inspect** | `inspect` | Inspect a session's redacted timeline, triggered lenses, and L2/L3 triage |
-| **Inspect** | `agents` | List all 12 built-in agent profiles and auto-discovered tamper targets |
-| **Investigate** | `investigate` | Run web-grounded threat lookups via Perplexity Agent API (`POST /v1/agent`) |
-| **Guardian** | `gate` | Mode 1 synchronous pre-read / pre-action hook gate (`allow \| ask \| block`) |
-| **Guardian** | `audit` | Mode 3 pre-redacted overnight batch sweep via Gleaner |
-| **Guardian** | `tune` | Compare Numbat rules through Gleaner; optionally replay approved open PRs |
-| **Maintain** | `update` | Check or install Numbat releases and the pinned Gleaner source build |
-| **Verify** | `purple` | Run the 5-suite offline purple-team self-test harness |
+| **Run** | `demo`, `up`, `watch`, `cockpit`, `scan` | Sandbox demo, live protection, headless watcher, UI server, one-shot scan |
+| **Setup** | `init`, `version` | Initialize `~/.nightjar/config.yaml`; print version and platform |
+| **Inspect** | `doctor`, `show`, `status`, `alerts`, `inspect`, `agents` | Health check, ~20-token brief, coverage/spend, alerts, session timeline, 12 agent profiles |
+| **Investigate** | `investigate` | Optional web-grounded CVE/IOC lookups (`POST /v1/agent`) |
+| **Guardian** | `gate`, `audit`, `tune` | Pre-action hook gate (`allow\|ask\|block`), Gleaner batch audit, Numbat rule comparison |
+| **Maintain** | `update`, `purple` | Sensor toolchain updater and offline purple-team scorecard |
 
-Full flag tables, environment variables, storage paths, and Cockpit routes: [`docs/cli-and-config.md`](docs/cli-and-config.md).
+Full flag reference, environment variables, and HTTP/SSE API: **[`docs/cli-and-config.md`](docs/cli-and-config.md)**.
+
+</details>
+
+---
+
+## Platform support
+
+| Platform | Status | Notes |
+| --- | --- | --- |
+| **macOS** (`arm64`, `amd64`) | **GA** | Full stack: Keychain, notifications, Cockpit, standalone `purple`, optional local Decider for Mac |
+| **Linux** (`amd64`, `arm64`) | **GA** | Full core stack: env credentials, Cockpit, standalone `purple`, Numbat/Gleaner updater |
+| **Windows** (`amd64`, `arm64`) | **Preview** | Core binary, NTFS checkpointing, LockFileEx, Cockpit, standalone `purple`; Gleaner `tune` &amp; native notifications deferred |
+
+---
 
 ## Documentation
 
-- [Documentation Index](docs/README.md) — map of active guides, specs, and archived Phase 1 records
-- [Getting Started](docs/getting-started.md) — prerequisites, `make demo`, Keychain / Decider for Mac / `SSL_CERT_FILE`, Numbat rules, and Tern plugin
-- [Architecture](docs/architecture.md) — hybrid thin orchestrator, 5 hunts, 8k threat envelope, 6 fixed lenses, verdict floors, ACH L3 triage, and swap seams
-- [CLI & Configuration](docs/cli-and-config.md) — all 17 subcommands, flags, environment variables, auto-updater invariants, and Cockpit HTTP/SSE API
-- [Security & Testing](docs/security-and-testing.md) — privacy boundary, 11 secret redaction classes, ZDR vs. Batch API, purple-team harness, and CI
-- Visual Owner's Guide: [HTML](docs/nightjar-owners-guide.html) · [PDF](docs/nightjar-owners-guide.pdf)
-- Launch page & AI-agent prompt: [`site/index.html`](site/index.html) · [`docs/agent-install-prompt.md`](docs/agent-install-prompt.md)
-- Roadmap: [`docs/roadmap-v1.0.md`](docs/roadmap-v1.0.md) · Capsem v1.5 Assessment: [`docs/capsem-compatibility-assessment-2026-12-30.md`](docs/capsem-compatibility-assessment-2026-12-30.md)
-- License: [Apache License 2.0](LICENSE) · Native Tern 1.0.5 Luau plugin: [`plugins/tern-nightjar/`](plugins/tern-nightjar/)
+| Guide | Best for |
+| --- | --- |
+| **[Getting Started](docs/getting-started.md)** | Step-by-step setup, Keychain / env keys, corporate CA (`SSL_CERT_FILE`), custom Numbat rules, Tern plugin |
+| **[Architecture](docs/architecture.md)** | How hunts, 8k slicing, verdict floors, L2/L3 escalation, and enterprise swap seams work |
+| **[CLI &amp; Configuration](docs/cli-and-config.md)** | Complete command, flag, `config.yaml`, env var, and Cockpit API reference |
+| **[Security &amp; Testing](docs/security-and-testing.md)** | Privacy boundary, secret redaction, ZDR handling, purple-team suites, OpenGrep SAST &amp; CI |
+| **[Owner's Guide](docs/nightjar-owners-guide.html)** ([PDF](docs/nightjar-owners-guide.pdf)) | Visual architecture walkthrough |
+| **[Launch Page](site/index.html) &amp; [Agent Prompt](docs/agent-install-prompt.md)** | Copyable installer commands and AI-agent-native deploy prompt |
+| **[Roadmap](docs/roadmap-v1.0.md)** | `v1.0` status and `v1.5` Capsem compatibility track ([assessment](docs/capsem-compatibility-assessment-2026-12-30.md)) |
 
-## Archive
-
-Nightjar's original Phase 1 multi-service enterprise scaffold (Kafka/Redpanda, ClickHouse, PostgreSQL, Redis, Docker Compose) is preserved intact under [`docs/archive/phase1/`](docs/archive/phase1/), on git branch `archive/phase1-enterprise-infra`, and at tag `phase1-enterprise-infra-archive`.
+Licensed under the **[Apache License 2.0](LICENSE)**.
