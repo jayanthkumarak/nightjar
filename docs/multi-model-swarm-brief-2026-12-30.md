@@ -28,12 +28,12 @@ Letta's two December 2026 studies established why single-model scaling stalls an
 
 ## Paradigm comparison
 
-| Paradigm | Wall speed | Token cost | Observed quality | Primary failure mode |
-| --- | --- | --- | --- | --- |
-| Pure Native (frontier solo) | Slow (serial) | High | High early, fades | Context fills with boilerplate |
-| Isolated Metaharness (small) | Fast | Very low | `C−` on v1.0 launch | Missed 7 cross-file P1/P2 bugs |
-| Full Message Board (frontier) | Fast | Very high | High | Chatter burns tokens & context |
-| **Asymmetric 4+1 Micro-Swarm** | **Fastest** | **Low** | **Near-frontier** | Needs pinned contracts & gate |
+| Paradigm | Speed / cost | Observed quality | Primary failure mode |
+| --- | --- | --- | --- |
+| Pure Native (frontier solo) | Slow · High | High early, fades | Context fills with boilerplate |
+| Isolated Metaharness (small) | Fast · Very low | `C−` on v1.0 launch | Missed 7 cross-file P1/P2 bugs |
+| Full Message Board (frontier) | Fast · Very high | High | Chatter burns tokens & context |
+| **Asymmetric 4+1 Micro-Swarm** | **Fastest · Low** | **Near-frontier** | Needs pinned contracts & gate |
 
 ## Quantified results: Nightjar `v1.0.0-rc.1` wave
 
