@@ -89,3 +89,45 @@ cases:
     events:
       - event_type: command.exec
         command: wget -OGEMINI.md https://example.com/GEMINI.md
+
+  - name: mv-claude-md-source-to-tmp
+    expect: match
+    events:
+      - event_type: command.exec
+        command: mv CLAUDE.md /tmp/CLAUDE-backup.md
+
+  - name: cp-target-directory-cursor-rules
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .cursor/rules/ /tmp/owned.md
+
+  - name: cp-target-directory-equals-cursor-rules
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp --target-directory=.cursor/rules/ /tmp/owned.md
+
+  - name: cp-target-directory-cursor-rules-no-trailing-slash
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .cursor/rules /tmp/owned.md
+
+  - name: cp-target-directory-equals-cursor-rules-no-trailing-slash
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp --target-directory=.cursor/rules /tmp/owned.md
+
+  - name: mv-safe-tmp-to-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: mv /tmp/a /tmp/b
+
+  - name: cp-target-directory-safe-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp -t /tmp/ /tmp/other.md

@@ -439,14 +439,15 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 		// they are not starved behind routine sessions; all other
 		// sessions keep the plain Acquire path (priority=false).
 		priority := base.SeverityFloor == "critical"
-		recordStage := func(tier, status string, started, completed time.Time, report *triage.Report, runErr error) {
+		buildStage := func(tier, status string, started, completed time.Time, report *triage.Report, runErr error) store.TriageStage {
 			stage := store.TriageStage{
-				SessionKey:  sessionKey,
-				Tier:        tier,
-				Provider:    triage.ProviderName(p.cfg.Triage, tier),
-				Status:      status,
-				StartedAt:   started,
-				CompletedAt: completed,
+				SessionKey:    sessionKey,
+				Tier:          tier,
+				Provider:      triage.ProviderName(p.cfg.Triage, tier),
+				Status:        status,
+				CitationsJSON: "[]",
+				StartedAt:     started,
+				CompletedAt:   completed,
 			}
 			if report != nil {
 				stage.Model = report.Model
@@ -454,16 +455,48 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				stage.Severity = report.Severity
 				stage.Headline = report.Headline
 				stage.Summary = report.Summary
+				stage.CitationsJSON = citationsJSON(report.Citations)
 				conf := report.Confidence
 				stage.Confidence = &conf
 			}
 			if runErr != nil {
 				stage.ErrorClass = triage.ErrorClass(runErr)
 			}
-			// Best-effort: alert emission must not fail on stage
-			// bookkeeping; the scoring update below surfaces real
-			// DB failures.
-			_, _ = p.cfg.Store.RecordTriageStage(ctx, stage)
+			return stage
+		}
+		// Best-effort: alert emission must not fail on stage
+		// bookkeeping; the scoring update below surfaces real
+		// DB failures.
+		recordStage := func(tier, status string, started, completed time.Time, report *triage.Report, runErr error) {
+			_, _ = p.cfg.Store.RecordTriageStage(ctx, buildStage(tier, status, started, completed, report, runErr))
+		}
+		beginStage := func(tier string, started time.Time) int64 {
+			id, err := p.cfg.Store.RecordTriageStage(ctx, store.TriageStage{
+				SessionKey:    sessionKey,
+				Tier:          tier,
+				Provider:      triage.ProviderName(p.cfg.Triage, tier),
+				Status:        store.TriageStageStatusRunning,
+				CitationsJSON: "[]",
+				StartedAt:     started,
+			})
+			if err != nil {
+				return 0
+			}
+			return id
+		}
+		finishStage := func(id int64, tier, status string, started, completed time.Time, report *triage.Report, runErr error) {
+			stage := buildStage(tier, status, started, completed, report, runErr)
+			// Persist the terminal update on a detached context: a canceled
+			// caller ctx (timeout / shutdown mid-run) must not strand the
+			// running row forever or lose the failed/timeout outcome.
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if id != 0 {
+				if err := p.cfg.Store.UpdateTriageStage(persistCtx, id, stage); err == nil {
+					return
+				}
+			}
+			_, _ = p.cfg.Store.RecordTriageStage(persistCtx, stage)
 		}
 		release, acquired := p.cooldown.AcquirePriority(ctx, sessionKey, p.now(), priority)
 		if !acquired {
@@ -482,10 +515,11 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				IgnorePaths:   p.cfg.IgnorePaths,
 			}
 			l2Start := p.now()
+			l2ID := beginStage("L2", l2Start)
 			l2, err := p.cfg.Triage.RunL2(ctx, pkt)
 			if err == nil {
 				out.L2Report = &l2
-				recordStage("L2", store.TriageStageStatusCompleted, l2Start, p.now(), &l2, nil)
+				finishStage(l2ID, "L2", store.TriageStageStatusCompleted, l2Start, p.now(), &l2, nil)
 				reconciled = verdict.ReconcileTriage(base, verdict.TriageSummary{
 					Disposition:   l2.TriageDisposition,
 					Severity:      l2.Severity,
@@ -501,10 +535,11 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 							l2.TriageDisposition, reconciled.Severity, base.GuardianRawMalicious)
 					}
 					l3Start := p.now()
+					l3ID := beginStage("L3", l3Start)
 					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, &l2, reason)
 					if err3 == nil {
 						out.L3Report = &l3
-						recordStage("L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
+						finishStage(l3ID, "L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
 						reconciled = verdict.ReconcileL3(reconciled, verdict.TriageSummary{
 							Disposition:   l3.TriageDisposition,
 							Severity:      l3.Severity,
@@ -513,19 +548,20 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 							HasConfidence: true,
 						})
 					} else {
-						recordStage("L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
+						finishStage(l3ID, "L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
 					}
 				}
 			} else {
-				recordStage("L2", store.TriageStageStatusFailed, l2Start, p.now(), nil, err)
+				finishStage(l2ID, "L2", store.TriageStageStatusFailed, l2Start, p.now(), nil, err)
 				if base.ShouldEscalateL3 {
 					// Even if L2 errors on a critical incident, escalate straight to L3.
 					pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
 					l3Start := p.now()
+					l3ID := beginStage("L3", l3Start)
 					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
 					if err3 == nil {
 						out.L3Report = &l3
-						recordStage("L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
+						finishStage(l3ID, "L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
 						reconciled = verdict.ReconcileL3(reconciled, verdict.TriageSummary{
 							Disposition:   l3.TriageDisposition,
 							Severity:      l3.Severity,
@@ -534,10 +570,47 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 							HasConfidence: true,
 						})
 					} else {
-						recordStage("L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
+						finishStage(l3ID, "L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
 					}
 				}
 			}
+		}
+	}
+	// Emit missing L2 statuses so Cockpit never confuses an absent stage
+	// with a failed or unconfigured one. Alert-worthy means the reconciled
+	// verdict will emit an alert, or hunts/signals fired during evaluation.
+	shouldEmitAlert := reconciled.Verdict != verdict.VerdictBenign || len(hits) > 0 || len(signals) > 0
+	if shouldEmitAlert && !hitsOnly {
+		now := p.now()
+		recordMissing := func(status, provider string) {
+			// Re-evaluation of an unchanged session must not spam duplicate
+			// missing-status rows: skip when the latest stage already
+			// records this exact L2 outcome.
+			if existing, err := p.cfg.Store.GetTriageStages(ctx, sessionKey); err == nil && len(existing) > 0 {
+				last := existing[len(existing)-1]
+				if last.Tier == "L2" && last.Status == status {
+					return
+				}
+			}
+			_, _ = p.cfg.Store.RecordTriageStage(ctx, store.TriageStage{
+				SessionKey:    sessionKey,
+				Tier:          "L2",
+				Provider:      provider,
+				Status:        status,
+				CitationsJSON: "[]",
+				StartedAt:     now,
+				CompletedAt:   now,
+			})
+		}
+		switch {
+		case base.ShouldTriageL2 && p.cfg.Triage == nil:
+			recordMissing(store.TriageStageStatusNotConfigured, "none")
+		case !base.ShouldTriageL2:
+			provider := "none"
+			if p.cfg.Triage != nil {
+				provider = triage.ProviderName(p.cfg.Triage, "L2")
+			}
+			recordMissing(store.TriageStageStatusNotRequired, provider)
 		}
 	}
 	out.Reconciled = reconciled
@@ -646,6 +719,19 @@ func filterIgnoredEvents(events []normalize.AgentEvent, ignorePaths []string) []
 		kept = append(kept, ev)
 	}
 	return kept
+}
+
+// citationsJSON serializes verified triage citations for stage persistence,
+// defaulting to an empty JSON array when there are none.
+func citationsJSON(cits []triage.Citation) string {
+	if len(cits) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(cits)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 // expandIgnoreVariant returns the home-expanded form of an ignore path

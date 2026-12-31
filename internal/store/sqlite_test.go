@@ -671,6 +671,110 @@ func TestTriageStagesRoundTripOrderingAndPrune(t *testing.T) {
 	}
 }
 
+func TestTriageStageRoundTripsCitationsJSON(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	id, err := st.RecordTriageStage(ctx, store.TriageStage{
+		SessionKey: "dev1:ses_cite", Tier: "L2", Provider: "muse", Model: "ember",
+		Status:        store.TriageStageStatusRunning,
+		CitationsJSON: "[]",
+		StartedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("RecordTriageStage running: %v", err)
+	}
+	if id == 0 {
+		t.Fatal("RecordTriageStage running returned id 0")
+	}
+	stages, err := st.GetTriageStages(ctx, "dev1:ses_cite")
+	if err != nil {
+		t.Fatalf("GetTriageStages running: %v", err)
+	}
+	if len(stages) != 1 || stages[0].Status != store.TriageStageStatusRunning || stages[0].CitationsJSON != "[]" {
+		t.Fatalf("running stage = %+v, want running with [] citations", stages)
+	}
+
+	conf := 0.82
+	cites := `[{"title":"Advisory","url":"https://example.com/a"}]`
+	if err := st.UpdateTriageStage(ctx, id, store.TriageStage{
+		SessionKey: "dev1:ses_cite", Tier: "L2", Provider: "muse", Model: "ember",
+		Status:        store.TriageStageStatusCompleted,
+		Disposition:   "true_positive",
+		Severity:      "high",
+		Confidence:    &conf,
+		Headline:      "bad thing",
+		Summary:       "confirmed",
+		CitationsJSON: cites,
+		StartedAt:     now,
+		CompletedAt:   now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpdateTriageStage: %v", err)
+	}
+	stages, err = st.GetTriageStages(ctx, "dev1:ses_cite")
+	if err != nil {
+		t.Fatalf("GetTriageStages updated: %v", err)
+	}
+	if len(stages) != 1 {
+		t.Fatalf("stages = %+v, want exactly the updated row (no duplicate)", stages)
+	}
+	got := stages[0]
+	if got.ID != id || got.Status != store.TriageStageStatusCompleted || got.Disposition != "true_positive" || got.Severity != "high" || got.CitationsJSON != cites {
+		t.Fatalf("updated stage = %+v, want completed true_positive/high with citations %s", got, cites)
+	}
+	if got.Confidence == nil || *got.Confidence != conf {
+		t.Fatalf("updated stage confidence = %v, want %v", got.Confidence, conf)
+	}
+	if err := st.UpdateTriageStage(ctx, id+999, store.TriageStage{Status: store.TriageStageStatusCompleted}); err == nil {
+		t.Fatal("UpdateTriageStage for missing id succeeded, want error")
+	}
+}
+
+func TestIsSharedDirHandlesWindowsRootsAndUserProfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("drive-root paths are exercised via Unix-cleaned forms on this platform")
+	}
+	// OpenSQLite must not re-permission (chmod 0700) a pre-existing shared
+	// directory; isSharedDir guards that chmod. A 0755 directory that stays
+	// 0755 after opening a DB inside it proves the guard fired.
+	assertNotRepermissioned := func(t *testing.T, dir, dbPath string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", dir, err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("Chmod %s: %v", dir, err)
+		}
+		st, err := store.OpenSQLite(dbPath)
+		if err != nil {
+			t.Fatalf("OpenSQLite(%q): %v", dbPath, err)
+		}
+		defer st.Close()
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", dir, err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("shared dir %q re-permissioned to %v, want 0755 preserved", dir, info.Mode().Perm())
+		}
+	}
+
+	t.Run("USERPROFILE", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "userprofile")
+		t.Setenv("USERPROFILE", dir)
+		assertNotRepermissioned(t, dir, filepath.Join(dir, "nightjar.db"))
+	})
+	t.Run("windows roots", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		assertNotRepermissioned(t, `C:\`, `C:\`+"/nightjar.db")
+		assertNotRepermissioned(t, "D:", "D:/nightjar.db")
+	})
+}
 func TestInvestigationsRoundTripOrderingAndPrune(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")

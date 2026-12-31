@@ -1,6 +1,7 @@
 package verdict
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jayanthkumarak/nightjar/internal/decider"
@@ -344,5 +345,97 @@ func TestReconcileL3LikelyBenignWithStronglyBenignGuardianClearsDisagreement(t *
 	}
 	if out.Severity != "high" {
 		t.Fatalf("severity = %q, want preserved floor high", out.Severity)
+	}
+}
+
+func TestReconcileL3DoesNotClaimBenignConsensusWhenL2Disagreed(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "high", SeverityFloor: "high", Reason: "rule hit",
+		GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign",
+		GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05,
+		GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5,
+	}
+	rec := ReconcileTriage(base, TriageSummary{Disposition: "true_positive", Severity: "high", Confidence: 0.85, HasConfidence: true})
+	if rec.L2Disposition != "true_positive" {
+		t.Fatalf("L2Disposition = %q, want true_positive", rec.L2Disposition)
+	}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.90, HasConfidence: true})
+	if strings.Contains(out.Reason, "guardian+l2+l3 benign consensus") {
+		t.Fatalf("must not claim guardian+l2+l3 benign consensus when L2 returned true_positive; reason = %q", out.Reason)
+	}
+	if !strings.Contains(out.Reason, "resolved L2 true_positive") {
+		t.Fatalf("expected honest L2 resolution note, got %q", out.Reason)
+	}
+	if out.TriageDisagreement {
+		t.Fatalf("expected disagreement cleared after strongly-benign Guardian + L3 resolution, got %+v", out)
+	}
+}
+
+func TestReconcileL3ClaimsBenignConsensusOnlyWhenAllThreeAgree(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "medium", SeverityFloor: "low", Reason: "noisy",
+		GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign",
+		GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05,
+		GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5,
+	}
+	rec := ReconcileTriage(base, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.92, HasConfidence: true})
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.95, HasConfidence: true})
+	if !strings.Contains(out.Reason, "guardian+l2+l3 benign consensus") {
+		t.Fatalf("expected guardian+l2+l3 benign consensus when all three agreed, got %q", out.Reason)
+	}
+}
+
+func TestReconcileTriageLowConfidenceBenignEscalates(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "medium", SeverityFloor: "medium",
+		GuardianScored: true, GuardianMalicious: 0.45,
+	}
+	rec := ReconcileTriage(base, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.45, HasConfidence: true})
+	if !rec.ShouldEscalateL3 {
+		t.Fatalf("low-confidence L2 likely_benign on medium alert must escalate to L3, got %+v", rec)
+	}
+	if !strings.Contains(rec.Reason, "below 70% threshold") {
+		t.Fatalf("expected confidence threshold explanation in reason, got %q", rec.Reason)
+	}
+}
+
+func TestReconcileTriageLowConfidenceTPOnHighFloorEscalates(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "high", SeverityFloor: "high",
+	}
+	rec := ReconcileTriage(base, TriageSummary{Disposition: "true_positive", Severity: "high", Confidence: 0.50, HasConfidence: true})
+	if !rec.ShouldEscalateL3 {
+		t.Fatalf("low-confidence L2 true_positive on high alert must escalate to L3, got %+v", rec)
+	}
+	if !strings.Contains(rec.Reason, "below 60% verify threshold") {
+		t.Fatalf("expected verify threshold explanation in reason, got %q", rec.Reason)
+	}
+}
+
+func TestReconcileL3LowConfidenceAppendsUncertaintyMarker(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "medium", SeverityFloor: "low", Reason: "alert",
+	}
+	rec := ReconciledDecision{Decision: base, L2Disposition: "needs_review"}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.40, HasConfidence: true})
+	if !strings.Contains(out.Reason, "L3 low-confidence 40%") {
+		t.Fatalf("expected L3 low-confidence uncertainty marker, got %q", out.Reason)
+	}
+}
+
+func TestReconcileL3LowConfidenceBenignPreservesDisagreement(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "high", SeverityFloor: "high", Reason: "floor",
+		GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign",
+		GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05,
+		GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5,
+	}
+	rec := ReconciledDecision{Decision: base, TriageDisagreement: true, DisagreementReason: "L2 hijack", L2Disposition: "likely_benign"}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.40, HasConfidence: true})
+	if !out.TriageDisagreement {
+		t.Fatalf("low-confidence L3 benign must NOT clear TriageDisagreement, got %+v", out)
+	}
+	if strings.Contains(out.Reason, "benign consensus") {
+		t.Fatalf("low-confidence L3 benign must NOT claim benign consensus, got %q", out.Reason)
 	}
 }

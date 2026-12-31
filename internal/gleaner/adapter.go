@@ -510,6 +510,12 @@ func loadTask(rootAbs, gitRoot string, bundled bool) (*gleanerTask, error) {
 			return nil, err
 		}
 	}
+	if err := rejectDuplicateKeys(data); err != nil {
+		return nil, fmt.Errorf("parse gleaner task config %s: %w", taskPath, err)
+	}
+	if err := validateTaskKeyCase(data); err != nil {
+		return nil, fmt.Errorf("parse gleaner task config %s: %w", taskPath, err)
+	}
 	var task gleanerTask
 	if err := json.Unmarshal(data, &task); err != nil {
 		return nil, fmt.Errorf("parse gleaner task config %s: invalid JSON", taskPath)
@@ -536,6 +542,75 @@ func loadTask(rootAbs, gitRoot string, bundled bool) (*gleanerTask, error) {
 		return nil, fmt.Errorf("gleaner task %s must declare output \"-\" (stdout) or omit it", taskPath)
 	}
 	return &task, nil
+}
+
+// validateTaskKeyCase rejects any non-lowercase key in the task's structural
+// blocks (root, decider, plan, plan.comparison, and each repositories[]
+// element) so case variants such as "Command", "Prepare", or "Input" fail
+// cleanly instead of being silently dropped or shadowed by encoding/json's
+// case-insensitive matching. Deeper blocks are intentionally not checked:
+// decision.questions names and plan.comparison.output JSON pointers are
+// user data, not canonical field names.
+func validateTaskKeyCase(data []byte) error {
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("invalid JSON")
+	}
+	check := func(obj map[string]any, where string) error {
+		for key := range obj {
+			if key != strings.ToLower(key) {
+				return fmt.Errorf("non-canonical key %q in %s: use lowercase %q", key, where, strings.ToLower(key))
+			}
+		}
+		return nil
+	}
+	if err := check(root, "task root"); err != nil {
+		return err
+	}
+	childObj := func(parent map[string]any, key, where string) (map[string]any, error) {
+		raw, ok := parent[key]
+		if !ok || raw == nil {
+			return nil, nil
+		}
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s must be an object", where)
+		}
+		if err := check(obj, where); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	}
+	decider, err := childObj(root, "decider", "decider")
+	if err != nil {
+		return err
+	}
+	_ = decider
+	plan, err := childObj(root, "plan", "plan")
+	if err != nil {
+		return err
+	}
+	if plan != nil {
+		if _, err := childObj(plan, "comparison", "plan.comparison"); err != nil {
+			return err
+		}
+	}
+	if raw, ok := root["repositories"]; ok && raw != nil {
+		repos, ok := raw.([]any)
+		if !ok {
+			return fmt.Errorf("repositories must be an array")
+		}
+		for i, elem := range repos {
+			obj, ok := elem.(map[string]any)
+			if !ok {
+				return fmt.Errorf("repositories[%d] must be an object", i)
+			}
+			if err := check(obj, fmt.Sprintf("repositories[%d]", i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // requireBundledTask rejects a default task that differs from the one built
@@ -906,6 +981,10 @@ type gleanerRunConfig struct {
 	apiKey    string
 	numbatBin string // explicit TuneOptions.NumbatBin ("" = resolve default)
 	rulesDir  string // cleaned rules dir for tune; "" = do not set the env var
+	// mode scopes which inherited secrets may reach the subprocess:
+	// "audit", "tune", or "tune-canary". Empty is treated as "audit"
+	// (fail closed: no git/GitHub credentials are inherited).
+	mode string
 }
 
 // resolveNumbatBin returns the explicit bin verbatim, else the numbat found
@@ -925,28 +1004,82 @@ func resolveNumbatBin(explicit string) string {
 	return p
 }
 
+// safeGitEnvVars are the only GIT_* variables inherited in tune modes:
+// identity/metadata and non-interactive prompts, never command execution
+// (GIT_SSH_COMMAND, GIT_ASKPASS) or other credential-bearing settings.
+var safeGitEnvVars = map[string]bool{
+	"GIT_AUTHOR_NAME":     true,
+	"GIT_AUTHOR_EMAIL":    true,
+	"GIT_COMMITTER_NAME":  true,
+	"GIT_COMMITTER_EMAIL": true,
+	"GIT_CONFIG_NOSYSTEM": true,
+	"GIT_TERMINAL_PROMPT": true,
+}
+
+// canaryGitHubEnvVars are the only GitHub credentials inherited in
+// tune-canary ("open-prs") mode, which must open pull requests.
+var canaryGitHubEnvVars = map[string]bool{
+	"GITHUB_TOKEN":            true,
+	"GITHUB_ENTERPRISE_TOKEN": true,
+	"GH_TOKEN":                true,
+	"GH_HOST":                 true,
+	"GH_ENTERPRISE_TOKEN":     true,
+}
+
+func isGitHubEnvVar(name string) bool {
+	return strings.HasPrefix(name, "GH_") || strings.HasPrefix(name, "GITHUB_")
+}
+
 // isAllowedEnvVar reports whether an inherited environment variable is
-// essential enough for the analyzer subprocess: identity/OS basics, locale,
-// TLS trust configuration, git/gh settings, and the task's own key env var.
-// Unrelated cloud/API secret variables are filtered out rather than leaking
-// into a third-party tool's environment.
-func isAllowedEnvVar(name, taskKey string) bool {
+// essential enough for the analyzer subprocess in the given mode ("audit",
+// "tune", or "tune-canary"): identity/OS basics, locale, TLS trust
+// configuration, mode-scoped git/gh settings, and the task's own key env
+// var. Unrelated cloud/API secret variables are filtered out rather than
+// leaking into a third-party tool's environment. Audit never inherits
+// GitHub/Git credentials or SSH_AUTH_SOCK; tune inherits only safe git
+// metadata; tune-canary additionally inherits the canary GitHub vars.
+func isAllowedEnvVar(name, taskKey, mode string) bool {
 	if name == taskKey {
 		return true
 	}
+	if strings.EqualFold(name, "PATH") {
+		return true
+	}
+	switch mode {
+	case "tune-canary":
+		if canaryGitHubEnvVars[name] {
+			return true
+		}
+		if isGitHubEnvVar(name) || name == "SSH_AUTH_SOCK" {
+			return false
+		}
+		if strings.HasPrefix(name, "GIT_") {
+			return safeGitEnvVars[name]
+		}
+	case "tune":
+		if isGitHubEnvVar(name) || name == "SSH_AUTH_SOCK" {
+			return false
+		}
+		if strings.HasPrefix(name, "GIT_") {
+			return safeGitEnvVars[name]
+		}
+	default: // "audit" and any unknown mode: fail closed.
+		if isGitHubEnvVar(name) || name == "SSH_AUTH_SOCK" || strings.HasPrefix(name, "GIT_") {
+			return false
+		}
+	}
 	switch name {
-	case "HOME", "PATH", "TMPDIR", "TEMP", "TMP",
+	case "HOME", "TMPDIR", "TEMP", "TMP",
 		"LANG", "LANGUAGE", "TZ", "USER", "LOGNAME", "SHELL", "TERM",
 		"HOSTNAME", "OS", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
 		"APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
 		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
-		"GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-		"NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+		"NODE_EXTRA_CA_CERTS",
 		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-		"SSH_AUTH_SOCK", "DISPLAY", "COLORTERM", "CLICOLOR", "FORCE_COLOR", "NO_COLOR":
+		"DISPLAY", "COLORTERM", "CLICOLOR", "FORCE_COLOR", "NO_COLOR":
 		return true
 	}
-	for _, prefix := range []string{"LC_", "GIT_", "GH_", "SSL_", "XDG_"} {
+	for _, prefix := range []string{"LC_", "SSL_", "XDG_"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
@@ -973,22 +1106,31 @@ func buildSubprocessEnv(task *gleanerTask, cfg gleanerRunConfig) []string {
 	if cfg.rulesDir != "" {
 		overrides[rulesDirEnvVar] = cfg.rulesDir
 	}
+	// Windows environment names are case-insensitive, so a parent entry
+	// spelled perplexity_api_key must still be superseded by the managed
+	// PERPLEXITY_API_KEY override rather than emitted as a duplicate.
+	overrideLower := make(map[string]bool, len(overrides))
+	for key := range overrides {
+		overrideLower[strings.ToLower(key)] = true
+	}
 
 	env := make([]string, 0, len(os.Environ())+len(overrides)+1)
 	pathIdx := -1
+	pathKey := "PATH"
 	for _, kv := range os.Environ() {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
-		if _, overridden := overrides[key]; overridden {
+		if overrideLower[strings.ToLower(key)] {
 			continue
 		}
-		if !isAllowedEnvVar(key, taskKey) {
+		if !isAllowedEnvVar(key, taskKey, cfg.mode) {
 			continue
 		}
-		if key == "PATH" {
+		if strings.EqualFold(key, "PATH") {
 			pathIdx = len(env)
+			pathKey = key
 		}
 		env = append(env, kv)
 	}
@@ -999,12 +1141,12 @@ func buildSubprocessEnv(task *gleanerTask, cfg gleanerRunConfig) []string {
 			if pathIdx >= 0 {
 				_, oldPath, _ := strings.Cut(env[pathIdx], "=")
 				if oldPath == "" {
-					env[pathIdx] = "PATH=" + dir
+					env[pathIdx] = pathKey + "=" + dir
 				} else if oldPath != dir && !strings.HasPrefix(oldPath, dir+string(filepath.ListSeparator)) {
-					env[pathIdx] = "PATH=" + dir + string(filepath.ListSeparator) + oldPath
+					env[pathIdx] = pathKey + "=" + dir + string(filepath.ListSeparator) + oldPath
 				}
 			} else {
-				env = append(env, "PATH="+dir)
+				env = append(env, pathKey+"="+dir)
 				pathIdx = len(env) - 1
 			}
 		}
@@ -1156,10 +1298,10 @@ func resumeSnapshotPath(rootAbs string) (string, error) {
 // task's retained resume snapshot, overwriting our own previous snapshot
 // by design: resume must replay the most recent submitting run's exact
 // stdin. The snapshot dir is created 0700 and chmodded 0700 when it lies
-// under our managed .nightjar prefix; the snapshot file itself is created
-// with O_CREATE, O_TRUNC and 0600, a pre-existing loose-permission file
-// is tightened to 0600 after open, and a pre-existing symlinked snapshot
-// is refused rather than followed.
+// under our managed .nightjar prefix; the snapshot is written to a 0600
+// temp file in the same directory and atomically renamed over the
+// destination, and a pre-existing symlinked snapshot is refused rather
+// than followed.
 func persistResumeSnapshot(rootAbs, exportPath string) (string, error) {
 	snapshot, err := resumeSnapshotPath(rootAbs)
 	if err != nil {
@@ -1189,20 +1331,27 @@ func persistResumeSnapshot(rootAbs, exportPath string) (string, error) {
 		return "", fmt.Errorf("open redacted export for resume snapshot: %w", err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(snapshot, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmpFile, err := os.CreateTemp(dir, ".resume-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("create resume snapshot: %w", err)
+		return "", fmt.Errorf("create resume snapshot temp: %w", err)
 	}
-	if err := out.Chmod(0o600); err != nil {
-		out.Close()
+	tmpPath := tmpFile.Name()
+	// Cleaned up on every error path; after a successful rename tmpPath
+	// no longer exists and Remove is a harmless no-op.
+	defer os.Remove(tmpPath)
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
 		return "", fmt.Errorf("chmod resume snapshot: %w", err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		tmpFile.Close()
 		return "", fmt.Errorf("write resume snapshot: %w", err)
 	}
-	if err := out.Close(); err != nil {
+	if err := tmpFile.Close(); err != nil {
 		return "", fmt.Errorf("write resume snapshot: %w", err)
+	}
+	if err := os.Rename(tmpPath, snapshot); err != nil {
+		return "", fmt.Errorf("install resume snapshot: %w", err)
 	}
 	return snapshot, nil
 }
@@ -1250,7 +1399,7 @@ func RunBatchAudit(ctx context.Context, opts BatchOptions) (Result, error) {
 	if task.Plan != nil && task.Plan.Comparison != nil {
 		return Result{}, fmt.Errorf("audit gleaner task must not enable plan.comparison")
 	}
-	cfg := gleanerRunConfig{apiKey: opts.APIKey}
+	cfg := gleanerRunConfig{apiKey: opts.APIKey, mode: "audit"}
 
 	args := []string{"--batch", rootAbs}
 	if opts.StatusOnly {
@@ -1318,19 +1467,31 @@ func RunBatchAudit(ctx context.Context, opts BatchOptions) (Result, error) {
 		return res, nil
 	}
 	ran, runErr := runGleaner(ctx, bin, args, gitRoot, exportPath, outDir, res, task, cfg)
-	// Retain a resume snapshot of the exact submitted export, whether the
-	// run succeeded or failed, before any managed-dir cleanup removes
-	// the per-run export. DryRun returned above and never reaches here.
-	snapshot, snapErr := persistResumeSnapshot(rootAbs, exportPath)
-	if snapErr == nil {
-		ran.ResumeExportPath = snapshot
+	// Retain a resume snapshot of the exact submitted export before any
+	// managed-dir cleanup removes the per-run export. DryRun returned
+	// above and never reaches here. A failed run must not clobber a
+	// valid prior snapshot: only persist when this run succeeded or no
+	// prior snapshot exists.
+	existingPath, _ := resumeSnapshotPath(rootAbs)
+	_, statErr := os.Stat(existingPath)
+	var snapshot string
+	var snapErr error
+	persisted := false
+	if runErr == nil || statErr != nil {
+		snapshot, snapErr = persistResumeSnapshot(rootAbs, exportPath)
+		if snapErr == nil {
+			persisted = true
+			ran.ResumeExportPath = snapshot
+		}
+	} else {
+		ran.ResumeExportPath = existingPath
 	}
 	if managedDir {
 		cleanupManagedAfterRun(true, outDir, exportPath, ran.OutputPath)
 	}
 	if runErr != nil {
 		runErr = wrapRetainedOutput(runErr, ran.OutputPath)
-		if snapErr == nil {
+		if persisted {
 			runErr = fmt.Errorf("%w (redacted export retained as resume snapshot at %s)", runErr, snapshot)
 		}
 		return ran, runErr
@@ -1417,7 +1578,11 @@ func RunDetectorTune(ctx context.Context, opts TuneOptions) (Result, error) {
 	if opts.DryRun {
 		return res, nil
 	}
-	cfg := gleanerRunConfig{apiKey: opts.APIKey, numbatBin: opts.NumbatBin, rulesDir: rulesDir}
+	envMode := "tune"
+	if mode == "open-prs" {
+		envMode = "tune-canary"
+	}
+	cfg := gleanerRunConfig{apiKey: opts.APIKey, numbatBin: opts.NumbatBin, rulesDir: rulesDir, mode: envMode}
 	ran, runErr := runGleaner(ctx, bin, args, gitRoot, exportPath, exportDir, res, task, cfg)
 	cleanupManagedAfterRun(true, exportDir, exportPath, ran.OutputPath)
 	return ran, wrapRetainedOutput(runErr, ran.OutputPath)

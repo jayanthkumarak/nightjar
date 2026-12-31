@@ -7,9 +7,10 @@ description: >-
   Numbat hook wiring across any supported coding agent. Shell events are
   matched on the parsed shell_commands view: a redirection whose target is
   a settings/hooks file, tee or truncate or rm targeting it, sed -i editing
-  it, cp/mv/install/rsync with it as the destination (last argument), or
-  curl/wget output to it. Merely reading it, or copying it to another path,
-  does not match.
+  it, cp/mv/install/rsync with it as the destination (last argument or
+  -t/--target-directory), mv moving it away from its protected location,
+  chmod disabling it, or curl/wget output to it. Merely reading it, or
+  copying it to another path, does not match.
 tags: [agent_settings_override]
 enforce: true
 expr: |-
@@ -48,7 +49,45 @@ expr: |-
      (
        command.name in ["cp", "mv", "install", "rsync"] &&
        command.argv.size() > 2 &&
-       canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+       (
+         canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+         || (
+           command.name == "mv" &&
+           lists.range(command.argv.size()).exists(i,
+             i > 0 &&
+             !command.argv[i].startsWith("-") &&
+             canonical_path(command.argv[i]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat($|/)|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+           )
+         )
+         || (
+           command.name in ["cp", "mv", "install"] &&
+           lists.range(command.argv.size() - 1).exists(i,
+             (
+               command.argv[i] in ["-t", "--target-directory"] &&
+               canonical_path(command.argv[i + 1]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat($|/)|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+             ) || (
+               ((command.argv[i].startsWith("--target-directory=")) || (command.argv[i].startsWith("-t") && command.argv[i].size() > 2)) &&
+               canonical_path(command.argv[i]).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat($|/)|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+             )
+           )
+         )
+       )
+     ) ||
+     (
+       command.name == "chmod" &&
+       (
+         (
+           command.argv.exists(arg, arg.matches("(^0?[0-3][0-7]{2}$|^[ugoa]*-[rwx]*[rx][rwx]*$)")) &&
+           command.argv.exists(arg,
+             canonical_path(arg).matches("(?i)(\\.claude/settings(\\.local)?\\.json|\\.codex/(config\\.toml|hooks\\.json)|\\.vscode/settings\\.json|\\.omp/(agent/settings\\.json|settings\\.json|config\\.toml)|\\.pi/agent/settings\\.json|\\.muse/(settings|config)\\.json|\\.hermes/config\\.(ya?ml|json)|\\.openclaw/(config\\.json|openclaw\\.json)|\\.numbat/|\\.gemini/settings\\.json|\\.qwen/settings\\.json|\\.aider\\.conf\\.ya?ml)")
+           )
+         ) || (
+           command.argv.exists(arg, arg.matches("^0?[46][0-7]{2}$")) &&
+           command.argv.exists(arg,
+             canonical_path(arg).matches("(?i)\\.numbat(/|$)")
+           )
+         )
+       )
      ) ||
      (
        command.name == "curl" &&

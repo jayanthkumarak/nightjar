@@ -1,8 +1,7 @@
 # Nightjar v1.0 Roadmap — Deployment, Modular Triage, and Cockpit
 
-Status: plan, 30 December 2026. Baseline `940f9ad` (includes the Gleaner/Numbat repair `12f90fe`).
-This document records verified current behavior, the target v1.0 shape, and the order to build it in.
-Nothing here is a claim that a milestone is finished until its acceptance checks pass.
+Status: **v1.0.0-rc.1 execution sync**, 30 December 2026 (initial plan baseline `940f9ad`).
+Milestones 1–5 are implemented for `v1.0.0-rc.1` (macOS + Linux GA, Windows Preview, Apache-2.0); Capsem integration is parked as a **v1.5** target.
 
 ## Principles
 
@@ -17,30 +16,27 @@ Nothing here is a claim that a milestone is finished until its acceptance checks
 5. **Deterministic floors are not negotiable.** Model output (L1/L2/L3) can raise, explain or annotate an
    alert; it can never lower a deterministic floor silently. Disagreement is shown, not averaged away.
 
-## Verified current state (30 Dec 2026)
+## Verified current state (v1.0.0-rc.1)
 
 | Area | Verified fact |
 | --- | --- |
-| Builds | darwin/arm64, darwin/amd64, linux/amd64, linux/arm64 compile. windows/amd64+arm64 **fail**: `syscall.Stat_t` (`internal/hunt/source.go:392`), then `syscall.Flock` in the single-instance lock (`cmd/nightjar/main.go`). |
-| Standalone binary | `nightjar purple` fails outside a checkout (reads `testdata/numbat/labels.yaml` and globs fixtures from `--repo`); `nightjar version`/`--version` print usage and exit 2 (no version command). |
-| Releases | No LICENSE file, no published Nightjar release, no release workflow. Two archive tags only. Install today = clone + Go 1.26 build. |
-| Triage defaults | `--triage` defaults to `muse` for `watch` (`cmd/nightjar/main.go:483`) — new installs depend on the owner's Muse Code subscription. `scan` defaults to `off`. |
-| Triage defects (verified) | Prompt scrubbers built with `NewScrubber(nil)` drop `IgnorePaths` (`internal/triage/triage.go:190,261`); Agent API L3 unconditionally enables `fetch_url` (`internal/triage/agentapi.go:68`); Cockpit checks disposition `"CLOSE"` (`internal/cockpit/server.go:1069`) while the rubric/verdict use `"suppress_fp"`; `wireTriageExecStore` is wired only in `watch` (`main.go:568`), not `scan`/`cockpit`; `CooldownGuard.AcquirePriority(..., true)` is never called with `true` outside tests; triage errors/cooldown rejections are swallowed (not persisted); L3 output is never reconciled into the verdict; confidence is dropped before reconciliation. |
-| Cockpit | Stages are stacked blocks, not one timeline. Absent vs failed vs not-configured analyst stages are indistinguishable. Web-investigation results live only in browser memory. Server accepts `escalate_l3` feedback; the UI has no button for it. |
-| Gleaner | Repaired in `12f90fe`: bundled committed tasks, stdin export, async batch `--status`/`--resume`, anchored `numbat rules test` comparison. Verified against installed binaries with a loopback mock; no live Perplexity call. |
-| Capsem | Assessment complete (`docs/capsem-compatibility-assessment-2026-12-30.md` + PDF). No Capsem code in Nightjar. Decision-gated (Section "Capsem track"). |
+| Builds & CI | All 6 targets (`darwin/linux/windows × amd64/arm64`) compile (`CGO_ENABLED=0`); CI runs Unix race tests, purple-team, govulncheck, gitleaks, cross-compile, Windows tests (pure-Go `gleaner` included; only POSIX-sh `demo` excluded), and `install.sh` / `install.ps1` smoke checks. |
+| Standalone binary | `nightjar version` / `--version` exit 0; `nightjar purple` embeds fixtures; `nightjar doctor` validates embedded custom rules outside a checkout; `nightjar init` writes `~/.nightjar/config.yaml` (`0600`, rejects plaintext API keys). |
+| Releases & License | Apache License 2.0 (`LICENSE`); `.github/workflows/release.yml` (verify → release split, SHA-pinned actions, `attestations: write`, tag-only attestation); `scripts/install.{sh,ps1}` smoke-test before swap; `site/index.html` + `docs/agent-install-prompt.md` live; `v1.0.0-rc.1` release target. |
+| Triage & Consensus | `watch`/`cockpit`/`scan` default `--triage` to `off`; per-tier `--l2-provider`/`--l3-provider` + hardened `openai-compat` HTTP runner (metadata-first L3 budgeting, nonce fencing, stateless L3 prompt, IMDS/CGNAT/NAT64 SSRF block, shared SQLite exec pool); honest `ReconcileL3` + real confidence thresholds (`0.70`/`0.60`/`0.65`). |
+| Cockpit | Vertical `<ol>` decision timeline with rail CSS, stage citations, `completed`/`failed`/`skipped_cooldown`/`not_configured`/`not_required`/`running` statuses, same-model correlation badge, persisted `disagreement_reason`, persisted web investigations, `escalate_l3` button. |
+| Gleaner | Flat upstream CLI + stdin export, mode-scoped child env, Windows `Path` handling, atomic pre-submit snapshot guard, `loadTask` duplicate/case key rejection, checkout-only requirement documented honestly; 4 Numbat v0.3.0 rules with `mv`/`-t`/`chmod -x` coverage. |
+| Capsem | **v1.5 target** — assessment complete (`docs/capsem-compatibility-assessment-2026-12-30.md` + PDF); no integration code in v1.0. |
 
 ## Milestone 1 — Cross-platform primitives (builds everywhere)
 
 Goal: `GOOS=windows/amd64`, `windows/arm64`, `linux/*`, `darwin/*` all compile and run the core loop.
 
-- [ ] File identity + single-instance lock behind build tags (unix exact, Windows approximated/documented).
-- [ ] `nightjar version` prints a real version (ldflags-injected `main.version`, `--version` alias, exit 0).
-- [ ] Standalone `purple`: embed the Numbat fixtures (`go:embed`) or report the corpus suite as unavailable
-      with a clear message — never a raw file-not-found failure. `doctor` must pass from any cwd.
-- [ ] Windows runtime parity where cheap: `.exe` managed-bin detection, `%LOCALAPPDATA%` dirs,
-      `rundll32 url.dll,FileProtocolHandler` browser open, `doctor` managed-path checks with `.exe`.
-- [ ] CI: cross-compile matrix job (6 targets) + Windows test job. Acceptance: all builds green; unix tests unchanged.
+- [x] File identity + single-instance lock behind build tags (Unix Dev/Ino + `flock`; Windows NTFS `GetFileInformationByHandle` + `LockFileEx`).
+- [x] `nightjar version` prints a real version (ldflags-injected `main.version`, `--version` alias, exit 0).
+- [x] Standalone `purple` (embedded fixtures) and standalone `doctor` (embedded 4 custom Numbat rules, works from any cwd).
+- [x] Windows Preview parity: `.exe` managed-bin detection, `%LOCALAPPDATA%` installer path, loopback-validated `rundll32 url.dll,FileProtocolHandler` browser open, `doctor` `.exe` checks, `isSharedDir` `USERPROFILE`/volume-root guard, `ShouldIgnore` drive/UNC root guard.
+- [x] CI: 6-target cross-compile matrix + Windows test job + installer smoke jobs.
 
 Out of scope: Windows ACL hardening beyond documented limits, desktop notifications on Windows/Linux
 (report as unavailable honestly instead of silent no-op).
@@ -49,53 +45,45 @@ Out of scope: Windows ACL hardening beyond documented limits, desktop notificati
 
 Goal: one command installs Nightjar user-scoped on macOS/Linux/Windows; upgrades and uninstall are safe.
 
-- [ ] Release workflow (GoReleaser or plain Go): `CGO_ENABLED=0`, 6 targets, tar.gz (zip on Windows),
-      `checksums.txt` (SHA-256). Immutable GitHub Release per tag.
-- [ ] Provenance: GitHub artifact attestation (`actions/attest-build-provenance`, `id-token: write`) bound to
-      `jayanthkumarak/nightjar`. Checksums alone only prove archive↔checksum consistency (same-origin trust);
-      attestation provides the independent publisher identity. Document both tiers honestly.
-- [ ] `install.sh` / `install.ps1`: detect OS/arch, download pinned release, verify checksum + attestation
-      when `gh` is available (warn, don't silently skip, when it is not), install to `~/.nightjar/bin`
-      ( `%LOCALAPPDATA%\Nightjar\bin` on Windows), **no sudo/UAC**, idempotent re-runs, `--uninstall`.
-- [ ] Self-update later reuses the same verification; installer re-run is the v1.0 upgrade path.
-      Rollback = previous binary retained as `.prev` + installer downgrade instruction.
-- [ ] Signing (Apple Developer ID notarization, Windows Authenticode): **owner decision** — needs paid
-      identities. Until then, document unsigned-binary friction honestly (Gatekeeper/SmartScreen).
+- [x] Release workflow (`.github/workflows/release.yml`): `verify` → `release` split, `CGO_ENABLED=0`, 6 targets, `.tar.gz`/`.zip`, `checksums.txt`, SHA-pinned actions.
+- [x] Provenance: `actions/attest-build-provenance` with `attestations: write` + `id-token: write` on tag pushes, bound to `jayanthkumarak/nightjar`.
+- [x] `scripts/install.sh` & `scripts/install.ps1`: OS/arch detection, SHA-256 + optional `gh` attestation, archive traversal guard, **smoke-test `--version` before swap** with `.prev` rollback safety, zero sudo/UAC, `--uninstall`.
+- [x] Upgrade & rollback path via installer re-run + `.prev` retention; `nightjar init` + `~/.nightjar/config.yaml`.
+- [ ] Signing (Apple Developer ID notarization, Windows Authenticode): **deferred post-RC** — unsigned-binary friction documented honestly on `site/index.html` and `docs/getting-started.md`.
 
 ## Milestone 3 — Modular L2/L3 analysts (no personal subscription)
 
 Goal: L2 and L3 are independently selectable; new installs default to `off`; no feature requires Muse Code.
 
-- [ ] Independent provider selection per tier, keeping the legacy combined triage flag as a compatibility alias that sets both. Existing explicit Muse configurations keep working; only the new-install default changes to off.
-- [ ] One generic OpenAI-compatible HTTP runner beside the existing Muse, OMP and Perplexity Agent runners. Contract: structured JSON only (reuse the strict report parser), HTTPS required off-loopback, redirects disabled, TLS 1.2+, 4 MiB body cap, private/link-local dial blocked unless allow_private is set, offline mode blocks all non-loopback dials. No vendor domain bans or hard-coded provider lists in product code.
-- [ ] Credentials by reference only: env:VAR_NAME, keychain service on macOS, or none for keyless loopback. Never raw secrets in CLI flags or config files, never a Perplexity key reused for a different endpoint, and CLI subprocesses (Muse/OMP) get a minimal env allowlist instead of the full parent environment.
-- [ ] Honest cost accounting: each usage record carries measured, estimated, local_free or unknown cost status. Unknown pricing is never recorded as zero while claiming a USD cap; when price is unknown, enforce call and token caps instead and label the UI unpriced.
-
-- [ ] Shared stage guard for all runners: persistent SQLite-backed call/token/day quotas with a critical-floor reserve, stamp-after-slot-acquire cooldowns (already landed), bounded retries (none on 4xx, one on 429/5xx when the deadline allows), and a short per-tier error cooldown so a dead endpoint cannot stall the watcher on every alert.
-- [ ] Fix verified defects before broadening providers: thread IgnorePaths (including the Text field) through every prompt/workspace path; make web_search opt-in and fetch_url off by default for the Agent API runner; fix the Cockpit CLOSE/suppress_fp label mismatch; wire the exec store in scan and cockpit as well as watch; call the priority acquire path for deterministic critical floors.
-- [ ] Escalation and handoff: L1 deterministic floors always escalate on disagreement or critical hits regardless of L2 confidence; the L3 packet carries the L1 decision, hunt hits, evidence-slice hash, L2 report and the exact disagreement reason (never L2 prose alone). L3 output is reconciled back into the verdict under the same floor rule — it may annotate or confirm, never silently lower.
-- [ ] Consensus honesty: two models are not independent proof when they share a provider, rubric or evidence slice. Render agreement, disagreement, unavailable, not-configured, cooled-down and not-required as distinct stored states with provider, model, confidence and timestamps. Correlated agreement is reported as correlated.
+- [x] Independent provider selection per tier (`--l2-provider`/`--l3-provider`, `--triage` compatibility alias; default `off` across `watch`/`cockpit`/`scan`).
+- [x] Generic OpenAI-compatible HTTP runner (`internal/triage/http_openai.go`): strict JSON parser, HTTPS off-loopback, redirects disabled (including custom `Client`), TLS 1.2+, 4 MiB body cap, IMDS always blocked + CGNAT/NAT64/private dial guard, metadata-first L3 budgeting + `[TRUNCATED]`, nonce-fenced inline case contents, stateless L3 prompt, offline mode.
+- [x] Credentials by reference only (`triage_api_key_env` in `config.yaml`, Keychain on macOS, none for loopback; plaintext `api_key:` rejected). *(Residual: Muse/OMP subprocess env narrowing deferred post-RC.)*
+- [ ] Per-record `CostStatus` persistence (`measured|estimated|local_free|unknown`): deferred post-RC; current HTTP runner enforces shared call caps (`200/day`, `180` non-critical reserve) without claiming fake `$0` USD caps.
+- [x] Shared SQLite daily exec pool + in-flight concurrency caps across Muse and HTTP runners (`SetExecStore`, `dailyCapLimit`); *(bounded 429/5xx retry + 3-strike error backoff deferred post-RC).*
+- [x] Verified triage defect fixes landed (`IgnorePaths` prompts/workspaces, Agent API tools default-off, `suppress_fp` label, `wireTriageExecStore` in scan/cockpit, critical priority cooldown acquire).
+- [x] Escalation, handoff & confidence thresholds: `ReconcileTriage`/`ReconcileL3` preserve floors, escalate low-confidence L2 benign (`<70%`) and high/critical TP (`<60%`), mark low-confidence L3 (`<65%`), and never fabricate `"guardian+l2+l3 benign consensus"` when L2 disagreed.
+- [x] Consensus honesty: `completed`/`failed`/`skipped_cooldown`/`not_configured`/`not_required`/`running` stages stored & rendered; same-model L2/L3 correlation flagged on Consensus node.
 
 ## Milestone 4 — Cockpit investigation timeline
 
 Goal: the alert inspector reads as one chronological, evidence-grounded story.
 
-- [ ] Vertical timeline per alert: Detected (L1) -> L2 analyst -> L3 analyst -> Consensus -> Human disposition. Each analyst stage shows tier, provider, model, status, disposition, severity, confidence, headline, citations and error class when present.
-- [ ] Persist every stage attempt (completed, failed, skipped_cooldown, not_required, not_configured, running) as additive store records; re-running L3 appends instead of overwriting prior attempts. Legacy alerts render unknown_legacy honestly.
-- [ ] Disagreement banner derives from the stored disagreement reason, not hard-coded text. Feedback history gains timestamps and actor; wire the existing escalate_l3 server action into the UI.
-- [ ] Persist web-investigation results server-side so they survive refresh. Keep loopback + Host/Origin/CSRF protections; any future privileged Capsem control needs an authenticated operator channel first (see Capsem track).
-- [ ] Accessibility: keyboard order follows the timeline, statuses are text (not color-only), reduced-motion respected, focus rings retained.
+- [x] Vertical timeline per alert with rail CSS, status markers, tier/provider/model/status/disposition/severity/confidence/headline/citations/error class.
+- [x] Every stage attempt (`completed`, `failed`, `skipped_cooldown`, `not_required`, `not_configured`, `running`) persisted in `triage_stages` with additive citations; legacy alerts retain prior dossier + notice.
+- [x] Deduplicated disagreement display driven by persisted `disagreement_reason` on the Consensus node; feedback timestamps + `escalate_l3` button wired.
+- [x] Web investigations persisted server-side (`investigations` table + `GET /api/alerts/{id}/investigations`); loopback Host/Origin/CSRF preserved.
+- [x] Accessibility: semantic `<ol>`, text status chips, focus rings, `prefers-reduced-motion`.
 
 ## Milestone 5 — Website and agent-native install prompt
 
 Goal: a visitor can install Nightjar two ways — the verified installer, or by handing a scoped prompt to their own AI agent.
 
-- [ ] Static site (owner decision: host/domain) with: what Nightjar is, per-OS install commands, verification instructions, and a copyable agent prompt.
-- [ ] The prompt must: detect OS/arch first; present a plan and ask consent before hooks, services, shell edits, keys or auto-update; never use sudo/UAC silently; never ask the user to paste secrets into chat (keys are set locally via env or nightjar auth); verify release checksum and attestation when available and stop on mismatch; run doctor + purple + demo as acceptance; print rollback/uninstall steps.
-- [ ] The prompt pins repo (jayanthkumarak/nightjar) and a release tag, and instructs the agent to fetch release metadata live rather than trusting embedded hashes. No blind curl-pipe-shell: download to a temp file, verify, then execute.
-- [ ] Publish signing/attestation limits honestly on the site: checksum-only installs are same-origin trust; attested installs bind publisher identity (owner/repo + workflow). Unsigned-binary OS friction is documented, not hidden.
+- [x] Zero-CDN static landing page (`site/index.html`) with macOS/Linux GA + Windows Preview install tabs, verification notes, and 1-click copyable agent prompt.
+- [x] Canonical AI-agent-native deploy prompt (`docs/agent-install-prompt.md`) with OS detection, consent gates, checksum/attestation stop-gate, zero secrets in chat, `doctor`+`purple`+`demo` verification, rollback/uninstall.
+- [x] Pinned to `jayanthkumarak/nightjar` + `v1.0.0-rc.1`; downloads installer to temp file (no blind `curl | sh`).
+- [x] Honest signing/attestation limits & unsigned-binary caveats published on `site/index.html` and `docs/getting-started.md`.
 
-## Capsem track (decision-gated, after the assessment)
+## Capsem track — v1.5 target (decision-gated, after v1.0)
 
 - [ ] Read-only proof first (disposable VM, no active-VM changes): inventory, timeline + audit history, security matches; measure gaps, duplicates, latency; resolve the zero classified model/tool-call question on the observed VM.
 - [ ] Only after proof + Cockpit control authentication: pending-ask review (deny only, generation/deadline-bound) and explicit VM stop with temporary-VM deletion warnings. Completed audit events are never labeled blocked.

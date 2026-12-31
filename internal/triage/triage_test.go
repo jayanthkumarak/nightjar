@@ -579,3 +579,55 @@ func TestMuseAcquireExecRefreshesExternalStoreCount(t *testing.T) {
 		t.Fatalf("critical acquireExec at cap err = %v, want ErrTriageUnavailable", err)
 	}
 }
+
+func TestBuildL3InlinePromptWithNonceNeutralAndInline(t *testing.T) {
+	pkt := Packet{
+		SessionKey: "ses_inline_l3",
+		Agent:      "claude-code",
+		Decision: verdict.Decision{
+			Severity:      "low",
+			SeverityFloor: "low",
+			Reason:        "inline L3 prompt test",
+		},
+	}
+	files := []string{"case-brief.json", "guardian-signals.json", "timeline.jsonl"}
+
+	prompt, nonceOut, err := BuildL3InlinePromptWithNonce(pkt, nil, "", files, "")
+	if err != nil {
+		t.Fatalf("BuildL3InlinePromptWithNonce: %v", err)
+	}
+	if nonceOut == "" {
+		t.Fatal("BuildL3InlinePromptWithNonce with empty nonce: nonceOut is empty, want generated nonce")
+	}
+	if !strings.Contains(prompt, "Nightjar L3 forensic triage analyst") {
+		t.Fatalf("inline prompt missing neutral analyst identity; got: %.300s", prompt)
+	}
+	if strings.Contains(prompt, "Muse Wonder") {
+		t.Fatalf("inline prompt must not name Muse Wonder; got: %.300s", prompt)
+	}
+	if strings.Contains(prompt, "read-only file inspection tools") {
+		t.Fatalf("inline prompt must not instruct file inspection; got: %.300s", prompt)
+	}
+	if !strings.Contains(prompt, "\u003cforensic_data nonce=\""+nonceOut+"\">") {
+		t.Fatalf("inline prompt missing forensic_data fence with generated nonce %q; got: %.500s", nonceOut, prompt)
+	}
+	for _, name := range files {
+		if !strings.Contains(prompt, name) {
+			t.Fatalf("inline prompt missing case file %q; got: %.500s", name, prompt)
+		}
+	}
+
+	prompt2, nonce2, err := BuildL3InlinePromptWithNonce(pkt, nil, "esc", files, "fixednonce123")
+	if err != nil {
+		t.Fatalf("BuildL3InlinePromptWithNonce (supplied nonce): %v", err)
+	}
+	if nonce2 != "fixednonce123" {
+		t.Fatalf("supplied nonce preserved = %q, want fixednonce123", nonce2)
+	}
+	if !strings.Contains(prompt2, "fixednonce123") {
+		t.Fatalf("inline prompt with supplied nonce missing nonce; got: %.500s", prompt2)
+	}
+	if !strings.Contains(prompt2, "provided inline") {
+		t.Fatalf("inline prompt missing inline-evidence instruction; got: %.500s", prompt2)
+	}
+}

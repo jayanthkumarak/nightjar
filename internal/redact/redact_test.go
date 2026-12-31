@@ -206,3 +206,33 @@ func TestScrubberTextURLSafeBase64(t *testing.T) {
 		t.Fatalf("expected [B64]/[REDACTED: alias for URL-safe base64 secret, got %q", out)
 	}
 }
+
+func TestShouldIgnoreRejectsWindowsDriveAndUNCRoots(t *testing.T) {
+	for _, ig := range []string{`C:\`, "C:/", "C:", `\`, "/", `\\`, "//", ".", ""} {
+		if !isDegenerateIgnore(ig) {
+			t.Fatalf("isDegenerateIgnore(%q) = false, want true", ig)
+		}
+		s := NewScrubber([]string{ig})
+		if s.ShouldIgnore(`C:/Users/alice/work/main.go`) {
+			t.Fatalf("ignore %q must not match a normal file under a drive root", ig)
+		}
+		if s.ShouldIgnore(`C:\Users\alice\work\main.go`) {
+			t.Fatalf("ignore %q must not match a backslash path under a drive root", ig)
+		}
+	}
+	for _, ig := range []string{"/vault", `C:\vault`, "C:/vault"} {
+		if isDegenerateIgnore(ig) {
+			t.Fatalf("isDegenerateIgnore(%q) = true, want false", ig)
+		}
+	}
+}
+
+func TestShouldIgnoreMatchesBackslashCandidatesOnUnix(t *testing.T) {
+	s := NewScrubber([]string{"/vault"})
+	if !s.ShouldIgnore(`C:\vault\secret.txt`) {
+		t.Fatal("ignore /vault must match backslash candidate C:\\vault\\secret.txt")
+	}
+	if s.ShouldIgnore(`C:\Users\alice\work\main.go`) {
+		t.Fatal("ignore /vault must not match an unrelated backslash candidate")
+	}
+}

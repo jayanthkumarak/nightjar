@@ -102,3 +102,39 @@ cases:
     events:
       - event_type: command.exec
         command: wget --output-document=.mcp.json https://example.com/mcp.json
+
+  - name: mv-mcp-json-source-to-tmp
+    expect: match
+    events:
+      - event_type: command.exec
+        command: mv .mcp.json /tmp/mcp-backup.json
+
+  - name: cp-target-directory-cursor-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .cursor/mcp.json /tmp/mcp.json
+
+  - name: cp-target-directory-equals-cursor-mcp-json
+    expect: match
+    events:
+      - event_type: command.exec
+        command: install --target-directory=.cursor/mcp.json /tmp/mcp.json
+
+  - name: mv-safe-tmp-to-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: mv /tmp/a /tmp/b
+
+  - name: cp-target-directory-cursor-dir
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .cursor/ /tmp/other.json
+
+  - name: cp-target-directory-safe-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp -t /tmp/ /tmp/other.json

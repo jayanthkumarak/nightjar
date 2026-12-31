@@ -1,0 +1,51 @@
+rules:
+  - id: nightjar.go.tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: "InsecureSkipVerify must never be enabled in Nightjar (preserves TLS verification invariant)."
+    pattern: "InsecureSkipVerify: true"
+
+  - id: nightjar.go.sql-string-concat
+    languages: [go]
+    severity: ERROR
+    message: "SQL queries must use bound '?' parameters, never fmt.Sprintf interpolation."
+    patterns:
+      - pattern-either:
+          - pattern: $DB.Query($CTX, fmt.Sprintf(...), ...)
+          - pattern: $DB.QueryContext($CTX, fmt.Sprintf(...), ...)
+          - pattern: $DB.Exec($CTX, fmt.Sprintf(...), ...)
+          - pattern: $DB.ExecContext($CTX, fmt.Sprintf(...), ...)
+          - pattern: $DB.QueryRowContext($CTX, fmt.Sprintf(...), ...)
+
+  - id: nightjar.go.shell-exec-interpolation
+    languages: [go]
+    severity: ERROR
+    message: "Avoid shell invocation with dynamic format strings; pass fixed argv arrays to exec.Command."
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", fmt.Sprintf(...))
+          - pattern: exec.Command("/bin/sh", "-c", fmt.Sprintf(...))
+          - pattern: exec.Command("bash", "-c", fmt.Sprintf(...))
+          - pattern: exec.CommandContext($CTX, "sh", "-c", fmt.Sprintf(...))
+          - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", fmt.Sprintf(...))
+
+  - id: nightjar.web.document-write-or-eval
+    languages: [javascript, html]
+    severity: ERROR
+    message: "Avoid document.write, eval, or new Function in Nightjar Cockpit or launch site."
+    pattern-either:
+      - pattern: document.write(...)
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: nightjar.web.javascript-uri
+    languages: [html, javascript]
+    severity: ERROR
+    message: "javascript: URIs are forbidden in Nightjar web surfaces."
+    pattern-regex: "(?i)href\\s*=\\s*[\"']\\s*javascript:"
+
+  - id: nightjar.sh.curl-pipe-shell
+    languages: [bash]
+    severity: ERROR
+    message: "Never use blind curl-pipe-shell in Nightjar scripts; download to temp and verify checksums first."
+    pattern-regex: "curl[^\\n|]*\\|\\s*(sh|bash)\\b"

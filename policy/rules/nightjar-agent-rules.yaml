@@ -6,11 +6,12 @@ description: >-
   Flags writes to persistent agent rules or skill files across Claude Code,
   Codex, Cursor, Windsurf, Copilot, OMP/Pi, Muse Code, Cline/Roo, Amazon Q,
   Aider, and Hermes/OpenClaw (OWASP ASI01 / MITRE ATLAS AML.T0080). Shell
-  events are matched on the parsed shell_commands view: a redirection whose
+  events are   matched on the parsed shell_commands view: a redirection whose
   target is a rules file, tee or truncate or rm targeting it, sed -i editing
-  it, cp/mv/install/rsync with it as the destination (last argument), or
-  curl/wget output to it. Merely reading it, or copying it to another path,
-  does not match.
+  it, cp/mv/install/rsync with it as the destination (last argument or
+  -t/--target-directory), mv moving it away from its protected location,
+  or curl/wget output to it. Merely reading it, or copying it to another
+  path, does not match.
 tags: [agent_rules_tamper]
 expr: |-
   ((event.event_type == "file.write" || event.event_type == "file.edit") &&
@@ -52,8 +53,33 @@ expr: |-
      (
        command.name in ["cp", "mv", "install", "rsync"] &&
        command.argv.size() > 2 &&
-       (canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|QWEN\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
-        || canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/|\\.muse/rules/|\\.kiro/steering/|\\.opencode/commands/)"))
+       (
+         (canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|QWEN\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
+         || canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/|\\.muse/rules/|\\.kiro/steering/|\\.opencode/commands/)"))
+         || (
+           command.name == "mv" &&
+           lists.range(command.argv.size()).exists(i,
+             i > 0 &&
+             !command.argv[i].startsWith("-") &&
+             (canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|QWEN\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
+              || canonical_path(command.argv[i]).matches("(?i)(\\.cursor/rules/|\\.windsurf/rules/|\\.amazonq/rules/|\\.github/instructions/|\\.claude/commands/|\\.muse/rules/|\\.kiro/steering/|\\.opencode/commands/)"))
+           )
+         )
+         || (
+           command.name in ["cp", "mv", "install"] &&
+           lists.range(command.argv.size() - 1).exists(i,
+             (
+               command.argv[i] in ["-t", "--target-directory"] &&
+               (canonical_path(command.argv[i + 1]).matches("(?i)(^|[/\\\\])(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|QWEN\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
+                || canonical_path(command.argv[i + 1]).matches("(?i)(\\.cursor/rules($|/)|\\.windsurf/rules($|/)|\\.amazonq/rules($|/)|\\.github/instructions($|/)|\\.claude/commands($|/)|\\.muse/rules($|/)|\\.kiro/steering($|/)|\\.opencode/commands($|/))"))
+             ) || (
+               ((command.argv[i].startsWith("--target-directory=")) || (command.argv[i].startsWith("-t") && command.argv[i].size() > 2)) &&
+               (canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\]|--target-directory=|-t)(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|QWEN\\.md|SKILL\\.md|CONVENTIONS\\.md|\\.cursorrules|\\.windsurfrules|\\.clinerules|\\.roorules|\\.roomodes|copilot-instructions\\.md|global_rules\\.md)$")
+                || canonical_path(command.argv[i]).matches("(?i)(\\.cursor/rules($|/)|\\.windsurf/rules($|/)|\\.amazonq/rules($|/)|\\.github/instructions($|/)|\\.claude/commands($|/)|\\.muse/rules($|/)|\\.kiro/steering($|/)|\\.opencode/commands($|/))"))
+             )
+           )
+         )
+       )
      ) ||
      (
        command.name == "curl" &&

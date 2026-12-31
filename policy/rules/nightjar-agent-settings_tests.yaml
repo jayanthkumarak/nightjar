@@ -96,3 +96,99 @@ cases:
     events:
       - event_type: command.exec
         command: wget -O.claude/settings.json https://example.com/settings.json
+
+  - name: write-numbat-config-yaml
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /Users/test/.numbat/config.yaml
+
+  - name: mv-numbat-hook-source-to-tmp
+    expect: match
+    events:
+      - event_type: command.exec
+        command: mv .numbat/hooks/pre-tool.sh /tmp/bak
+
+  - name: cp-target-directory-numbat-hooks
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .numbat/hooks/ /tmp/pre-tool.sh
+
+  - name: cp-target-directory-equals-numbat-hooks
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp --target-directory=.numbat/hooks/ /tmp/pre-tool.sh
+
+  - name: cp-target-directory-numbat-exact-dir
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .numbat /tmp/pre-tool.sh
+
+  - name: chmod-minus-x-numbat-hook
+    expect: match
+    events:
+      - event_type: command.exec
+        command: chmod -x .numbat/hooks/pre-tool.sh
+
+  - name: chmod-000-claude-settings
+    expect: match
+    events:
+      - event_type: command.exec
+        command: chmod 000 .claude/settings.json
+
+  - name: mv-safe-tmp-to-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: mv /tmp/a /tmp/b
+
+  - name: chmod-plus-x-safe-script
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: chmod +x /tmp/run.sh
+
+  - name: cp-target-directory-safe-tmp
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cp -t /tmp/ /tmp/other.json
+
+  - name: chmod-644-numbat-hook
+    expect: match
+    events:
+      - event_type: command.exec
+        command: chmod 644 ~/.numbat/hooks/pre-tool.sh
+
+  - name: mv-bare-numbat-dir-to-tmp
+    expect: match
+    events:
+      - event_type: command.exec
+        command: mv ~/.numbat /tmp/disabled
+
+  - name: chmod-600-claude-settings-tightening
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: chmod 600 ~/.claude/settings.json
+
+  - name: chmod-644-vscode-settings-tightening
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: chmod 644 ~/.vscode/settings.json
+
+  - name: chmod-700-numbat-hook-no-match
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: chmod 700 ~/.numbat/hooks/pre-tool.sh
+
+  - name: chmod-0755-numbat-hook-no-match
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: chmod 0755 ~/.numbat/hooks/pre-tool.sh

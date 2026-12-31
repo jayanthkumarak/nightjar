@@ -92,31 +92,64 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      # gleaner excluded (sh fixtures), demo excluded (shell-script fakes) until ported.
-      - name: Tests on Windows (all packages except gleaner/demo)
+      # demo excluded (POSIX shell-script fakes) until ported; gleaner tests
+      # skip their POSIX-sh cases on Windows via runtime.GOOS checks.
+      - name: Tests on Windows (all packages except demo)
         shell: pwsh
-        run: go test $(go list ./... | Where-Object { $_ -notmatch '/internal/gleaner$' -and $_ -notmatch '/internal/demo$' }) -count=1
-      - name: Smoke install.ps1 help and bad version (no download)
+        run: go test $(go list ./... | Where-Object { $_ -notmatch '/internal/demo$' }) -count=1
+      # install.ps1 downloads only from https://github.com via
+      # Invoke-WebRequest (no curl shim / URL override), so this smoke stays
+      # honest without weakening the production installer: -Help, strict
+      # -Version rejection, a clean 404 failure for a nonexistent release,
+      # and -Uninstall preserving the sentinel database.
+      - name: Smoke install.ps1 help, bad versions, and uninstall
         shell: pwsh
         run: |
           & .\scripts\install.ps1 -Help
-          $exitCode = 0
-          try {
-              pwsh -NoProfile -NonInteractive -File .\scripts\install.ps1 -Version "bad/tag"
-              $exitCode = $LASTEXITCODE
-          } catch {
-              $exitCode = 1
-              Write-Host "install.ps1 bad version failed as expected: $($_.Exception.Message)"
-          }
-          if ($exitCode -eq 0) {
-              throw "install.ps1 -Version 'bad/tag' unexpectedly succeeded; expected failure"
-          }
           $installedBin = Join-Path $env:LOCALAPPDATA 'Nightjar\bin\nightjar.exe'
-          if (Test-Path -LiteralPath $installedBin) {
-              throw "install.ps1 -Version 'bad/tag' unexpectedly installed: $installedBin"
+          # Strict -Version validation must reject traversal shapes before
+          # any download or install.
+          $badOut = pwsh -NoProfile -NonInteractive -File .\scripts\install.ps1 -Version "../bad" 2>&1
+          $badCode = $LASTEXITCODE
+          Write-Host ($badOut -join "`n")
+          if ($badCode -eq 0) {
+              throw "install.ps1 -Version '../bad' unexpectedly succeeded; expected failure"
           }
-          Write-Host "install.ps1 smoke passed: -Help ok, bad version rejected (exit $exitCode) without installing."
-          exit 0
+          if (Test-Path -LiteralPath $installedBin) {
+              throw "install.ps1 -Version '../bad' unexpectedly installed: $installedBin"
+          }
+          $LASTEXITCODE = 0
+          # A nonexistent release must fail cleanly (404) without installing.
+          $nfOut = pwsh -NoProfile -NonInteractive -File .\scripts\install.ps1 -Version "v9.9.9-nonexistent" 2>&1
+          $nfCode = $LASTEXITCODE
+          Write-Host ($nfOut -join "`n")
+          if ($nfCode -eq 0) {
+              throw "install.ps1 -Version 'v9.9.9-nonexistent' unexpectedly succeeded; expected 404 failure"
+          }
+          if (Test-Path -LiteralPath $installedBin) {
+              throw "install.ps1 -Version 'v9.9.9-nonexistent' unexpectedly installed: $installedBin"
+          }
+          $LASTEXITCODE = 0
+          # -Uninstall removes only the binary; the sentinel DB survives.
+          $binDir = Split-Path -Parent $installedBin
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+          Set-Content -LiteralPath $installedBin -Value 'sentinel-exe' -NoNewline
+          $dbDir = Join-Path $HOME '.nightjar'
+          New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+          $dbPath = Join-Path $dbDir 'nightjar.db'
+          Set-Content -LiteralPath $dbPath -Value 'sentinel-keep-me' -NoNewline
+          pwsh -NoProfile -NonInteractive -File .\scripts\install.ps1 -Uninstall
+          if ($LASTEXITCODE -ne 0) {
+              throw "install.ps1 -Uninstall failed with exit $LASTEXITCODE"
+          }
+          if (Test-Path -LiteralPath $installedBin) {
+              throw "install.ps1 -Uninstall did not remove: $installedBin"
+          }
+          if ((Get-Content -LiteralPath $dbPath -Raw) -ne 'sentinel-keep-me') {
+              throw "install.ps1 -Uninstall did not preserve sentinel DB: $dbPath"
+          }
+          $LASTEXITCODE = 0
+          Write-Host "install.ps1 smoke passed: -Help ok, bad + nonexistent versions rejected without installing, -Uninstall preserved sentinel DB."
 
   installer-smoke:
     name: installer-smoke
@@ -153,6 +186,9 @@ jobs:
               printf '%s\n' 'args=()'
               printf '%s\n' 'for a in "$@"; do'
               printf '%s\n' '    case "$a" in'
+              printf '%s\n' '        --proto|--proto=*|--tlsv1.2|=https)'
+              printf '%s\n' '            continue'
+              printf '%s\n' '            ;;'
               printf '%s\n' '        https://github.com/jayanthkumarak/nightjar/releases/download/v0.0.0-test/*)'
               printf '%s\n' '            a="http://127.0.0.1:18080/${a#https://github.com/jayanthkumarak/nightjar/releases/download/v0.0.0-test/}"'
               printf '%s\n' '            ;;'
@@ -193,6 +229,28 @@ jobs:
           cat "${SMOKE_TMP}/tamper.log"
           test ! -e "${HOME}/.nightjar/bin/nightjar"
           cp "${SMOKE_TMP}/checksums.good" dist/checksums.txt
+          # (b2) Corrupt-binary smoke-before-swap: the archive checksum is
+          # valid but the staged binary fails --version, so install.sh must
+          # abort non-zero and leave the existing good binary untouched.
+          sh scripts/install.sh --version v0.0.0-test
+          test -x "${HOME}/.nightjar/bin/nightjar"
+          "${HOME}/.nightjar/bin/nightjar" --version > /dev/null
+          cp "dist/${ASSET}" "${SMOKE_TMP}/asset.good"
+          mkdir -p "${SMOKE_TMP}/badstage"
+          printf '#!/bin/sh\nexit 1\n' > "${SMOKE_TMP}/badstage/nightjar"
+          chmod +x "${SMOKE_TMP}/badstage/nightjar"
+          tar -czf "dist/${ASSET}" -C "${SMOKE_TMP}/badstage" nightjar
+          (cd dist && sha256sum "${ASSET}" > checksums.txt)
+          if sh scripts/install.sh --version v0.0.0-test > "${SMOKE_TMP}/corrupt.log" 2>&1; then
+              cat "${SMOKE_TMP}/corrupt.log"
+              echo "::error::install.sh unexpectedly succeeded with a corrupt (failing --version) binary"
+              exit 1
+          fi
+          cat "${SMOKE_TMP}/corrupt.log"
+          test -x "${HOME}/.nightjar/bin/nightjar"
+          "${HOME}/.nightjar/bin/nightjar" --version > /dev/null
+          cp "${SMOKE_TMP}/asset.good" "dist/${ASSET}"
+          cp "${SMOKE_TMP}/checksums.good" dist/checksums.txt
           # (c) Reinstall, then re-run install: previous binary kept as .prev.
           sh scripts/install.sh --version v0.0.0-test
           sh scripts/install.sh --version v0.0.0-test
@@ -205,3 +263,22 @@ jobs:
           test ! -e "${HOME}/.nightjar/bin/nightjar.prev"
           test "$(cat "${HOME}/.nightjar/nightjar.db")" = "sentinel-keep-me"
           echo "installer-smoke: all install.sh cases passed"
+
+  sast-opengrep:
+    name: sast-opengrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned OpenGrep v2.2.0 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="${RUNNER_TEMP}/opengrep"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/opengrep/opengrep/releases/download/v2.2.0/opengrep_linux_x86" \
+            -o "${BIN}"
+          printf '%s  %s\n' "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74" "${BIN}" | sha256sum -c -
+          chmod +x "${BIN}"
+          "${BIN}" --version
+          "${BIN}" scan --config .opengrep/nightjar.yaml --error cmd internal policy scripts site

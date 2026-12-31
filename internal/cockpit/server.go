@@ -581,6 +581,9 @@ type EnrichedAlert struct {
 	Feedback       []store.AlertFeedback `json:"feedback,omitempty"`
 	LatestFeedback string                `json:"latest_feedback,omitempty"`
 	TriageStages   []store.TriageStage   `json:"triage_stages"`
+	// SameModelCorrelation is true when the latest completed L2 and L3
+	// stages ran on the same model (any provider wrapper; not independent).
+	SameModelCorrelation bool `json:"same_model_correlation,omitempty"`
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -790,6 +793,26 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	if a.SessionKey != "" {
 		if stages, err := s.cfg.Store.GetTriageStages(ctx, a.SessionKey); err == nil {
 			ea.TriageStages = stages
+			var l2Stage, l3Stage *store.TriageStage
+			for i := range ea.TriageStages {
+				st := &ea.TriageStages[i]
+				if st.Status != store.TriageStageStatusCompleted {
+					continue
+				}
+				switch {
+				case strings.EqualFold(st.Tier, "L2"):
+					l2Stage = st
+				case strings.EqualFold(st.Tier, "L3"):
+					l3Stage = st
+				}
+			}
+			// Same underlying model across L2/L3 is correlated even when
+			// two different provider runners wrap it (e.g. omp vs muse
+			// both calling muse-ember-1.1): not independent verification.
+			if l2Stage != nil && l3Stage != nil &&
+				l2Stage.Model != "" && strings.EqualFold(l2Stage.Model, l3Stage.Model) {
+				ea.SameModelCorrelation = true
+			}
 		}
 	}
 	return ea
@@ -1570,17 +1593,19 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		WebIntel:      webIntel,
 		IgnorePaths:   ign,
 	}
+	var l3StageID int64
 	recordStage := func(status string, started time.Time, report *triage.Report, runErr error) {
 		if rec.SessionKey == "" {
 			return
 		}
 		stage := store.TriageStage{
-			SessionKey:  rec.SessionKey,
-			Tier:        "L3",
-			Provider:    triage.ProviderName(s.cfg.Triage, "L3"),
-			Status:      status,
-			StartedAt:   started,
-			CompletedAt: s.now(),
+			SessionKey:    rec.SessionKey,
+			Tier:          "L3",
+			Provider:      triage.ProviderName(s.cfg.Triage, "L3"),
+			Status:        status,
+			CitationsJSON: "[]",
+			StartedAt:     started,
+			CompletedAt:   s.now(),
 		}
 		if report != nil {
 			stage.Model = report.Model
@@ -1588,15 +1613,38 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 			stage.Severity = report.Severity
 			stage.Headline = report.Headline
 			stage.Summary = report.Summary
+			stage.CitationsJSON = citationsJSON(report.Citations)
 			conf := report.Confidence
 			stage.Confidence = &conf
 		}
 		if runErr != nil {
 			stage.ErrorClass = triage.ErrorClass(runErr)
 		}
-		_, _ = s.cfg.Store.RecordTriageStage(ctx, stage)
+		// Persist the terminal update on a detached context: closing the
+		// browser tab (canceled request ctx) mid-L3 must not strand the
+		// running row or lose the failed/timeout outcome.
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if l3StageID != 0 {
+			if err := s.cfg.Store.UpdateTriageStage(persistCtx, l3StageID, stage); err == nil {
+				return
+			}
+		}
+		_, _ = s.cfg.Store.RecordTriageStage(persistCtx, stage)
 	}
 	l3Start := s.now()
+	if rec.SessionKey != "" {
+		if id, err := s.cfg.Store.RecordTriageStage(ctx, store.TriageStage{
+			SessionKey:    rec.SessionKey,
+			Tier:          "L3",
+			Provider:      triage.ProviderName(s.cfg.Triage, "L3"),
+			Status:        store.TriageStageStatusRunning,
+			CitationsJSON: "[]",
+			StartedAt:     l3Start,
+		}); err == nil {
+			l3StageID = id
+		}
+	}
 	l3, err := s.cfg.Triage.RunL3(ctx, pkt, l2Ptr, "On-demand deep forensic case investigation requested by owner in Cockpit")
 	if err != nil {
 		recordStage(store.TriageStageStatusFailed, l3Start, nil, err)
@@ -1611,10 +1659,15 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 	// stored DeciderJSON so ReconcileL3's GuardianStronglyBenign and
 	// high-confidence branches match the engine path. ReconcileL3 then keeps
 	// severity at or above the floor exactly as the engine does.
+	l2Disp := ""
+	if l2Ptr != nil {
+		l2Disp = strings.ToLower(strings.TrimSpace(l2Ptr.TriageDisposition))
+	}
 	reconciled := verdict.ReconciledDecision{
 		Decision:           base,
 		TriageDisagreement: rec.TriageDisagreement,
 		DisagreementReason: rec.DisagreementReason,
+		L2Disposition:      l2Disp,
 	}
 	if rec.Verdict != "" {
 		reconciled.Verdict = rec.Verdict
@@ -1670,6 +1723,19 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		"l3":       l3,
 		"alert":    enriched,
 	})
+}
+
+// citationsJSON serializes verified triage citations for stage persistence,
+// defaulting to an empty JSON array when there are none.
+func citationsJSON(cits []triage.Citation) string {
+	if len(cits) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(cits)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 // replaceIgnoredPaths replaces every occurrence of each raw ignore path and

@@ -1,4 +1,4 @@
-.PHONY: build demo up cockpit doctor update update-check test purple lint secret-scan clean help
+.PHONY: build demo up cockpit doctor update update-check test purple lint sast secret-scan clean help
 
 help:
 	@echo "build        - compile bin/nightjar and all packages"
@@ -11,6 +11,7 @@ help:
 	@echo "test         - run all unit, contract, cockpit, demo, and purple-team tests with -race"
 	@echo "purple       - run the 5-suite local purple-team pentest harness"
 	@echo "lint         - run golangci-lint if installed, else go vet"
+	@echo "sast         - run OpenGrep SAST security rules (.opengrep/nightjar.yaml)"
 	@echo "secret-scan  - scan git history for secrets with pinned gitleaks"
 	@echo "clean        - remove compiled binaries"
 
@@ -45,6 +46,11 @@ purple: build
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run ./...; else go vet ./...; fi
+
+sast:
+	@bin=$$(command -v opengrep 2>/dev/null || ([ -x "$$HOME/.local/bin/opengrep" ] && echo "$$HOME/.local/bin/opengrep") || true); \
+	if [ -z "$$bin" ]; then echo "opengrep not found; install v2.2.0 to ~/.local/bin/opengrep" >&2; exit 1; fi; \
+	"$$bin" scan --config .opengrep/nightjar.yaml --error cmd internal policy scripts site
 
 clean:
 	rm -rf bin

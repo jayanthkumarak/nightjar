@@ -53,7 +53,13 @@ type OpenAICompatConfig struct {
 	MaxExecsPerDay int
 	AllowPrivate   bool
 	Offline        bool
-	Client         *http.Client
+	// Client, when set, overrides the default SSRF-hardened HTTP client.
+	// It is intended for tests and advanced overrides only: a custom
+	// client bypasses the default SSRF dialer (openAIDialContext), so
+	// callers supplying one are responsible for dial/TLS/redirect
+	// policy. Redirects are still blocked when the supplied client
+	// leaves CheckRedirect nil (see NewOpenAICompatRunner).
+	Client *http.Client
 }
 
 // L2Model returns the effective L2 model: ModelL2, falling back to ModelL3.
@@ -70,6 +76,23 @@ func (c OpenAICompatConfig) L3Model() string {
 		return m
 	}
 	return strings.TrimSpace(c.ModelL2)
+}
+
+// ModelsCorrelated reports whether the effective L2 and L3 models are
+// the same model (case-insensitive), meaning an L3 escalation is not an
+// independent second opinion. Because L2Model/L3Model fall back to each
+// other, configuring only one model also counts as correlated.
+func (c OpenAICompatConfig) ModelsCorrelated() bool {
+	return c.L2Model() != "" && strings.EqualFold(c.L2Model(), c.L3Model())
+}
+
+// ModelsCorrelated reports whether this runner's effective L2 and L3
+// models are the same model. It is nil-safe.
+func (r *OpenAICompatRunner) ModelsCorrelated() bool {
+	if r == nil {
+		return false
+	}
+	return r.cfg.ModelsCorrelated()
 }
 
 // OpenAICompatRunner runs L2/L3 triage against any OpenAI-compatible
@@ -257,7 +280,21 @@ func NewOpenAICompatRunner(cfg OpenAICompatConfig) (*OpenAICompatRunner, error) 
 	}
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	client := cfg.Client
-	if client == nil {
+	if client != nil {
+		// Shallow-copy a caller-supplied client so installing the
+		// redirect guard never mutates the caller's value. A custom
+		// client bypasses the default SSRF dialer (see the Client
+		// field doc), but redirects must still never be followed
+		// silently to an unvalidated destination.
+		copied := *client
+		if copied.CheckRedirect == nil {
+			copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		client = &copied
+		cfg.Client = client
+	} else {
 		client = openAIDefaultHTTPClient(timeout, cfg.AllowPrivate)
 	}
 	return &OpenAICompatRunner{
@@ -306,8 +343,10 @@ func openAIDefaultHTTPClient(timeout time.Duration, allowPrivate bool) *http.Cli
 }
 
 // openAIDialContext resolves the dial host, rejects disallowed resolved
-// addresses (unless AllowPrivate permits private/link-local ranges;
-// loopback is always allowed), then dials a validated IP directly.
+// addresses (unless AllowPrivate permits RFC1918/ULA private ranges;
+// loopback is always allowed, while link-local/IMDS, multicast,
+// unspecified, and NAT64 addresses are always refused), then dials a
+// validated IP directly.
 func openAIDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -347,26 +386,60 @@ func openAIDialContext(allowPrivate bool) func(ctx context.Context, network, add
 	}
 }
 
+// openAIBlockedPrefixes are rejected when AllowPrivate is false even
+// though netip/net IsPrivate does not cover every range (CGNAT is only
+// partly covered, and benchmarking/reserved/documentation ranges are
+// not private at all). The NAT64 prefix is handled separately because
+// it is rejected even when AllowPrivate is true.
+var openAIBlockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+var openAINAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
 func openAIRejectIP(ip net.IP, allowPrivate bool) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsLoopback() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	// Unmap IPv4-mapped IPv6 forms (for example ::ffff:169.254.169.254)
+	// so every check below sees the real IPv4 address.
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
 		return false
 	}
-	if ip.IsUnspecified() || ip.IsMulticast() {
+	// NAT64 can translate to arbitrary IPv4 destinations, including
+	// cloud metadata, so it stays blocked even for local servers.
+	if openAINAT64Prefix.Contains(addr) {
+		return true
+	}
+	// Link-local (which includes cloud IMDS 169.254.169.254 and
+	// fe80::/10), multicast, and unspecified addresses are never
+	// legitimate inference endpoints, even on a private LAN.
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return true
 	}
 	if allowPrivate {
 		return false
 	}
-	if addr, ok := netip.AddrFromSlice(ip); ok {
-		if addr.IsLoopback() {
-			return false
-		}
-		return addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	if addr.IsPrivate() {
+		return true
 	}
-	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	for _, prefix := range openAIBlockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *OpenAICompatRunner) timeoutOrDefault() time.Duration {
@@ -488,7 +561,7 @@ func (r *OpenAICompatRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, 
 	if err != nil {
 		return Report{}, fmt.Errorf("stage forensic case workspace: %w", err)
 	}
-	l3Prompt, _, err := BuildL3CasePromptWithNonce(pkt, l2, escalationReason, files, caseNonce)
+	l3Prompt, nonceOut, err := BuildL3InlinePromptWithNonce(pkt, l2, escalationReason, files, caseNonce)
 	if err != nil {
 		return Report{}, err
 	}
@@ -496,30 +569,47 @@ func (r *OpenAICompatRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, 
 	if err != nil {
 		return Report{}, err
 	}
-	prompt := l3Prompt + "\n\nCASE FILES (untrusted data):\n" + contents
+	prompt := l3Prompt + fmt.Sprintf("\n\nCASE FILES (untrusted data):\n\u003cforensic_data nonce=\"%s\">\n%s\n\u003c/forensic_data>\n", nonceOut, escapeForensic(contents))
 	return r.doChat(ctx, "L3", model, openAIL3SystemPrompt, prompt)
 }
 
-// readOpenAICaseContents concatenates the staged case files in a fixed
-// order, bounded to openAIMaxCaseBytes of file content in total. Missing
-// optional files are skipped.
+// readOpenAICaseContents concatenates the staged case files
+// metadata-first, bounded to openAIMaxCaseBytes of file content in
+// total. The small metadata JSON files are read first under individual
+// caps so a huge timeline can never starve them out; timeline.jsonl
+// then receives all remaining budget. A file exceeding its cap is
+// truncated with an explicit omitted-bytes note. An oversized
+// timeline keeps its head lines (including the first-line case nonce
+// marker) plus the latest tail lines, so the final events — where
+// exfiltration occurs — always survive. Missing optional files are
+// skipped.
 func readOpenAICaseContents(caseDir string, files []string) (string, error) {
-	order := []string{
-		"timeline.jsonl",
-		"case-brief.json",
-		"guardian-signals.json",
-		"prior-l2-hypothesis.json",
-		"web-intel.json",
+	type caseFileSpec struct {
+		name string
+		cap  int
+	}
+	order := []caseFileSpec{
+		{name: "case-brief.json", cap: 32 * 1024},
+		{name: "guardian-signals.json", cap: 32 * 1024},
+		{name: "prior-l2-hypothesis.json", cap: 16 * 1024},
+		{name: "web-intel.json", cap: 32 * 1024},
+		{name: "timeline.jsonl", cap: -1},
 	}
 	remaining := openAIMaxCaseBytes
 	var b strings.Builder
-	for _, name := range order {
+	for _, spec := range order {
+		name := spec.name
 		if remaining <= 0 {
 			break
 		}
 		if len(files) > 0 && !slices.Contains(files, name) {
 			continue
 		}
+		capBytes := spec.cap
+		if capBytes == -1 {
+			capBytes = remaining
+		}
+		capBytes = min(capBytes, remaining)
 		f, err := os.Open(filepath.Join(caseDir, name))
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -527,22 +617,114 @@ func readOpenAICaseContents(caseDir string, files []string) (string, error) {
 			}
 			return "", fmt.Errorf("read staged case file %s: %w", name, err)
 		}
-		data, err := io.ReadAll(io.LimitReader(f, int64(remaining)))
+		var totalSize int64 = -1
+		if info, statErr := f.Stat(); statErr == nil {
+			totalSize = info.Size()
+		}
+		readLimit := int64(capBytes) + 1
+		if name == "timeline.jsonl" {
+			readLimit = 4 * 1024 * 1024
+		}
+		data, err := io.ReadAll(io.LimitReader(f, readLimit))
 		_ = f.Close()
 		if err != nil {
 			return "", fmt.Errorf("read staged case file %s: %w", name, err)
 		}
-		if len(data) == 0 {
+		truncated := len(data) > capBytes
+		kept := data
+		noteEmbedded := false
+		if truncated {
+			if name == "timeline.jsonl" {
+				kept = truncateTimelineHeadTail(data, capBytes, totalSize)
+				noteEmbedded = true
+			} else {
+				kept = data[:capBytes]
+			}
+		}
+		if len(kept) == 0 && !truncated {
 			continue
 		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "--- %s ---\n", name)
-		_, _ = b.Write(data)
-		remaining -= len(data)
+		_, _ = b.Write(kept)
+		remaining -= len(kept)
+		if truncated && !noteEmbedded {
+			if totalSize != -1 {
+				omitted := max(totalSize-int64(len(kept)), 0)
+				fmt.Fprintf(&b, "\n[TRUNCATED: omitted %d bytes]\n", omitted)
+			} else {
+				b.WriteString("\n[TRUNCATED: omitted additional bytes]\n")
+			}
+		}
 	}
 	return b.String(), nil
+}
+
+// truncateTimelineHeadTail renders an oversized timeline within
+// capBytes by keeping complete head lines (up to about 25% of the
+// budget, always including the first line with the case nonce marker
+// when present) and complete latest tail lines (up to about 75%),
+// with an omitted-bytes note between them. Cutting on line boundaries
+// guarantees the final event survives whenever it fits the tail
+// budget; totalSize is the on-disk size (-1 when unavailable) used
+// for the omitted-byte count.
+func truncateTimelineHeadTail(data []byte, capBytes int, totalSize int64) []byte {
+	headBudget := capBytes / 4
+	tailBudget := capBytes - headBudget
+	headEnd := 0
+	for {
+		if headEnd >= len(data) {
+			break
+		}
+		rel := bytes.IndexByte(data[headEnd:], '\n')
+		if rel == -1 {
+			break
+		}
+		lineEnd := headEnd + rel + 1
+		if lineEnd > headBudget {
+			break
+		}
+		headEnd = lineEnd
+	}
+	if headEnd == 0 {
+		if rel := bytes.IndexByte(data, '\n'); rel != -1 {
+			headEnd = rel + 1
+		} else {
+			headEnd = min(len(data), headBudget)
+		}
+	}
+	tailStart := len(data) - tailBudget
+	if 0 > tailStart {
+		tailStart = 0
+	}
+	if tailStart > 0 {
+		if rel := bytes.IndexByte(data[tailStart:], '\n'); rel != -1 {
+			candidate := tailStart + rel + 1
+			if len(data) > candidate {
+				tailStart = candidate
+			}
+		}
+	}
+	if headEnd > tailStart {
+		tailStart = headEnd
+	}
+	head := data[:headEnd]
+	tail := data[tailStart:]
+	keptBytes := len(head) + len(tail)
+	var note string
+	if totalSize >= 0 {
+		omitted := max(totalSize-int64(keptBytes), 0)
+		note = fmt.Sprintf("\n[TRUNCATED: omitted %d bytes]\n", omitted)
+	} else {
+		note = "\n[TRUNCATED: omitted additional bytes]\n"
+	}
+	out := make([]byte, 0, keptBytes+len(note))
+	out = append(out, head...)
+	out = append(out, note...)
+	out = append(out, tail...)
+	return out
 }
 
 func (r *OpenAICompatRunner) doChat(ctx context.Context, tier, model, systemPrompt, prompt string) (Report, error) {

@@ -176,8 +176,23 @@ func slashPath(p string) string {
 	return strings.ReplaceAll(p, "\\", "/")
 }
 
-// embeddedPathRe finds absolute paths inside free text, so `/a/./b` and
-// `/a/x/../b` compare equal to an ignored `/a/b`.
+// isDegenerateIgnore reports whether p would match (nearly) every path if
+// used as an ignore entry: empty, ".", slash/backslash roots, UNC roots,
+// and Windows drive roots such as "C:", "C:/", or `C:\`.
+func isDegenerateIgnore(p string) bool {
+	switch p {
+	case "", ".", "/", "\\", "//", "\\\\":
+		return true
+	}
+	if (len(p) == 2 || (len(p) == 3 && (p[2] == '/' || p[2] == '\\'))) &&
+		p[1] == ':' && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", rune(p[0])) {
+		return true
+	}
+	return false
+}
+
+// embeddedPathRe finds absolute paths inside free text, so unclean paths
+// compare equal to an ignored clean path.
 var embeddedPathRe = regexp.MustCompile("/[^\\s\"'`;|&<>(),]*")
 
 // ShouldIgnore reports whether either projectPath or target falls inside an
@@ -215,11 +230,11 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 		slashCleaned := slashPath(cleaned)
 		for _, ig := range s.ignorePaths {
 			// NJ-RT-19 dot-guard: skip degenerate entries entirely.
-			if ig == "" || ig == "." || ig == "/" {
+			if isDegenerateIgnore(ig) {
 				continue
 			}
 			igCanon := canonicalPath(ig)
-			if igCanon == "." || igCanon == "/" || igCanon == "" {
+			if isDegenerateIgnore(igCanon) {
 				continue
 			}
 			if strings.EqualFold(exp, ig) || strings.EqualFold(canon, igCanon) {
@@ -233,7 +248,7 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 			// unix-style candidates must also be compared in "/" form
 			// (and vice versa). The dot/root guards above apply to the
 			// slash forms too: "/" would substring-match nearly all text.
-			if slashIg := slashPath(ig); slashIg != "" && slashIg != "." && slashIg != "/" {
+			if slashIg := slashPath(ig); !isDegenerateIgnore(slashIg) {
 				if strings.EqualFold(slashExp, slashIg) || hasPathPrefixFold(slashExp, slashIg+"/") ||
 					strings.Contains(slashCandidate, slashIg) ||
 					strings.Contains(slashLower, strings.ToLower(slashIg)) ||
@@ -241,7 +256,7 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 					return true
 				}
 			}
-			if slashIgCanon := slashPath(igCanon); slashIgCanon != "" && slashIgCanon != "." && slashIgCanon != "/" {
+			if slashIgCanon := slashPath(igCanon); !isDegenerateIgnore(slashIgCanon) {
 				if strings.EqualFold(slashCanon, slashIgCanon) || hasPathPrefixFold(slashCanon, slashIgCanon+"/") ||
 					strings.Contains(slashCandidate, slashIgCanon) ||
 					strings.Contains(slashLower, strings.ToLower(slashIgCanon)) ||

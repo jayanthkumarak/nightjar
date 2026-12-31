@@ -2,7 +2,7 @@
 
 AI coding and autonomous agents now run with real credentials, real files, and outbound network tools. A prompt injection in a repository file, a poisoned MCP tool response, a hidden-Unicode rules-file backdoor, or a silently disabled hook can turn a developer's assistant into an exfiltration channel.
 
-**Nightjar** is a thin, local-first security orchestrator that watches AI agent activity on your workstation — one static Go binary, an embedded WAL-mode SQLite database, zero Docker, and zero cloud infrastructure required. Every external dependency sits behind a narrow Go interface so the same security core swaps cleanly into team or client environments without relaxing its invariants.
+**Nightjar** is a thin, local-first security orchestrator that watches AI agent activity on your workstation — one static Go binary (Apache-2.0), an embedded WAL-mode SQLite database, zero Docker, and zero cloud infrastructure required. Fresh installs run with `--triage off` (zero mandatory accounts); Guardian L1 and modular L2/L3 analysts are opt-in. **macOS & Linux: GA · Windows: Preview.**
 
 ## How it works
 
@@ -28,6 +28,13 @@ flowchart TD
 6. **Investigate and operate locally.** Alert headlines, optional Perplexity Agent API (`POST /v1/agent`) investigations, Mode 1 gate testing, tool updates, and the offline 5-suite purple-team harness run from the loopback Cockpit (`http://127.0.0.1:7744`) or CLI.
 
 ## 60-second quickstart
+
+### 0. Install a verified release binary or use the AI-agent prompt
+
+- **macOS / Linux (GA):** [`scripts/install.sh`](scripts/install.sh) (verifies SHA-256 + `gh` attestation, smoke-tests before swap, zero `sudo`)
+- **Windows (Preview):** [`scripts/install.ps1`](scripts/install.ps1)
+- **AI-Agent-Native Deploy:** copy [`docs/agent-install-prompt.md`](docs/agent-install-prompt.md) (or open [`site/index.html`](site/index.html)) — explicit consent gates, zero secrets in chat.
+- **Initialize local config:** `nightjar init --non-interactive --triage off` writes `~/.nightjar/config.yaml` (`0600`, rejects plaintext API keys).
 
 ### 1. Run the isolated demo (zero setup, touches nothing on disk)
 
@@ -86,7 +93,9 @@ All 17 subcommands (`./bin/nightjar <command>`):
 | **Run** | `demo` | Isolated end-to-end sandbox demo with built-in emulators and live Cockpit |
 | **Run** | `up` | Live local protection: Numbat watcher, tamper guard, triage, and Cockpit |
 | **Run** | `cockpit` | Serve the loopback Cockpit UI and JSON/SSE API over an existing SQLite DB |
-| **Run** | `watch` | Tail `~/.numbat/records.ndjson` with liberal all-session Guardian scoring; `--triage` defaults to `auto`, `--triage-offline` forces openai-compat loopback-only |
+| **Run** | `watch` | Tail `~/.numbat/records.ndjson` with liberal all-session Guardian scoring; `--triage` defaults to `off` (override via `~/.nightjar/config.yaml` or `--l2-provider`/`--l3-provider`), `--triage-offline` forces openai-compat loopback-only |
+| **Setup** | `init` | Write non-destructive `~/.nightjar/config.yaml` (`0600`, rejects plaintext API keys) |
+| **Meta** | `version` | Print binary version and `goos/goarch` |
 | **Run** | `scan` | One-shot scan of a Numbat NDJSON file or directory |
 | **Inspect** | `doctor` | Audit Numbat, custom YAML rules, API key / Keychain, local Decider, tools, and 12 agents |
 | **Inspect** | `show` | Print a ~20-token posture brief + Cockpit URL for AI agents and Tern |
@@ -111,7 +120,9 @@ Full flag tables, environment variables, storage paths, and Cockpit routes: [`do
 - [CLI & Configuration](docs/cli-and-config.md) — all 17 subcommands, flags, environment variables, auto-updater invariants, and Cockpit HTTP/SSE API
 - [Security & Testing](docs/security-and-testing.md) — privacy boundary, 11 secret redaction classes, ZDR vs. Batch API, purple-team harness, and CI
 - Visual Owner's Guide: [HTML](docs/nightjar-owners-guide.html) · [PDF](docs/nightjar-owners-guide.pdf)
-- Native Tern 1.0.5 Luau plugin: [`plugins/tern-nightjar/`](plugins/tern-nightjar/)
+- Launch page & AI-agent prompt: [`site/index.html`](site/index.html) · [`docs/agent-install-prompt.md`](docs/agent-install-prompt.md)
+- Roadmap: [`docs/roadmap-v1.0.md`](docs/roadmap-v1.0.md) · Capsem v1.5 Assessment: [`docs/capsem-compatibility-assessment-2026-12-30.md`](docs/capsem-compatibility-assessment-2026-12-30.md)
+- License: [Apache License 2.0](LICENSE) · Native Tern 1.0.5 Luau plugin: [`plugins/tern-nightjar/`](plugins/tern-nightjar/)
 
 ## Archive
 

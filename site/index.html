@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nightjar — Local-First Security Orchestrator for AI Coding Agents</title>
+  <meta name="description" content="Single-binary Go security monitor for AI coding agents. Zero-account baseline, deterministic severity floors, local Cockpit, optional modular L1/L2/L3 triage.">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --surface: #f6f8fa;
+      --fg: #111418;
+      --muted: #57606a;
+      --border: #d8dee4;
+      --accent: #111418;
+      --accent-fg: #ffffff;
+      --ok: #1a7f37;
+      --warn: #9a6700;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --accent: #e6edf3;
+        --accent-fg: #0d1117;
+        --ok: #3fb950;
+        --warn: #d29922;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 40px 24px 80px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 40px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pill {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); }
+    .pill.warn { color: var(--warn); }
+    nav { display: flex; gap: 18px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--fg); text-decoration: underline; }
+    h1 {
+      font-size: clamp(28px, 4.5vw, 40px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      margin: 0 0 14px;
+      font-weight: 650;
+    }
+    .lead {
+      font-size: 18px;
+      color: var(--muted);
+      max-width: 64ch;
+      margin: 0 0 24px;
+    }
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 40px;
+    }
+    section { margin-top: 44px; }
+    h2 {
+      font-size: 20px;
+      letter-spacing: -0.015em;
+      margin: 0 0 12px;
+      font-weight: 600;
+    }
+    p { margin: 0 0 14px; max-width: 68ch; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      appearance: none;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"] {
+      color: var(--fg);
+      border-bottom-color: var(--fg);
+    }
+    .tab-btn:focus-visible, .copy-btn:focus-visible {
+      outline: 2px solid var(--fg);
+      outline-offset: 2px;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .code-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      margin: 12px 0 16px;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .copy-btn {
+      appearance: none;
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--accent); color: var(--accent-fg); }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre;
+    }
+    pre.wrap-prompt { white-space: pre-wrap; word-break: break-word; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      background: var(--surface);
+    }
+    .card h3 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
+    .card p { font-size: 14px; color: var(--muted); margin: 0; }
+    .note {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 14px;
+      color: var(--muted);
+      margin-top: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      margin-top: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    code { font-family: var(--mono); font-size: 0.9em; }
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <span>Nightjar</span>
+        <span class="pill">v1.0.0-rc.1</span>
+        <span class="pill">Apache-2.0</span>
+      </div>
+      <nav aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#invariants">Invariants</a>
+        <a href="#platforms">Platforms</a>
+        <a href="https://github.com/jayanthkumarak/nightjar">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Local-first security orchestration for AI coding agents.</h1>
+      <p class="lead">
+        A single static Go binary with embedded SQLite and a loopback Cockpit. Runs offline with zero accounts by default; adds optional Perplexity Guardian (L1) and modular L2/L3 analysts only when you opt in.
+      </p>
+      <div class="meta-row">
+        <span class="pill ok">macOS &amp; Linux · GA</span>
+        <span class="pill warn">Windows · Preview</span>
+        <span class="pill">Zero sudo / UAC</span>
+        <span class="pill">Deterministic severity floors</span>
+      </div>
+
+      <section id="install">
+        <h2>Deploy Nightjar</h2>
+        <p>Choose the verified CLI installer or hand the scoped prompt to your AI coding agent. Neither path requires elevation or modifies shell profiles, hooks, or keys without consent.</p>
+
+        <div class="tabs" role="tablist" aria-label="Deployment methods">
+          <button class="tab-btn" role="tab" id="tab-agent" aria-selected="true" aria-controls="panel-agent">AI-Agent Prompt</button>
+          <button class="tab-btn" role="tab" id="tab-unix" aria-selected="false" aria-controls="panel-unix">macOS / Linux (GA)</button>
+          <button class="tab-btn" role="tab" id="tab-win" aria-selected="false" aria-controls="panel-win">Windows (Preview)</button>
+        </div>
+
+        <div class="panel active" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent">
+          <p>Paste this prompt into Claude Code, Codex, Cursor, Windsurf, OMP, or Muse. It enforces OS detection, human consent gates, SHA-256 + GitHub attestation verification, and <strong>zero secrets in chat</strong>.</p>
+          <div class="code-card">
+            <div class="code-head">
+              <span>Agent-native deploy prompt · pinned to v1.0.0-rc.1</span>
+              <button class="copy-btn" type="button" data-copy="prompt-text">Copy prompt</button>
+            </div>
+            <pre id="prompt-text" class="wrap-prompt">Install and verify Nightjar (github.com/jayanthkumarak/nightjar) on my machine following these strict safety rules. Do NOT skip consent gates, do NOT use sudo/UAC, and NEVER ask me to paste an API key into this chat.
+
+Pinned source:
+- Repository: jayanthkumarak/nightjar
+- Release tag: v1.0.0-rc.1 (or ask me before using a newer stable tag from https://github.com/jayanthkumarak/nightjar/releases)
+
+Step 1 — Inspect my environment (read-only):
+- Detect OS and CPU architecture (`uname -s`/`uname -m` on macOS/Linux, `$env:PROCESSOR_ARCHITECTURE` on Windows).
+- Check whether `curl`, `tar`, `shasum`/`sha256sum`, `gh` (and `gh auth status`), and `numbat` are present.
+- Check whether `~/.nightjar/bin/nightjar` (or `%LOCALAPPDATA%\Nightjar\bin\nightjar.exe`) or `~/.nightjar/config.yaml` already exists.
+
+Step 2 — Show me the plan and ask for my explicit consent BEFORE writing anything:
+- Show the exact asset name, release URL, target install path (`~/.nightjar/bin` on macOS/Linux, `%LOCALAPPDATA%\Nightjar\bin` on Windows Preview), and trust tier:
+  - If `gh` is authenticated: SHA-256 checksum + GitHub build-provenance attestation (`gh attestation verify --repo jayanthkumarak/nightjar`).
+  - If `gh` is absent or unauthenticated: same-origin SHA-256 checksum only (state this limit plainly; note binaries are currently unsigned so macOS Gatekeeper / Windows SmartScreen may prompt on browser downloads).
+- Ask separately before: (a) installing the binary, (b) running `nightjar init`, (c) updating PATH in my shell profile, (d) installing Numbat or agent hooks, (e) installing any background service.
+
+Step 3 — Download, verify, and install (NO blind `curl | sh`):
+- Download `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows) from tag `v1.0.0-rc.1` into a private temporary directory, inspect it briefly, then execute it with `--version v1.0.0-rc.1` (or `-Version v1.0.0-rc.1`).
+- The installer verifies SHA-256 (and GitHub attestation when `gh` is authenticated), rejects archive traversal, smoke-tests the staged binary with `--version` BEFORE replacing any existing binary, and preserves any prior binary as `nightjar.prev`.
+- HARD STOP on any checksum mismatch, attestation failure, or smoke-test failure.
+
+Step 4 — Initialize zero-account baseline config (only after my consent):
+- Run `nightjar init --non-interactive --triage off` (creates `~/.nightjar/config.yaml` mode `0600`; never overwrites without `--force`).
+- If I later want Guardian (L1) or an optional OpenAI-compatible L2/L3 provider: NEVER ask me to paste a secret into chat; give me the exact local terminal command (`security add-generic-password` on macOS or `export PERPLEXITY_API_KEY=...`, plus `--triage-api-key-env VAR_NAME`).
+
+Step 5 — Verify installation:
+- Run `nightjar version`, `nightjar doctor`, and `nightjar purple` (offline 5-suite self-test).
+- Offer (do not auto-launch without asking) `nightjar demo` to preview the loopback Cockpit at `http://127.0.0.1:7744`.
+
+Step 6 — Print exact rollback and uninstall commands:
+- Rollback: restore `~/.nightjar/bin/nightjar.prev` → `~/.nightjar/bin/nightjar`.
+- Uninstall (preserves `~/.nightjar/nightjar.db` and `config.yaml`): run `install.sh --uninstall` or `install.ps1 -Uninstall`.</pre>
+          </div>
+        </div>
+
+        <div class="panel" id="panel-unix" role="tabpanel" aria-labelledby="tab-unix">
+          <p>Downloads the installer to a temp file (no blind pipe-to-shell), verifies SHA-256 + GitHub attestation (when <code>gh</code> is authenticated), smoke-tests the staged binary before swapping, and installs into <code>~/.nightjar/bin</code>.</p>
+          <div class="code-card">
+            <div class="code-head">
+              <span>macOS (arm64/amd64) &amp; Linux (amd64/arm64)</span>
+              <button class="copy-btn" type="button" data-copy="unix-cmd">Copy</button>
+            </div>
+            <pre id="unix-cmd">tmp=$(mktemp -d)
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/jayanthkumarak/nightjar/v1.0.0-rc.1/scripts/install.sh \
+  -o "$tmp/install.sh"
+sh "$tmp/install.sh" --version v1.0.0-rc.1
+rm -rf "$tmp"
+
+export PATH="$HOME/.nightjar/bin:$PATH"
+nightjar init --non-interactive --triage off
+nightjar doctor &amp;&amp; nightjar purple</pre>
+          </div>
+          <div class="note">
+            <strong>Trust &amp; signing note:</strong> Without an authenticated <code>gh</code> CLI, verification is same-origin SHA-256 checksum only. Release binaries are currently unsigned (no Apple Developer ID notarization yet); browser downloads on macOS may trigger Gatekeeper quarantine (CLI <code>curl</code> downloads usually do not).
+          </div>
+        </div>
+
+        <div class="panel" id="panel-win" role="tabpanel" aria-labelledby="tab-win">
+          <p><strong>Windows is Preview.</strong> Core binary, single-instance lock, NTFS checkpoint identity, local Cockpit, and standalone <code>purple</code> work; Gleaner comparison, native desktop notifications, and running-<code>.exe</code> self-update are not GA.</p>
+          <div class="code-card">
+            <div class="code-head">
+              <span>Windows PowerShell (amd64 / arm64 · Preview)</span>
+              <button class="copy-btn" type="button" data-copy="win-cmd">Copy</button>
+            </div>
+            <pre id="win-cmd">$tmp = New-Item -ItemType Directory -Path ([System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "nj-" + [guid]::NewGuid().ToString("N")))
+Invoke-WebRequest -UseBasicParsing `
+  https://raw.githubusercontent.com/jayanthkumarak/nightjar/v1.0.0-rc.1/scripts/install.ps1 `
+  -OutFile "$tmp\install.ps1"
+&amp; "$tmp\install.ps1" -Version v1.0.0-rc.1
+Remove-Item -Recurse -Force $tmp
+
+$env:PATH = "$env:LOCALAPPDATA\Nightjar\bin;$env:PATH"
+nightjar init --non-interactive --triage off
+nightjar doctor
+nightjar purple</pre>
+          </div>
+          <div class="note">
+            <strong>Trust &amp; signing note:</strong> Release <code>.exe</code> binaries are not Authenticode-signed yet and may trigger Windows SmartScreen or Defender prompts. Download only from <code>github.com/jayanthkumarak/nightjar/releases</code> and verify SHA-256 + <code>gh attestation verify</code>.
+          </div>
+        </div>
+      </section>
+
+      <section id="invariants">
+        <h2>Core Invariants</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>Zero-account baseline</h3>
+            <p>Fresh installs default <code>--triage</code> to <code>off</code>. Deterministic hunts, Numbat rules, SQLite WAL, and Cockpit run 100% locally at $0 spend.</p>
+          </div>
+          <div class="card">
+            <h3>Non-overridable floors</h3>
+            <p>Models can raise or explain severity, never silently lower a deterministic floor. Disagreements stay visible in the Cockpit decision timeline.</p>
+          </div>
+          <div class="card">
+            <h3>Modular L2/L3 analysts</h3>
+            <p>Independently configure <code>--l2-provider</code> and <code>--l3-provider</code> (<code>off</code>, <code>openai-compat</code>, <code>perplexity-agent</code>, <code>muse</code>, <code>omp</code>) via <code>~/.nightjar/config.yaml</code>. Keys by env-var or Keychain reference only.</p>
+          </div>
+          <div class="card">
+            <h3>Explicit privacy boundary</h3>
+            <p>Pattern + base64 scrubbing and operator <code>IgnorePaths</code> filter evidence before external calls. All-ignored sessions alert locally only. Local SQLite is treated as sensitive (<code>0600</code>).</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="platforms">
+        <h2>Platform &amp; Capability Matrix</h2>
+        <table>
+          <thead>
+            <tr><th>Platform</th><th>Tier</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>macOS (arm64, amd64)</td><td><strong>GA</strong></td><td>Full stack: Cockpit, Keychain, macOS notifications, standalone <code>purple</code>, Numbat/Gleaner updater</td></tr>
+            <tr><td>Linux (amd64, arm64)</td><td><strong>GA</strong></td><td>Full core stack: Cockpit, env credentials, standalone <code>purple</code>, Numbat/Gleaner updater</td></tr>
+            <tr><td>Windows (amd64, arm64)</td><td><strong>Preview</strong></td><td>Core binary, LockFileEx, NTFS file index, Cockpit, standalone <code>purple</code>; Gleaner <code>tune</code> &amp; native notifications deferred</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+    <footer>
+      <span>Nightjar · Apache License 2.0</span>
+      <span><a href="https://github.com/jayanthkumarak/nightjar/blob/main/docs/agent-install-prompt.md">Raw agent prompt</a> · <a href="https://github.com/jayanthkumarak/nightjar/blob/main/docs/getting-started.md">Getting started</a> · <a href="https://github.com/jayanthkumarak/nightjar/releases">Releases</a></span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var tabs = document.querySelectorAll('.tab-btn');
+      tabs.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          tabs.forEach(function (b) {
+            b.setAttribute('aria-selected', String(b === btn));
+            var p = document.getElementById(b.getAttribute('aria-controls'));
+            if (p) p.classList.toggle('active', b === btn);
+          });
+        });
+      });
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var el = document.getElementById(btn.getAttribute('data-copy'));
+          if (!el || !navigator.clipboard) return;
+          navigator.clipboard.writeText(el.textContent).then(function () {
+            var prev = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = prev; }, 1400);
+          });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

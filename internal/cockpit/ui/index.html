@@ -913,8 +913,67 @@
   .status-note { font-size: var(--text-xs); color: var(--text-tertiary); min-height: 16px; }
   .status-note.error { color: var(--text-danger); }
   .status-note.ok { color: var(--text-ok); }
-  .decision-timeline { margin: 0; padding-left: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+  .decision-timeline {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 22px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+  .decision-timeline::before {
+    content: "";
+    background: var(--border, var(--border-subtle));
+    position: absolute;
+    left: 7px;
+    top: 8px;
+    bottom: 8px;
+    width: 1px;
+  }
+  .decision-node {
+    border: 1px solid var(--border, var(--border-subtle));
+    border-radius: 8px;
+    padding: var(--space-3);
+    background: var(--surface, var(--surface-subtle, transparent));
+    position: relative;
+  }
+  .decision-node::before {
+    content: "";
+    position: absolute;
+    left: -19px;
+    top: 14px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--dot-muted);
+  }
   .decision-node p { margin: var(--space-2) 0; }
+  .node-ok::before { background: var(--dot-ok); }
+  .node-warn::before { background: var(--dot-warn); }
+  .node-danger::before { background: var(--dot-danger); }
+  .node-muted::before { background: var(--dot-muted); }
+  .node-running::before {
+    background: var(--dot-info);
+    animation: decision-running-pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes decision-running-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .node-running::before { animation: none; }
+  }
+  .status-inline.running { color: var(--dot-info); }
+  .status-inline.muted { color: var(--text-tertiary); }
+  .dot.running { background: var(--dot-info); }
+  .dot.muted { background: var(--dot-muted); }
+  .same-model-note {
+    display: block;
+    color: var(--text-warn);
+    font-size: var(--text-xs);
+    margin-top: var(--space-2);
+  }
 
   .intel-box {
     padding: var(--space-4);
@@ -1829,18 +1888,20 @@
       `;
     }).join("") : `<div class="status-note">Deterministic rule or tamper check (no Guardian call required).</div>`;
 
-    const disagreeBanner = a.triage_disagreement ? `
-      <div class="callout-danger" role="alert">
-        L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${esc((a.severity_floor || "").toUpperCase())}) preserved and escalated to L3 Wonder.
-      </div>
-    ` : "";
-
     const triageStages = (Array.isArray(a.triage_stages) && a.triage_stages.length)
       ? a.triage_stages
       : ((sess && Array.isArray(sess.triage_stages)) ? sess.triage_stages : (a.triage_stages || []));
     const legacyStagesNote = (!triageStages.length && (a.l2_triage || a.l3_triage))
       ? `<div class="status-note">Analyst stage history unavailable for alerts recorded before stage persistence.</div>` : "";
-    const stageTone = (status) => status === "completed" ? "ok" : (status === "failed" ? "danger" : "warn");
+    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
+    const stageTone = (status) => {
+      if (status === "completed") return "ok";
+      if (status === "failed") return "danger";
+      if (status === "running") return "running";
+      if (status === "not_required") return "muted";
+      if (status === "skipped_cooldown" || status === "not_configured") return "warn";
+      return "muted";
+    };
     const stageNodes = triageStages.map((st) => {
       const heading = [st.tier, st.provider, st.model].filter(Boolean).join(" · ") || "Analyst stage";
       const status = st.status || "unknown";
@@ -1851,21 +1912,28 @@
       const windowParts = [];
       if (st.started_at) windowParts.push(fmtFullDateTime(st.started_at));
       if (st.completed_at) windowParts.push(fmtFullDateTime(st.completed_at));
-      return `<li class="decision-node">
-          <div class="row-between">
-            <strong>${esc(heading)}</strong>
-            <span class="status-inline ${stageTone(status)}" aria-label="Stage status: ${esc(status)}"><span class="dot ${stageTone(status)}" aria-hidden="true"></span>${esc(status)}</span>
-          </div>
-          ${meta.length ? `<div class="meta-line">${esc(meta.join(" · "))}</div>` : ""}
-          ${st.headline ? `<p>${esc(st.headline)}</p>` : ""}
-          ${status === "failed" && st.error_class ? `<div class="meta-line">Error: ${esc(st.error_class)}</div>` : ""}
-          ${windowParts.length ? `<div class="status-note num">${esc(windowParts.join(" → "))}</div>` : ""}
-        </li>`;
+      let stageCites = [];
+      try { stageCites = JSON.parse(st.citations_json || "[]"); } catch (_) { stageCites = []; }
+      if (!Array.isArray(stageCites)) stageCites = [];
+      const stageCitesHtml = stageCites.filter(c => c && safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("");
+      const stageCitesRow = stageCitesHtml ? '\x3cdiv class="row-3">' + stageCitesHtml + '\x3c/div>' : "";
+      return '\x3cli class="decision-node node-' + stageTone(status) + '">'
+        + '\x3cdiv class="row-between">'
+        + '\x3cstrong>' + esc(heading) + '\x3c/strong>'
+        + '\x3cspan class="status-inline ' + stageTone(status) + '" aria-label="Stage status: ' + esc(status) + '">\x3cspan class="dot ' + stageTone(status) + '" aria-hidden="true">\x3c/span>' + esc(status) + '\x3c/span>'
+        + '\x3c/div>'
+        + (meta.length ? '\x3cdiv class="meta-line">' + esc(meta.join(" · ")) + '\x3c/div>' : "")
+        + (st.headline ? '\x3cp>' + esc(st.headline) + '\x3c/p>' : "")
+        + (status === "failed" && st.error_class ? '\x3cdiv class="meta-line">Error: ' + esc(st.error_class) + '\x3c/div>' : "")
+        + (windowParts.length ? '\x3cdiv class="status-note num">' + esc(windowParts.join(" → ")) + '\x3c/div>' : "")
+        + stageCitesRow
+        + '\x3c/li>';
     }).join("");
     const disagreementReason = (typeof a.disagreement_reason === "string" && a.disagreement_reason.trim()) ? a.disagreement_reason : "";
     const consensusDisagreement = a.triage_disagreement
       ? (disagreementReason || `L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${(a.severity_floor || "").toUpperCase()}) preserved and escalated to L3 Wonder.`)
       : "No L1/L2 disagreement recorded.";
+    const sameModelNote = a.same_model_correlation ? '\x3cspan class="same-model-note">L2 and L3 used the same provider and model (correlated — not independent verification).\x3c/span>' : "";
     const verdictMeta = [a.verdict, a.severity].filter(Boolean).join(" · ");
     const fbEntries = (a.feedback || []).map((f) => {
       const parts = [f.disposition, f.actor, f.note].filter(Boolean);
@@ -1892,7 +1960,7 @@
               <span class="status-inline ${a.triage_disagreement ? "danger" : "ok"}" aria-label="Disagreement state: ${a.triage_disagreement ? "disagreement" : "no disagreement"}"><span class="dot ${a.triage_disagreement ? "danger" : "ok"}" aria-hidden="true"></span>${a.triage_disagreement ? "Disagreement" : "No disagreement"}</span>
             </div>
             ${verdictMeta ? `<div class="meta-line">${esc(verdictMeta)}</div>` : ""}
-            <p>${esc(consensusDisagreement)}</p>
+            <p>${esc(consensusDisagreement)}${sameModelNote}</p>
           </li>
           <li class="decision-node">
             <strong>Human review</strong>
@@ -1955,7 +2023,6 @@
     const inv = state.investigations[a.alert_id] || null;
     const apiCfg = state.overview && state.overview.agent_api_configured;
     const apiMode = (state.overview && state.overview.agent_api_mode) || "unconfigured";
-    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
 
     const invHistory = state.investigationHistory[a.alert_id] || [];
     const invInHistory = !!(inv && invHistory.some(rec => rec.answer === inv.answer));
@@ -2035,7 +2102,6 @@
     ` : "";
 
     el.innerHTML = `
-      ${disagreeBanner}
       <div class="stack-2">
         <div class="meta-line">
           <span class="status-inline ${tone}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(cap(a.severity))}</span>

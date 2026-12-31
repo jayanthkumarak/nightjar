@@ -5,6 +5,7 @@
 node_modules/
 dist/
 bin/
+/nightjar
 coverage.out
 *.log
 .DS_Store

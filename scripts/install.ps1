@@ -98,7 +98,7 @@ try {
     }
     $VersionNum = $RawVersion.Trim()
     if ($VersionNum.StartsWith('v')) { $VersionNum = $VersionNum.Substring(1) }
-    if ([string]::IsNullOrWhiteSpace($VersionNum) -or $VersionNum -match '[\s/\\]') {
+    if ([string]::IsNullOrWhiteSpace($VersionNum) -or $VersionNum -notmatch '^[A-Za-z0-9.+-]+$' -or $VersionNum.Contains('..')) {
         throw "invalid version: '$RawVersion' (expected a tag like v1.2.3)"
     }
     $Tag = "v$VersionNum"
@@ -167,6 +167,18 @@ try {
         Write-Warning "gh CLI not found; skipping attestation. Trust is same-origin checksum only (asset and checksums.txt from the same GitHub release). With gh installed you can run: gh attestation verify $Asset --repo $Repo"
     }
 
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($AssetPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $entryPath = $entry.FullName
+            if ([System.IO.Path]::IsPathRooted($entryPath) -or $entryPath -match '(^|[/\\])\.\.([/\\]|$)') {
+                throw "archive $Asset contains a traversal or rooted path entry: $entryPath; aborting before install"
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
     Expand-Archive -LiteralPath $AssetPath -DestinationPath $ExtractDir -Force
     $Found = Get-ChildItem -LiteralPath $ExtractDir -Recurse -Filter 'nightjar.exe' -File | Select-Object -First 1
     if ($null -eq $Found) {
@@ -176,22 +188,30 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $Staged = Join-Path $InstallDir ".nightjar.new.$PID.tmp.exe"
     Copy-Item -LiteralPath $Found.FullName -Destination $Staged -Force
+    $SmokeOutput = $null
+    try {
+        $SmokeOutput = & $Staged --version
+        if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+    } catch {
+        throw "staged binary failed --version smoke check; existing installation untouched"
+    }
+    $HadPrev = $false
     if (Test-Path -LiteralPath $InstalledBin -PathType Leaf) {
         Move-Item -LiteralPath $InstalledBin -Destination $PrevBin -Force
+        $HadPrev = $true
     }
-    Move-Item -LiteralPath $Staged -Destination $InstalledBin -Force
+    try {
+        Move-Item -LiteralPath $Staged -Destination $InstalledBin -Force
+    } catch {
+        if ($HadPrev -and (Test-Path -LiteralPath $PrevBin -PathType Leaf)) {
+            Move-Item -LiteralPath $PrevBin -Destination $InstalledBin -Force
+        }
+        throw "failed to install the new binary to $InstalledBin (previous binary restored when present)"
+    }
 
     Write-Host "Installed: $InstalledBin"
     if (Test-Path -LiteralPath $PrevBin -PathType Leaf) {
         Write-Host "Previous binary retained as: $PrevBin"
-    }
-
-    $SmokeOutput = $null
-    try {
-        $SmokeOutput = & $InstalledBin --version
-        if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
-    } catch {
-        throw "installed binary failed its --version smoke check: $InstalledBin (previous binary, if any, retained as $PrevBin)"
     }
     Write-Host ($SmokeOutput -join "`n")
 
@@ -205,6 +225,7 @@ try {
         Write-Host "    `$env:Path = `"$InstallDir;`$env:Path`""
         Write-Host '    (current session; for a permanent change use Settings > System > Environment Variables)'
     }
+    Write-Host '  Run: nightjar init'
     Write-Host '  Run: nightjar doctor'
     Write-Host '  No shell profiles, hooks, services, or keys were modified.'
 } catch {

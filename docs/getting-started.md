@@ -9,7 +9,7 @@ Nightjar is a single static Go binary with an embedded WAL-mode SQLite store (`m
 | **Go 1.26+** | `go.mod` declares `go 1.26.0`. Needed only to build from source (`make build`); the resulting `bin/nightjar` is standalone. |
 | **`numbat` v0.3.0+** (optional but recommended) | Emits Numbat `0.5.0` schema NDJSON to `~/.numbat/records.ndjson`. Nightjar tails that file in `watch`/`up`. Without it, `nightjar demo` and `nightjar scan` still work on NDJSON you supply. `nightjar update` can install/refresh it for you (see [§5](#5-install-or-update-numbat--gleaner-and-load-the-custom-rules)). |
 | **`gleaner`** (optional) | Used by Guardian Mode 3 overnight batch (`nightjar audit`) and Mode 4 tuning (`nightjar tune`). Not needed for live `watch`/`up` scoring. |
-| **`muse`** (optional) | Local Muse CLI used by the default L2/L3 triage runner (`muse-ember-1.1` / `muse-wonder-1.0`). If absent, triage can fall back to the Perplexity Agent API (see [§3](#3-try-the-isolated-local-demo)). |
+| **`muse`** (optional) | Optional local Muse CLI for L2/L3 triage (`muse-ember-1.1` / `muse-wonder-1.0`). Fresh installs default `--triage` to `off` (zero-account baseline); opt in via `nightjar init` or `--l2-provider`/`--l3-provider`. |
 | **`omp`** (optional) | OMP/Pi CLI. Used when `--triage omp` selects `triage.OMPRunner`. `nightjar doctor` checks for it. |
 | **`tern`** (optional) | Tern desktop app for the native plugin in [§7](#7-tern-desktop-plugin-and-the-20-token-nightjar-show-command). |
 | **Perplexity API key** (optional for offline use) | Powers Guardian `/v1/decisions` and the Agent API `/v1/agent`. `demo` and `purple` work fully offline with built-in emulators. On Apple Silicon you can instead use the zero-cost local Decider for Mac (see [§4](#4-configure-credentials--tls)). |
@@ -19,13 +19,34 @@ Platform notes:
 - **macOS** is the most fully featured target: Keychain credential storage (`security` CLI at `/usr/bin/security`), `MacOSNotifySink` desktop notifications, `open` to launch the Cockpit browser, and the optional local Decider for Mac on Apple Silicon.
 - **Linux** works for the core binary, watcher, Cockpit, and CLI. Keychain lookup is darwin-only and is skipped elsewhere; desktop notifications are a no-op sink there, and `nightjar show`/`doctor` simply report what is on `PATH`.
 
-## 2. Build & Verify
+## 2. Install or Build & Verify
+
+### Option A — Verified Binary Installer (macOS / Linux GA · Windows Preview)
+
+Download and run the user-scoped installer (zero `sudo`/UAC; verifies SHA-256 + GitHub attestation when `gh` is authenticated; smoke-tests `--version` before swapping):
+
+```bash
+# macOS / Linux (GA)
+tmp=$(mktemp -d)
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/jayanthkumarak/nightjar/v1.0.0-rc.1/scripts/install.sh -o "$tmp/install.sh"
+sh "$tmp/install.sh" --version v1.0.0-rc.1 && rm -rf "$tmp"
+export PATH="$HOME/.nightjar/bin:$PATH"
+nightjar init --non-interactive --triage off
+nightjar doctor && nightjar purple
+```
+
+Or hand the scoped AI-agent-native deploy prompt in [`docs/agent-install-prompt.md`](agent-install-prompt.md) (also published on [`site/index.html`](../site/index.html)) to your coding agent.
+
+### Option B — Build from Source (Go 1.26+)
 
 ```bash
 make build     # go build -o bin/nightjar ./cmd/nightjar && go build ./...
+./bin/nightjar init --non-interactive --triage off
 make doctor    # nightjar doctor --repo . — audits Numbat, custom YAML rules, API key, Decider for Mac, muse, omp, gleaner, tern, SQLite store, and 12-agent coverage
 make purple    # nightjar purple --repo . — offline 5-suite purple-team harness
 ```
+
+`~/.nightjar/config.yaml` (`0600` permissions) stores non-secret defaults (`triage`, `l2_provider`, `l3_provider`, `triage_base_url`, `triage_api_key_env`, `ignore_paths`, `zdr`). Plaintext `api_key:` fields are rejected at load time.
 
 `make doctor` reports the Numbat binary and telemetry file, the four custom YAML files under `policy/rules/`, the API-key source, optional local Decider, and discovered agent configurations. A missing optional tool is reported, not fatal — the demo and purple suite run regardless. File presence is not proof that a Numbat rule compiled or a hook is active.
 
@@ -110,7 +131,7 @@ make update-check                # == nightjar update --check
 make update                      # == nightjar update --refresh-hooks
 ```
 
-`nightjar update` flags: `--tool all|numbat|gleaner`, `--install-dir` (defaults to an existing writable binary dir or `~/.nightjar/bin`), `--dry-run`, `--force`, `--db`, `--json`. Downloads are HTTPS host-allowlisted and **fail closed**: SHA-256 is verified against the release `checksums.txt` and cross-checked against the GitHub asset `digest` when present, extraction refuses symlink/traversal tricks, the new binary is smoke-tested with `--version` before an atomic swap, and the previous binary is kept as `.prev` for rollback. Events are written to the SQLite audit ledger (`ToolUpdateRecord`). Inside `nightjar up`/`watch`, the same manager runs in the background per `--auto-update=check|auto|off` and `--update-interval` (default `24h`).
+`nightjar update` flags: `--tool all|numbat|gleaner`, `--install-dir` (defaults to an existing writable binary dir or `~/.nightjar/bin`), `--dry-run`, `--force`, `--db`, `--json`. Downloads are HTTPS host-allowlisted and **fail closed**: SHA-256 is verified against the release `checksums.txt` and cross-checked against the GitHub asset `digest` when present, extraction refuses symlink/traversal tricks, the new binary is smoke-tested (`--version` for Numbat; `--help` for Gleaner) before an atomic swap, and the previous binary is kept as `.prev` for rollback. Events are written to the SQLite audit ledger (`ToolUpdateRecord`). Inside `nightjar up`/`watch`, the same manager runs in the background per `--auto-update=check|auto|off` and `--update-interval` (default `24h`).
 
 ### Custom Numbat rules
 

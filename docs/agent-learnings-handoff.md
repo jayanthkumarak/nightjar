@@ -7,16 +7,15 @@ without re-deriving it from transcripts. Companion docs: `docs/roadmap-v1.0.md` 
 
 ## 0. State at handoff
 
-- Repo: github.com/jayanthkumarak/nightjar, branch `main`, HEAD `5e35e6b` (pushed).
+- Repo: github.com/jayanthkumarak/nightjar, branch `main`, release candidate **`v1.0.0-rc.1`** (Apache-2.0 `LICENSE` added).
+- Platform posture (locked by owner): **macOS + Linux GA, Windows Preview**.
+- Capsem posture (locked by owner): **v1.5 target** (assessment errata synced; no integration code in v1.0).
 - Local checkout: `Documents/Research/Project NIGHTJAR/nightjar`. A second checkout at
   `~/src/nightjar` mirrors `main` for the live LaunchAgent install (see §7).
-- Public repo. CI (`.github/workflows/ci.yml`): test & purple-team, govulncheck,
-  secret-scan, cross-compile (6 targets), windows-test, installer-smoke — last full
-  green observed at `be3fc67`; `5e35e6b` CI was still running at handoff.
 - User-owned untracked files that must never be committed/deleted:
   `docs/remind-me.md` and root `nightjar` binary.
 - Live service: LaunchAgent `com.nightjar.agent` runs `~/.local/bin/nightjar watch`
-  on `127.0.0.1:7744`, currently stamped `be3fc67`. Rebuild/reinstall procedure in §7.
+  on `127.0.0.1:7744` (updated to `v1.0.0-rc.1` upon release).
 
 ## 1. What Nightjar is
 
@@ -52,13 +51,17 @@ see §4), Capsem (assessed only, not integrated — see §9).
 
 - One `triage.Runner` interface (RunL2/RunL3). `NewTieredRunner(l2, l3)` composes
   different providers per tier; CLI: `--triage` legacy alias sets both,
-  `--l2-provider`/`--l3-provider` override per tier. Defaults: watch `auto`,
-  scan `off`, cockpit `auto` (changed from `muse` — do not revert without owner say-so).
+  `--l2-provider`/`--l3-provider` override per tier. Defaults: **watch `off`,
+  scan `off`, cockpit `off`** (zero-account baseline; configurable via `~/.nightjar/config.yaml` and `nightjar init`).
 - Providers: `muse` (CLI subprocess), `omp` (CLI), `perplexity-agent` (Agent API),
-  `openai-compat` (NEW generic HTTP runner, `internal/triage/http_openai.go`):
-  HTTPS required off-loopback, redirects disabled, TLS 1.2+, private/link-local
-  dial blocked unless `AllowPrivate`, 4 MiB body cap, structured JSON via the
-  shared strict parser, L3 stages a case workspace and inlines bounded files.
+  `openai-compat` (`internal/triage/http_openai.go`):
+  HTTPS required off-loopback, redirects disabled (even for custom `Client`), TLS 1.2+,
+  IMDS (`169.254.0.0/16`, `fe80::/10`) and NAT64 (`64:ff9b::/96`) ALWAYS blocked even under
+  `AllowPrivate: true`, CGNAT `100.64.0.0/10` / benchmarking / reserved / doc ranges blocked
+  when `AllowPrivate: false`, 4 MiB body cap, metadata-first L3 budgeting with `[TRUNCATED]`
+  marker, nonce-fenced inline case files, stateless `BuildL3InlinePromptWithNonce`, and
+  `ModelsCorrelated()` helper. `ReconcileTriage`/`ReconcileL3` enforce real confidence thresholds
+  (`0.70`/`0.60`/`0.65`) and never emit false `"guardian+l2+l3 benign consensus"` when L2 disagreed.
   No vendor-domain bans in product code (owner may choose any endpoint).
 - Credentials by reference only: `--triage-api-key-env NAME` (env var name, never
   the value), keychain on macOS, none for loopback. Keys never in argv/logs/config.
@@ -236,20 +239,15 @@ the owner answers the §11 decisions.
   + orchestrator-curated ledger (this file). Do not force board chatter onto
   disjoint parallel slices.
 
-## 11. Open items / owner decisions
+## 11. Open items / post-v1.0-rc.1 decisions
 
-1. LICENSE file + first release tag authority (none exists; installer/release
-   pipeline is ready but intentionally untagged).
-2. Code signing: Apple Developer ID notarization, Windows Authenticode (paid
-   identities) or ship unsigned with documented friction.
-3. Website host/domain for Milestone 5 + agent-install prompt publication.
-4. Capsem authority/retention decisions before any adapter work (§9).
-5. Known residuals: Muse/OMP subprocess env inheritance is broader than the
-   HTTP runner's; OMP daily caps are process-global (not store-backed like Muse);
-   Windows notifications/browser-open are no-ops (honest gaps, not silent wins);
-   Gleaner single-snapshot resume limitation (§4); degraded shell_parse fails
-   tune closed by design.
-6. Next sensible slices: tag v0.1.0-rc.1 unsigned and exercise installers on
-   clean macOS/Linux/Windows hosts; expand windows-test exclusions as demo/gleaner
-   fixtures get ported; cost_status persistence on usage records if USD caps
-   for generic runners become a product requirement.
+1. Code signing: Apple Developer ID notarization, Windows Authenticode (paid
+   identities) — unsigned friction currently documented on `site/index.html` and `docs/getting-started.md`.
+2. Website hosting/domain for `site/index.html` (e.g. GitHub Pages or custom domain).
+3. Capsem v1.5 proof & authority/retention decisions before any adapter work (§9).
+4. Known residuals: Muse/OMP subprocess env inheritance is broader than the
+   HTTP runner's; OMP daily caps are process-global; Windows desktop notifications
+   remain no-op (browser open now works via loopback-validated `rundll32`);
+   Gleaner `audit`/`tune` remain checkout-only with single-snapshot sequential resume;
+   degraded `shell_parse` fails tune closed by design; `CostStatus` persistence
+   and bounded 429/5xx HTTP retries deferred post-RC.

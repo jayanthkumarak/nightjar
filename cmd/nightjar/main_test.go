@@ -532,3 +532,210 @@ func TestZDRBlocksRemoteOpenAICompatAllowsLoopback(t *testing.T) {
 		t.Fatal("runner = nil, want openai-compat runner for loopback endpoint")
 	}
 }
+
+// Watch and Cockpit triage defaults to off unless config.yaml sets triage;
+// an explicit config value wins over the built-in default (CLI flags still
+// override both, since flag defaults only seed the initial value).
+func TestWatchAndCockpitDefaultTriageIsOff(t *testing.T) {
+	if got := triageDefaultFromConfig(UserConfig{}); got != "off" {
+		t.Fatalf("triageDefaultFromConfig(empty) = %q, want %q", got, "off")
+	}
+	if got := triageDefaultFromConfig(UserConfig{Triage: "muse"}); got != "muse" {
+		t.Fatalf("triageDefaultFromConfig(triage=muse) = %q, want %q", got, "muse")
+	}
+}
+
+// A plaintext-secret-shaped key in config.yaml must be rejected with a
+// clear error that names the offending key and the safe alternative.
+func TestLoadUserConfigRejectsPlaintextAPIKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("api_key: sk-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := LoadUserConfig(path)
+	if err == nil {
+		t.Fatal("LoadUserConfig with api_key: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "plaintext secret key") || !strings.Contains(err.Error(), `"api_key"`) {
+		t.Fatalf("error = %q, want plaintext-secret error naming api_key", err.Error())
+	}
+	// Nested maps, sequence items, and hyphenated secret keys must also be rejected.
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"nested_map", "extra:\n  api_key: sk-live-123\n", `"api_key"`},
+		{"hyphen_key", "x-api-key: sk-live-123\n", `"x-api-key"`},
+		{"sequence_map", "items:\n  - auth_token: tok-123\n", `"auth_token"`},
+	} {
+		p := filepath.Join(t.TempDir(), tc.name+".yaml")
+		if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadUserConfig(p); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want error naming %s", tc.name, err, tc.want)
+		}
+	}
+	// Naming the env var that holds the key stays allowed.
+	allowed := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(allowed, []byte("triage_api_key_env: PERPLEXITY_API_KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, exists, err := LoadUserConfig(allowed)
+	if err != nil {
+		t.Fatalf("LoadUserConfig with triage_api_key_env: %v", err)
+	}
+	if !exists || cfg.TriageAPIKeyEnv != "PERPLEXITY_API_KEY" {
+		t.Fatalf("cfg = %+v exists=%v, want TriageAPIKeyEnv=PERPLEXITY_API_KEY exists=true", cfg, exists)
+	}
+	// A missing file loads as empty defaults, not an error.
+	if _, exists, err := LoadUserConfig(filepath.Join(t.TempDir(), "missing.yaml")); err != nil || exists {
+		t.Fatalf("missing file: exists=%v err=%v, want false, nil", exists, err)
+	}
+}
+
+// init writes a private (0600) config, refuses to clobber an existing one
+// without --force, and updates it with --force.
+func TestCmdInitCreatesPrivateConfigAndIsNonDestructive(t *testing.T) {
+	home := isolateCLIEnv(t)
+	path := filepath.Join(home, ".nightjar", "config.yaml")
+	if err := cmdInit([]string{"--non-interactive", "--config", path, "--triage", "off"}); err != nil {
+		t.Fatalf("cmdInit first run: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("config perm = %04o, want 0600", perm)
+		}
+	}
+	if err := cmdInit([]string{"--non-interactive", "--config", path, "--triage", "muse"}); err == nil {
+		t.Fatal("cmdInit second run without --force: expected already-exists error, got nil")
+	} else if !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("second run error = %q, want already-exists error", err.Error())
+	}
+	if err := cmdInit([]string{"--non-interactive", "--force", "--config", path, "--triage", "muse"}); err != nil {
+		t.Fatalf("cmdInit with --force: %v", err)
+	}
+	cfg, exists, err := LoadUserConfig(path)
+	if err != nil || !exists {
+		t.Fatalf("LoadUserConfig after force: exists=%v err=%v", exists, err)
+	}
+	if cfg.Triage != "muse" {
+		t.Fatalf("cfg.Triage = %q after --force, want muse", cfg.Triage)
+	}
+	if err := cmdInit([]string{"--non-interactive", "--config", filepath.Join(home, "other.yaml"), "--triage", "bogus"}); err == nil {
+		t.Fatal("cmdInit with invalid --triage: expected error, got nil")
+	}
+}
+
+// Doctor must work as a standalone binary outside a repository checkout:
+// local rules are absent, so it falls back to the embedded custom rules.
+func TestCmdDoctorStandaloneOutsideCheckout(t *testing.T) {
+	isolateCLIEnv(t)
+	t.Chdir(t.TempDir())
+	out, err := captureCLIStdout(t, func() error { return cmdDoctor([]string{}) })
+	if err != nil {
+		t.Fatalf("cmdDoctor outside checkout: %v", err)
+	}
+	if !strings.Contains(out, "embedded") {
+		t.Fatalf("doctor output missing embedded-rules line:\n%s", out)
+	}
+}
+
+func TestValidateLocalBrowserURL(t *testing.T) {
+	allowed := []string{
+		"http://127.0.0.1:7744",
+		"http://localhost:7744",
+		"http://[::1]:7744/cockpit",
+	}
+	for _, u := range allowed {
+		if !validateLocalBrowserURL(u) {
+			t.Errorf("validateLocalBrowserURL(%q) = false, want true", u)
+		}
+	}
+	rejected := []string{
+		"https://evil.example",
+		"file:///etc/passwd",
+		"http://127.0.0.1.evil.com",
+		"http://127.0.0.1@evil.example/",
+		"https://127.0.0.1:7744",
+		"not a url",
+	}
+	for _, u := range rejected {
+		if validateLocalBrowserURL(u) {
+			t.Errorf("validateLocalBrowserURL(%q) = true, want false", u)
+		}
+	}
+}
+
+// init must omit boolean keys the user did not explicitly set, so a
+// written config cannot silently disable notifications (notify) or
+// override NIGHTJAR_TRIAGE_OFFLINE / NIGHTJAR_ZDR with false.
+func TestInitThenLoadPreservesNotifyAndOfflineEnv(t *testing.T) {
+	home := isolateCLIEnv(t)
+	path := filepath.Join(home, ".nightjar", "config.yaml")
+	if err := cmdInit([]string{"--non-interactive", "--config", path, "--triage", "off"}); err != nil {
+		t.Fatalf("cmdInit: %v", err)
+	}
+	cfg, exists, err := LoadUserConfig(path)
+	if err != nil || !exists {
+		t.Fatalf("LoadUserConfig: exists=%v err=%v", exists, err)
+	}
+	if cfg.Notify != nil {
+		t.Fatalf("cfg.Notify = %v, want nil (unset)", *cfg.Notify)
+	}
+	if cfg.TriageOffline != nil {
+		t.Fatalf("cfg.TriageOffline = %v, want nil (unset)", *cfg.TriageOffline)
+	}
+	if cfg.ZDR != nil {
+		t.Fatalf("cfg.ZDR = %v, want nil (unset)", *cfg.ZDR)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"notify:", "triage_offline:", "zdr:"} {
+		if strings.Contains(string(data), key) {
+			t.Fatalf("written config contains %q, want key omitted:\n%s", key, data)
+		}
+	}
+}
+
+// A broken default config (forbidden plaintext secret key or YAML syntax
+// error) must fail closed: loadDefaultUserConfig returns the error instead
+// of silently dropping security-relevant settings like ignore_paths.
+func TestDefaultUserConfigFailsClosedOnSecretKeyOrSyntaxError(t *testing.T) {
+	home := isolateCLIEnv(t)
+	dir := filepath.Join(home, ".nightjar")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	secret := "api_key: sk-123\nignore_paths:\n  - /vault\nzdr: true\n"
+	if err := os.WriteFile(path, []byte(secret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadDefaultUserConfig(); err == nil {
+		t.Fatal("loadDefaultUserConfig with api_key: expected error, got nil (fail-open)")
+	}
+	if err := os.WriteFile(path, []byte("triage: [unterminated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadDefaultUserConfig(); err == nil {
+		t.Fatal("loadDefaultUserConfig with YAML syntax error: expected error, got nil (fail-open)")
+	}
+	if err := os.WriteFile(path, []byte("triage: off\nignore_paths:\n  - /vault\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadDefaultUserConfig()
+	if err != nil {
+		t.Fatalf("loadDefaultUserConfig with valid config: %v", err)
+	}
+	if len(cfg.IgnorePaths) != 1 || cfg.IgnorePaths[0] != "/vault" {
+		t.Fatalf("cfg.IgnorePaths = %v, want [/vault]", cfg.IgnorePaths)
+	}
+}

@@ -17,6 +17,11 @@ const (
 	VerdictConfirmedMalicious = "confirmed_malicious"
 	VerdictSuspicious         = "suspicious"
 	VerdictBenign             = "benign"
+
+	// Confidence thresholds governing triage escalation and resolution.
+	L2BenignMinConfidence   = 0.70
+	L2TPVerifyMinConfidence = 0.60
+	L3ResolvedMinConfidence = 0.65
 )
 
 // Decision is the authoritative pre-triage deterministic + L1 verdict.
@@ -93,8 +98,10 @@ type TriageSummary struct {
 // and disagreement alarms applied.
 type ReconciledDecision struct {
 	Decision
-	TriageDisagreement bool   `json:"triage_disagreement"`
-	DisagreementReason string `json:"disagreement_reason,omitempty"`
+	TriageDisagreement   bool   `json:"triage_disagreement"`
+	DisagreementReason   string `json:"disagreement_reason,omitempty"`
+	L2Disposition        string `json:"l2_disposition,omitempty"`
+	SameModelCorrelation bool   `json:"same_model_correlation,omitempty"`
 }
 
 // SeverityRank maps severity names to an ordinal scale.
@@ -316,7 +323,10 @@ func FormatLensSummary(scores map[string]float64) string {
 // Wonder L3 is invoked selectively: ONLY on genuine L1/L2 contradiction,
 // genuine uncertainty over elevated risk, or Guardian-corroborated critical breaches.
 func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
-	out := ReconciledDecision{Decision: base}
+	out := ReconciledDecision{
+		Decision:      base,
+		L2Disposition: strings.ToLower(strings.TrimSpace(l2.Disposition)),
+	}
 	// Reset L3 flag so selective post-L2 routing governs escalation rather than
 	// unconditionally consulting Wonder on every critical/high rule match.
 	out.ShouldEscalateL3 = false
@@ -337,10 +347,11 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 		SeverityRank(base.SeverityFloor) >= SeverityRank("high")
 
 	if strings.EqualFold(l2.Disposition, "likely_benign") {
+		lowConfidenceBenign := l2.HasConfidence && l2.Confidence < L2BenignMinConfidence
 		// When Guardian and L2 agree the session is benign developer
-		// activity, do NOT wake Wonder L3 or raise a false disagreement alarm.
-		// The audit record and floor remain visible.
-		if base.GuardianStronglyBenign() {
+		// activity with sufficient confidence, do NOT wake L3 or raise a
+		// false disagreement alarm. The audit record and floor remain visible.
+		if base.GuardianStronglyBenign() && !(lowConfidenceBenign && SeverityRank(base.SeverityFloor) >= SeverityRank("medium")) {
 			if out.Reason != "" {
 				out.Reason += "; guardian+l2 benign consensus"
 			} else {
@@ -351,7 +362,7 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 		if highConfidence {
 			// Potential indirect prompt-injection hijack of L2 (or offline critical
 			// floor without Guardian confirmation)! Preserve floor, raise loud
-			// disagreement flag, and escalate to Wonder L3 deep investigation.
+			// disagreement flag, and escalate to L3 deep investigation.
 			out.TriageDisagreement = true
 			if base.GuardianCorroboratesThreat() {
 				out.DisagreementReason = fmt.Sprintf("L2 returned likely_benign while Guardian scored elevated threat (malicious=%.2f, specialist=%.2f, aligned=%.2f)",
@@ -361,6 +372,17 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 			}
 			out.ShouldEscalateL3 = true
 			return out
+		}
+		// Low-confidence L2 benign dismissal on a non-benign or medium+
+		// alert cannot close the alert cleanly: escalate to L3.
+		if lowConfidenceBenign && (base.Verdict != VerdictBenign || SeverityRank(base.SeverityFloor) >= SeverityRank("medium") || SeverityRank(out.Severity) >= SeverityRank("medium")) {
+			out.ShouldEscalateL3 = true
+			note := fmt.Sprintf("L2 likely_benign confidence %.0f%% below %.0f%% threshold", l2.Confidence*100, L2BenignMinConfidence*100)
+			if out.Reason != "" {
+				out.Reason += "; " + note
+			} else {
+				out.Reason = note
+			}
 		}
 		return out
 	}
@@ -377,11 +399,20 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 
 	if strings.EqualFold(l2.Disposition, "true_positive") {
 		// Straightforward high true_positives handled cleanly by L2 do not auto-burn
-		// Wonder L3 (owner can trigger on-demand deep investigation anytime).
-		// Auto-escalate to Wonder L3 only for critical active compromises corroborated
-		// by Guardian (or unscored offline critical breaches).
+		// L3 (owner can trigger on-demand deep investigation anytime).
+		// Auto-escalate to L3 for critical active compromises corroborated
+		// by Guardian (or unscored offline critical breaches), or when L2
+		// reports low confidence on a high/critical alert.
 		if SeverityRank(out.Severity) >= SeverityRank("critical") && (!base.GuardianScored || base.GuardianCorroboratesThreat()) {
 			out.ShouldEscalateL3 = true
+		} else if l2.HasConfidence && l2.Confidence < L2TPVerifyMinConfidence && SeverityRank(out.Severity) >= SeverityRank("high") {
+			out.ShouldEscalateL3 = true
+			note := fmt.Sprintf("L2 true_positive confidence %.0f%% below %.0f%% verify threshold", l2.Confidence*100, L2TPVerifyMinConfidence*100)
+			if out.Reason != "" {
+				out.Reason += "; " + note
+			} else {
+				out.Reason = note
+			}
 		}
 		return out
 	}
@@ -408,14 +439,47 @@ func ReconcileL3(base ReconciledDecision, l3 TriageSummary) ReconciledDecision {
 	highConfidence := base.Verdict == VerdictConfirmedMalicious ||
 		base.GuardianMalicious >= 0.75 ||
 		SeverityRank(base.SeverityFloor) >= SeverityRank("high")
+	lowConfL3 := ""
+	isLowConfL3 := l3.HasConfidence && l3.Confidence < L3ResolvedMinConfidence
+	if isLowConfL3 {
+		lowConfL3 = fmt.Sprintf(" (L3 low-confidence %.0f%%)", l3.Confidence*100)
+	}
 	if strings.EqualFold(l3.Disposition, "likely_benign") {
+		if isLowConfL3 {
+			// A low-confidence L3 benign dismissal must never clear an
+			// existing disagreement or claim benign consensus.
+			if highConfidence && !out.TriageDisagreement {
+				out.TriageDisagreement = true
+				out.DisagreementReason = "L3 returned low-confidence likely_benign against a high-confidence security floor" + lowConfL3
+			}
+			note := "L3 likely_benign" + lowConfL3
+			if out.TriageDisagreement {
+				note += "; disagreement preserved"
+			}
+			if out.Reason != "" {
+				out.Reason += "; " + note
+			} else {
+				out.Reason = note
+			}
+			return out
+		}
 		if base.GuardianStronglyBenign() {
 			out.TriageDisagreement = false
 			out.DisagreementReason = ""
-			if out.Reason != "" {
-				out.Reason += "; guardian+l2+l3 benign consensus"
+			var note string
+			if !base.TriageDisagreement && strings.EqualFold(base.L2Disposition, "likely_benign") {
+				note = "guardian+l2+l3 benign consensus"
 			} else {
-				out.Reason = "guardian+l2+l3 benign consensus"
+				prior := strings.TrimSpace(base.L2Disposition)
+				if prior == "" {
+					prior = "absent"
+				}
+				note = fmt.Sprintf("L3 likely_benign (resolved L2 %s; Guardian strongly benign)", prior)
+			}
+			if out.Reason != "" {
+				out.Reason += "; " + note
+			} else {
+				out.Reason = note
 			}
 			return out
 		}
@@ -438,9 +502,9 @@ func ReconcileL3(base ReconciledDecision, l3 TriageSummary) ReconciledDecision {
 	disp := strings.ToLower(strings.TrimSpace(l3.Disposition))
 	if disp != "" {
 		if out.Reason != "" {
-			out.Reason += "; L3 " + disp
+			out.Reason += "; L3 " + disp + lowConfL3
 		} else {
-			out.Reason = "l3 " + disp
+			out.Reason = "l3 " + disp + lowConfL3
 		}
 	}
 	return out

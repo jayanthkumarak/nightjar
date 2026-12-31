@@ -349,6 +349,75 @@ func TestEvaluateSessionRecordsSkippedCooldownStage(t *testing.T) {
 	}
 }
 
+func TestEvaluateSessionRecordsNotConfiguredAndNotRequiredStages(t *testing.T) {
+	ctx := context.Background()
+
+	// Nil triage runner on an alerting (critical-floor) session that
+	// requires L2: exactly one not_configured L2 stage with provider none.
+	st1, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st1.Close()
+	seedCriticalSession(t, st1)
+	p1, err := New(Config{Store: st1})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if _, err := p1.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+		t.Fatalf("EvaluateSession (nil triage): %v", err)
+	}
+	stages1, err := st1.GetTriageStages(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("GetTriageStages (nil triage): %v", err)
+	}
+	if len(stages1) != 1 || stages1[0].Tier != "L2" || stages1[0].Status != store.TriageStageStatusNotConfigured || stages1[0].Provider != "none" {
+		t.Fatalf("nil-triage stages = %+v, want one L2 not_configured/none stage", stages1)
+	}
+
+	// Non-nil triage runner, but the session does not require L2 (only a
+	// low-severity signal fired, so the verdict stays benign): exactly one
+	// not_required L2 stage and no triage calls.
+	st2, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st2.Close()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	batch := normalize.Batch{
+		Events: []normalize.AgentEvent{{
+			DedupeKey: "dev1:event:e1", DeviceID: "dev1", SessionKey: "dev1:ses_low",
+			SessionID: "ses_low", SessionTreeID: "tree_low", TS: now, ReceivedAt: now,
+			EventID: "e1", Agent: "codex", Kind: "file.read", Actor: "assistant",
+			ProjectPath: "/work/app", Target: "/work/app/README.md",
+		}},
+		Signals: []normalize.Signal{{
+			SignalID: "sig_low_1", SessionKey: "dev1:ses_low", TS: now,
+			EventID: "e1", Source: "numbat", Score: 0.1, Category: "test", Severity: "low",
+		}},
+	}
+	if _, err := st2.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	fake := &fakeTriageRunner{}
+	p2, err := New(Config{Store: st2, Triage: fake})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if _, err := p2.EvaluateSession(ctx, "dev1:ses_low"); err != nil {
+		t.Fatalf("EvaluateSession (not required): %v", err)
+	}
+	if fake.l2Calls != 0 || fake.l3Calls != 0 {
+		t.Fatalf("triage calls = L2 %d, L3 %d, want 0 when L2 not required", fake.l2Calls, fake.l3Calls)
+	}
+	stages2, err := st2.GetTriageStages(ctx, "dev1:ses_low")
+	if err != nil {
+		t.Fatalf("GetTriageStages (not required): %v", err)
+	}
+	if len(stages2) != 1 || stages2[0].Tier != "L2" || stages2[0].Status != store.TriageStageStatusNotRequired {
+		t.Fatalf("not-required stages = %+v, want one L2 not_required stage", stages2)
+	}
+}
 func TestProviderNameAndErrorClassHelpers(t *testing.T) {
 	tiered := triage.NewTieredRunner(&triage.MuseRunner{}, &triage.AgentAPIRunner{})
 	if got := triage.ProviderName(tiered, "L2"); got != "muse" {

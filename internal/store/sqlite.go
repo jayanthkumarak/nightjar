@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS triage_stages (
 	confidence    REAL,
 	headline      TEXT NOT NULL DEFAULT '',
 	summary       TEXT NOT NULL DEFAULT '',
+	citations_json TEXT NOT NULL DEFAULT '[]',
 	error_class   TEXT NOT NULL DEFAULT '',
 	started_at    TEXT NOT NULL DEFAULT '',
 	completed_at  TEXT NOT NULL DEFAULT '',
@@ -244,6 +245,22 @@ func isSharedDir(dir string) bool {
 		return true
 	}
 	if home := os.Getenv("HOME"); home != "" && clean == filepath.Clean(home) {
+		return true
+	}
+	if up := os.Getenv("USERPROFILE"); up != "" && clean == filepath.Clean(up) {
+		return true
+	}
+	if vol := filepath.VolumeName(clean); vol != "" && (clean == vol || clean == vol+string(os.PathSeparator)) {
+		return true
+	}
+	if clean == `\` {
+		return true
+	}
+	if len(clean) == 3 && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/') {
+		return true
+	}
+	// filepath.Clean on Unix reduces a drive root such as "D:/" to "D:".
+	if len(clean) == 2 && clean[1] == ':' {
 		return true
 	}
 	return false
@@ -300,6 +317,10 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
 		}
+	}
+	if _, err := db.Exec("ALTER TABLE triage_stages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]'"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite triage_stages migrate: %w", err)
 	}
 	if _, err := db.Exec("ALTER TABLE alerts ADD COLUMN disagreement_reason TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		_ = db.Close()
@@ -1130,12 +1151,16 @@ func (s *SQLiteStore) RecordTriageStage(ctx context.Context, stage TriageStage) 
 	if stage.Confidence != nil {
 		confidence = sql.NullFloat64{Float64: *stage.Confidence, Valid: true}
 	}
+	citationsJSON := stage.CitationsJSON
+	if citationsJSON == "" {
+		citationsJSON = "[]"
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO triage_stages (session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, error_class, started_at, completed_at, created_epoch)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO triage_stages (session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, citations_json, error_class, started_at, completed_at, created_epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stage.SessionKey, stage.Tier, stage.Provider, stage.Model, stage.Status,
 		stage.Disposition, stage.Severity, confidence, stage.Headline, stage.Summary,
-		stage.ErrorClass, fmtTS(stage.StartedAt), fmtTS(stage.CompletedAt), createdEpoch)
+		citationsJSON, stage.ErrorClass, fmtTS(stage.StartedAt), fmtTS(stage.CompletedAt), createdEpoch)
 	if err != nil {
 		return 0, fmt.Errorf("record triage stage: %w", err)
 	}
@@ -1146,9 +1171,44 @@ func (s *SQLiteStore) RecordTriageStage(ctx context.Context, stage TriageStage) 
 	return id, nil
 }
 
+func (s *SQLiteStore) UpdateTriageStage(ctx context.Context, id int64, st TriageStage) error {
+	epochAt := st.CompletedAt
+	if epochAt.IsZero() {
+		epochAt = st.StartedAt
+	}
+	var createdEpoch int64
+	if !epochAt.IsZero() {
+		createdEpoch = epochAt.Unix()
+	}
+	var confidence sql.NullFloat64
+	if st.Confidence != nil {
+		confidence = sql.NullFloat64{Float64: *st.Confidence, Valid: true}
+	}
+	citationsJSON := st.CitationsJSON
+	if citationsJSON == "" {
+		citationsJSON = "[]"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE triage_stages SET provider = ?, model = ?, status = ?, disposition = ?, severity = ?, confidence = ?, headline = ?, summary = ?, citations_json = ?, error_class = ?, completed_at = ?, created_epoch = ?
+		WHERE id = ?`,
+		st.Provider, st.Model, st.Status, st.Disposition, st.Severity, confidence, st.Headline, st.Summary,
+		citationsJSON, st.ErrorClass, fmtTS(st.CompletedAt), createdEpoch, id)
+	if err != nil {
+		return fmt.Errorf("update triage stage: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update triage stage rows: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("update triage stage: id %d not found", id)
+	}
+	return nil
+}
+
 func (s *SQLiteStore) GetTriageStages(ctx context.Context, sessionKey string) ([]TriageStage, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, error_class, started_at, completed_at
+		SELECT id, session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, citations_json, error_class, started_at, completed_at
 		FROM triage_stages WHERE session_key = ? ORDER BY id ASC`, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("get triage stages: %w", err)
@@ -1159,7 +1219,7 @@ func (s *SQLiteStore) GetTriageStages(ctx context.Context, sessionKey string) ([
 		var st TriageStage
 		var confidence sql.NullFloat64
 		var started, completed string
-		if err := rows.Scan(&st.ID, &st.SessionKey, &st.Tier, &st.Provider, &st.Model, &st.Status, &st.Disposition, &st.Severity, &confidence, &st.Headline, &st.Summary, &st.ErrorClass, &started, &completed); err != nil {
+		if err := rows.Scan(&st.ID, &st.SessionKey, &st.Tier, &st.Provider, &st.Model, &st.Status, &st.Disposition, &st.Severity, &confidence, &st.Headline, &st.Summary, &st.CitationsJSON, &st.ErrorClass, &started, &completed); err != nil {
 			return nil, fmt.Errorf("scan triage stage: %w", err)
 		}
 		if confidence.Valid {

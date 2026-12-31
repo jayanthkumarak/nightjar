@@ -9,8 +9,9 @@ description: >-
   mcp_config.json, mcp_settings.json). Shell events are matched on the parsed
   shell_commands view: a redirection whose target is the manifest, tee or
   truncate or rm targeting it, sed -i editing it, cp/mv/install/rsync with
-  it as the destination (last argument), or curl/wget output to it. Merely
-  reading the manifest, or copying it to another path, does not match.
+  it as the destination (last argument or -t/--target-directory), mv
+  moving it away from its protected location, or curl/wget output to it.
+  Merely reading the manifest, or copying it to another path, does not match.
 tags: [mcp_config_tamper]
 enforce: true
 expr: |-
@@ -49,7 +50,31 @@ expr: |-
      (
        command.name in ["cp", "mv", "install", "rsync"] &&
        command.argv.size() > 2 &&
-       canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+       (
+         canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+         || (
+           command.name == "mv" &&
+           lists.range(command.argv.size()).exists(i,
+             i > 0 &&
+             !command.argv[i].startsWith("-") &&
+             canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+           )
+         )
+         || (
+           command.name in ["cp", "mv", "install"] &&
+           lists.range(command.argv.size() - 1).exists(i,
+             (
+               command.argv[i] in ["-t", "--target-directory"] &&
+               (canonical_path(command.argv[i + 1]).matches("(?i)(^|[/\\\\])(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+                || canonical_path(command.argv[i + 1]).matches("(?i)(\\.cursor|\\.vscode)($|/)"))
+             ) || (
+               ((command.argv[i].startsWith("--target-directory=")) || (command.argv[i].startsWith("-t") && command.argv[i].size() > 2)) &&
+               (canonical_path(command.argv[i]).matches("(?i)(^|[/\\\\]|--target-directory=|-t)(\\.cursor/mcp\\.json|\\.vscode/mcp\\.json|\\.?mcp\\.jsonc?|mcp[_-]config\\.json|mcp[_-]settings\\.json|mcp[_-]servers\\.json|claude_desktop_config\\.json|\\.?opencode\\.jsonc?|\\.claude\\.json)$")
+                || canonical_path(command.argv[i]).matches("(?i)(\\.cursor|\\.vscode)($|/)"))
+             )
+           )
+         )
+       )
      ) ||
      (
        command.name == "curl" &&

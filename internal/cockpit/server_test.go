@@ -1196,6 +1196,103 @@ func TestCockpitDeepTriageScrubsWebIntelIgnorePaths(t *testing.T) {
 	}
 }
 
+func TestEnrichedAlertFlagsSameModelCorrelation(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	seed := func(t *testing.T, alertID, sessionKey, l2Provider, l2Model, l3Provider, l3Model string) {
+		t.Helper()
+		if err := st.UpsertAlert(ctx, store.AlertRecord{
+			AlertID:       alertID,
+			SessionKey:    sessionKey,
+			SessionTreeID: "tree_" + sessionKey,
+			Agent:         "pi",
+			Verdict:       "confirmed_malicious",
+			Severity:      "critical",
+			SeverityFloor: "critical",
+			Reason:        "test",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", alertID, err)
+		}
+		conf := 0.9
+		for _, stage := range []store.TriageStage{
+			{
+				SessionKey: sessionKey, Tier: "L2", Provider: l2Provider, Model: l2Model,
+				Status: store.TriageStageStatusCompleted, Disposition: "true_positive",
+				Severity: "high", Confidence: &conf, Headline: "l2 headline", Summary: "l2 summary",
+				StartedAt: now, CompletedAt: now.Add(time.Minute),
+			},
+			{
+				SessionKey: sessionKey, Tier: "L3", Provider: l3Provider, Model: l3Model,
+				Status: store.TriageStageStatusCompleted, Disposition: "true_positive",
+				Severity: "critical", Confidence: &conf, Headline: "l3 headline", Summary: "l3 summary",
+				StartedAt: now.Add(2 * time.Minute), CompletedAt: now.Add(3 * time.Minute),
+			},
+		} {
+			if _, err := st.RecordTriageStage(ctx, stage); err != nil {
+				t.Fatalf("RecordTriageStage %s/%s: %v", sessionKey, stage.Tier, err)
+			}
+		}
+	}
+	// Same provider+model (case-insensitively) across L2 and L3: correlated.
+	seed(t, "alt_corr_1", "ses_corr", "muse", "ember-1", "MUSE", "EMBER-1")
+	// Distinct L3 model: independent verification, not correlated.
+	seed(t, "alt_corr_2", "ses_distinct", "muse", "ember-1", "muse", "wonder-1")
+	// Cross-provider same model (omp L2 wrapping muse-ember-1.1, muse L3
+	// calling the same model): still correlated, not independent.
+	seed(t, "alt_corr_3", "ses_xprov", "omp", "muse-ember-1.1", "muse", "MUSE-EMBER-1.1")
+
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/alerts")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Alerts []cockpit.EnrichedAlert `json:"alerts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/alerts: %v", err)
+	}
+	bySession := make(map[string]cockpit.EnrichedAlert, len(body.Alerts))
+	for _, a := range body.Alerts {
+		bySession[a.SessionKey] = a
+	}
+	corr, ok := bySession["ses_corr"]
+	if !ok {
+		t.Fatalf("alerts = %+v, want ses_corr alert", body.Alerts)
+	}
+	if !corr.SameModelCorrelation {
+		t.Fatalf("ses_corr SameModelCorrelation = false, want true (same provider+model L2/L3), stages=%+v", corr.TriageStages)
+	}
+	distinct, ok := bySession["ses_distinct"]
+	if !ok {
+		t.Fatalf("alerts = %+v, want ses_distinct alert", body.Alerts)
+	}
+	if distinct.SameModelCorrelation {
+		t.Fatalf("ses_distinct SameModelCorrelation = true, want false (distinct models), stages=%+v", distinct.TriageStages)
+	}
+	xprov, ok := bySession["ses_xprov"]
+	if !ok {
+		t.Fatalf("alerts = %+v, want ses_xprov alert", body.Alerts)
+	}
+	if !xprov.SameModelCorrelation {
+		t.Fatalf("ses_xprov SameModelCorrelation = false, want true (cross-provider same model L2/L3), stages=%+v", xprov.TriageStages)
+	}
+}
 func TestCockpitAlertsIncludeTriageStages(t *testing.T) {
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
 	if err != nil {

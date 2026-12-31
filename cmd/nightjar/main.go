@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -50,6 +51,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
+	"github.com/jayanthkumarak/nightjar/policy"
 )
 
 // version is set at release time via the -X main.version ldflag.
@@ -168,6 +170,8 @@ func main() {
 		err = cmdCockpit(args)
 	case "doctor":
 		err = cmdDoctor(args)
+	case "init":
+		err = cmdInit(args)
 	case "show":
 		err = cmdShow(args)
 	case "investigate":
@@ -218,6 +222,7 @@ Usage:
   nightjar up      [flags]               Start the full live Nightjar system (Numbat watcher + tamper guard + live Cockpit)
   nightjar cockpit [flags]               Serve the local loopback Cockpit UI + JSON/SSE API over an existing SQLite DB
   nightjar doctor  [--repo DIR]          Verify Numbat, PERPLEXITY_API_KEY, Muse, Gleaner, Tern, and 12-agent coverage
+  nightjar init    [flags]               Write ~/.nightjar/config.yaml (0600, never raw API keys) and print next steps
   nightjar show    [--addr HOST:PORT]    Print a ~20-token posture summary + Cockpit URL (for OMP, Muse, Tern, Claude)
   nightjar investigate [flags] [query]   Web-grounded threat check via Perplexity Agent API (POST /v1/agent)
   nightjar update  [flags]               Check or install SHA-256-verified Numbat & Gleaner updates
@@ -592,8 +597,120 @@ func acquireSingleInstanceLock(dbPath string) (*os.File, error) {
 	return f, nil
 }
 
+// triageDefaultFromConfig resolves the --triage flag default: config.yaml's
+// triage wins when set, otherwise triage is off. An explicit CLI --triage
+// always overrides because flag defaults only seed the initial value.
+func triageDefaultFromConfig(cfg UserConfig) string {
+	if v := strings.TrimSpace(cfg.Triage); v != "" {
+		return v
+	}
+	return "off"
+}
+
+// stringDefaultFromConfig returns v when non-empty, else fallback.
+func stringDefaultFromConfig(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return v
+	}
+	return fallback
+}
+
+// userConfigBool returns *p when the config key was set (non-nil, even
+// explicitly false), else fallback.
+func userConfigBool(p *bool, fallback bool) bool {
+	if p != nil {
+		return *p
+	}
+	return fallback
+}
+
+// ignorePathsDefaultFromConfig resolves the --ignore-paths flag default:
+// the environment wins, then config.yaml ignore_paths, else empty.
+func ignorePathsDefaultFromConfig(cfg UserConfig, envDefault string) string {
+	if strings.TrimSpace(envDefault) != "" {
+		return envDefault
+	}
+	if len(cfg.IgnorePaths) > 0 {
+		return strings.Join(cfg.IgnorePaths, ",")
+	}
+	return ""
+}
+
+// cmdInit writes ~/.nightjar/config.yaml (0600) from flags. It never
+// prompts (--non-interactive is accepted for scripted use) and never
+// stores raw API keys: only the name of the env var holding a triage key.
+func cmdInit(args []string) error {
+	defPath, err := DefaultConfigPath()
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	cfgPath := fs.String("config", defPath, "Path to config.yaml to write (default ~/.nightjar/config.yaml)")
+	_ = fs.Bool("non-interactive", false, "Accepted for scripted use; init never prompts")
+	triageMode := fs.String("triage", "off", "Default triage mode: off | auto | muse | omp | perplexity-agent | openai-compat")
+	l2Provider := fs.String("l2-provider", "", "L2 triage provider override: muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", "", "L3 triage provider override: muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Model := fs.String("l2-model", "", "L2 triage model ID (empty = built-in default)")
+	l3Model := fs.String("l3-model", "", "L3 triage model ID (empty = built-in default)")
+	triageBaseURL := fs.String("triage-base-url", "", "OpenAI-compatible triage base URL (openai-compat provider)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", "", "Name of the environment variable holding the triage API key (never the key itself)")
+	ignoreCSV := fs.String("ignore-paths", "", "Comma-separated directories never sent to external APIs")
+	zdr := fs.Bool("zdr", false, "Zero Data Retention mode")
+	notify := fs.Bool("notify", true, "Show macOS desktop notifications on alerts")
+	triageOffline := fs.Bool("triage-offline", false, "Force openai-compat triage loopback-only/offline")
+	addr := fs.String("addr", "127.0.0.1:7744", "Loopback Cockpit bind address")
+	force := fs.Bool("force", false, "Overwrite an existing config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	switch *triageMode {
+	case "off", "auto", "muse", "omp", "perplexity-agent", "openai-compat":
+	default:
+		return fmt.Errorf("invalid --triage %q: must be one of off|auto|muse|omp|perplexity-agent|openai-compat", *triageMode)
+	}
+	cfg := UserConfig{
+		Triage:          *triageMode,
+		L2Provider:      *l2Provider,
+		L3Provider:      *l3Provider,
+		L2Model:         *l2Model,
+		L3Model:         *l3Model,
+		TriageBaseURL:   *triageBaseURL,
+		TriageAPIKeyEnv: *triageAPIKeyEnv,
+		IgnorePaths:     splitCSV(*ignoreCSV),
+		Addr:            *addr,
+	}
+	// Only write boolean keys the user explicitly set; omitted keys stay
+	// nil in config.yaml so env vars and built-in defaults (notify=true,
+	// NIGHTJAR_TRIAGE_OFFLINE, NIGHTJAR_ZDR) keep working.
+	if setFlags["zdr"] {
+		cfg.ZDR = zdr
+	}
+	if setFlags["notify"] {
+		cfg.Notify = notify
+	}
+	if setFlags["triage-offline"] {
+		cfg.TriageOffline = triageOffline
+	}
+	if err := WriteUserConfig(*cfgPath, cfg, *force); err != nil {
+		return err
+	}
+	fmt.Printf("Wrote %s (0600)\n", *cfgPath)
+	fmt.Println("Next steps:")
+	fmt.Println("  nightjar doctor   # verify Numbat, Gleaner, and API key setup")
+	fmt.Println("  nightjar demo     # run the isolated offline demo")
+	fmt.Println("  nightjar up       # start live protection")
+	fmt.Println("  Set PERPLEXITY_API_KEY locally in your own shell or OS keychain — never paste raw API keys into config.yaml or chat.")
+	return nil
+}
+
 func cmdWatch(args []string) error {
 	defFile, defDB, defJSONL := defaultPaths()
+	userCfg, err := loadDefaultUserConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	filePath := fs.String("file", defFile, "Numbat NDJSON telemetry file to tail")
 	dbPath := fs.String("db", defDB, "SQLite WAL database path")
@@ -602,24 +719,24 @@ func cmdWatch(args []string) error {
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain / novel-domain Guardian lenses")
 	flaggedOnly := fs.Bool("flagged-only", false, "Only call Guardian when local hunts/Numbat rules fire (default false = liberal all-session scoring)")
-	triageMode := fs.String("triage", "auto", "Triage runner per tier: auto | muse | omp | perplexity-agent | openai-compat | off (auto = muse if installed, else agent API if configured, else off)")
-	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID")
-	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID")
-	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
-	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
-	triageOffline := fs.Bool("triage-offline", triageOfflineFromEnv(), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
-	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
+	triageMode := fs.String("triage", triageDefaultFromConfig(userCfg), "Triage runner per tier: auto | muse | omp | perplexity-agent | openai-compat | off (default: config.yaml triage, else off)")
+	l2Provider := fs.String("l2-provider", stringDefaultFromConfig(userCfg.L2Provider, ""), "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", stringDefaultFromConfig(userCfg.L3Provider, ""), "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Model := fs.String("l2-model", stringDefaultFromConfig(userCfg.L2Model, triage.DefaultL2Model), "L2 triage model ID")
+	l3Model := fs.String("l3-model", stringDefaultFromConfig(userCfg.L3Model, triage.DefaultL3Model), "L3 escalation model ID")
+	triageBaseURL := fs.String("triage-base-url", stringDefaultFromConfig(userCfg.TriageBaseURL, os.Getenv("NIGHTJAR_TRIAGE_BASE_URL")), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", stringDefaultFromConfig(userCfg.TriageAPIKeyEnv, os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV")), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
+	triageOffline := fs.Bool("triage-offline", userConfigBool(userCfg.TriageOffline, triageOfflineFromEnv()), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
+	ignoreCSV := fs.String("ignore-paths", ignorePathsDefaultFromConfig(userCfg, os.Getenv("NIGHTJAR_IGNORE_PATHS")), "Comma-separated directories never sent to external APIs")
 	watchCfgCSV := fs.String("watch-configs", "", "Comma-separated hook/MCP config files to SHA-256 tamper-monitor (defaults to auto-discover across all 12 agent families)")
-	notify := fs.Bool("notify", true, "Show macOS desktop notifications on alerts")
+	notify := fs.Bool("notify", userConfigBool(userCfg.Notify, true), "Show macOS desktop notifications on alerts")
 	pollMS := fs.Int("poll-ms", 1000, "File poll interval in milliseconds")
 	maxHr := fs.Int("max-calls-hour", 240, "Guardian API max calls per hour")
 	maxDay := fs.Int("max-calls-day", 2500, "Guardian API max calls per day")
 	maxUSD := fs.Float64("max-usd-day", 2.0, "Guardian API max estimated USD spend per day")
 	validateSchema := fs.Bool("validate-schema", false, "Validate every line against vendored Numbat 0.5.0 schema")
 	enableCockpit := fs.Bool("cockpit", false, "Also serve the embedded loopback Cockpit UI + SSE API")
-	cockpitAddr := fs.String("cockpit-addr", "127.0.0.1:7744", "Loopback address for the embedded Cockpit server")
+	cockpitAddr := fs.String("cockpit-addr", stringDefaultFromConfig(userCfg.Addr, "127.0.0.1:7744"), "Loopback address for the embedded Cockpit server")
 	// NJ-RT-26: cmdUp forwards to cmdWatch, so this flag covers `nightjar up` too.
 	allowNonLoopbackWatch := fs.Bool("allow-non-loopback", false, "Allow binding Cockpit to a non-loopback address (no LAN auth; explicit opt-in)")
 	openBrowser := fs.Bool("open", false, "Automatically open the Cockpit URL in the default browser")
@@ -677,7 +794,7 @@ func cmdWatch(args []string) error {
 	}
 
 	apiKey := agentapi.ResolveAPIKey()
-	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
@@ -889,21 +1006,25 @@ func cmdWatch(args []string) error {
 
 func cmdScan(args []string) error {
 	_, defDB, _ := defaultPaths()
+	userCfg, err := loadDefaultUserConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	dbPath := fs.String("db", defDB, "SQLite database path (use :memory: for ephemeral scan)")
 	deciderURL := fs.String("decider-url", os.Getenv("NIGHTJAR_DECIDER_URL"), "Guardian /v1/decisions base URL")
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain lenses")
 	scoreAll := fs.Bool("score-all", true, "Score all sessions liberally with Guardian when decider is configured")
-	triageMode := fs.String("triage", "off", "Triage runner during scan: off | muse | omp | perplexity-agent | openai-compat | auto")
-	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID (e.g. muse-ember-1.1 or muse-spark-1.3)")
-	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID (e.g. muse-wonder-1.0)")
-	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
-	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
-	triageOffline := fs.Bool("triage-offline", triageOfflineFromEnv(), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
-	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
+	triageMode := fs.String("triage", triageDefaultFromConfig(userCfg), "Triage runner during scan: off | muse | omp | perplexity-agent | openai-compat | auto (default: config.yaml triage, else off)")
+	l2Provider := fs.String("l2-provider", stringDefaultFromConfig(userCfg.L2Provider, ""), "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", stringDefaultFromConfig(userCfg.L3Provider, ""), "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Model := fs.String("l2-model", stringDefaultFromConfig(userCfg.L2Model, triage.DefaultL2Model), "L2 triage model ID (e.g. muse-ember-1.1 or muse-spark-1.3)")
+	l3Model := fs.String("l3-model", stringDefaultFromConfig(userCfg.L3Model, triage.DefaultL3Model), "L3 escalation model ID (e.g. muse-wonder-1.0)")
+	triageBaseURL := fs.String("triage-base-url", stringDefaultFromConfig(userCfg.TriageBaseURL, os.Getenv("NIGHTJAR_TRIAGE_BASE_URL")), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", stringDefaultFromConfig(userCfg.TriageAPIKeyEnv, os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV")), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
+	triageOffline := fs.Bool("triage-offline", userConfigBool(userCfg.TriageOffline, triageOfflineFromEnv()), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
+	ignoreCSV := fs.String("ignore-paths", ignorePathsDefaultFromConfig(userCfg, os.Getenv("NIGHTJAR_IGNORE_PATHS")), "Comma-separated directories never sent to external APIs")
 	eventsOnly := fs.Bool("events-only", false, "Skip Numbat finding records (pure event hunting)")
 	validateSchema := fs.Bool("validate-schema", false, "Validate records against vendored Numbat 0.5.0 schema")
 	asJSON := fs.Bool("json", false, "Emit JSON summary")
@@ -944,7 +1065,7 @@ func cmdScan(args []string) error {
 	defer st.Close()
 
 	apiKey := agentapi.ResolveAPIKey()
-	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
 	url := *deciderURL
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
@@ -1186,7 +1307,7 @@ func cmdAudit(args []string) error {
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
 	input := fs.String("input", defFile, "Numbat NDJSON log to redact and audit via Gleaner Mode 3 batch")
 	outDir := fs.String("out-dir", "", "Optional parent directory for a retained per-run export (default: unique private temp directory)")
-	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: bundled audit root)")
+	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: checkout task verified against embedded copy (requires git checkout))")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories excluded before export")
 	zdr := fs.Bool("zdr", zdrFromEnv(), "Set if your Perplexity org uses Zero Data Retention (blocks Batch API)")
 	dryRun := fs.Bool("dry-run", false, "Export pre-redacted NDJSON and print exact Gleaner command without executing")
@@ -1222,7 +1343,7 @@ func cmdTune(args []string) error {
 	defFile, _, _ := defaultPaths()
 	fs := flag.NewFlagSet("tune", flag.ContinueOnError)
 	input := fs.String("input", defFile, "Numbat NDJSON log for Mode 4 detector comparison")
-	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: bundled tune task root)")
+	cfgPath := fs.String("config", "", "Gleaner task root or .gleaner/<task>/task.json (must be committed; default: checkout task verified against embedded copy (requires git checkout))")
 	rulesDir := fs.String("rules-dir", "policy/rules", "Numbat YAML rules directory, passed to the Numbat comparator inside the cloned repo")
 	canary := fs.String("canary", "report", "Canary mode: report | open-prs (open-prs replays approved existing PRs; it does not create PRs)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories excluded before export")
@@ -1517,20 +1638,24 @@ func cmdUp(args []string) error {
 
 func cmdCockpit(args []string) error {
 	_, defDB, _ := defaultPaths()
+	userCfg, err := loadDefaultUserConfig()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("cockpit", flag.ContinueOnError)
 	dbPath := fs.String("db", defDB, "SQLite WAL database path")
-	addr := fs.String("addr", "127.0.0.1:7744", "Loopback bind address")
+	addr := fs.String("addr", stringDefaultFromConfig(userCfg.Addr, "127.0.0.1:7744"), "Loopback bind address")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "Allow binding Cockpit to a non-loopback address (no LAN auth; explicit opt-in)")
 	repo := fs.String("repo", ".", "Repository root")
-	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated IgnorePaths")
-	triageMode := fs.String("triage", "auto", "Triage runner: muse | omp | perplexity-agent | openai-compat | auto | off")
-	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
-	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID")
-	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID")
-	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
-	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
-	triageOffline := fs.Bool("triage-offline", triageOfflineFromEnv(), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
+	ignoreCSV := fs.String("ignore-paths", ignorePathsDefaultFromConfig(userCfg, os.Getenv("NIGHTJAR_IGNORE_PATHS")), "Comma-separated IgnorePaths")
+	triageMode := fs.String("triage", triageDefaultFromConfig(userCfg), "Triage runner: muse | omp | perplexity-agent | openai-compat | auto | off (default: config.yaml triage, else off)")
+	l2Provider := fs.String("l2-provider", stringDefaultFromConfig(userCfg.L2Provider, ""), "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", stringDefaultFromConfig(userCfg.L3Provider, ""), "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Model := fs.String("l2-model", stringDefaultFromConfig(userCfg.L2Model, triage.DefaultL2Model), "L2 triage model ID")
+	l3Model := fs.String("l3-model", stringDefaultFromConfig(userCfg.L3Model, triage.DefaultL3Model), "L3 escalation model ID")
+	triageBaseURL := fs.String("triage-base-url", stringDefaultFromConfig(userCfg.TriageBaseURL, os.Getenv("NIGHTJAR_TRIAGE_BASE_URL")), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", stringDefaultFromConfig(userCfg.TriageAPIKeyEnv, os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV")), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
+	triageOffline := fs.Bool("triage-offline", userConfigBool(userCfg.TriageOffline, triageOfflineFromEnv()), "Force openai-compat triage loopback-only/offline (default from NIGHTJAR_TRIAGE_OFFLINE)")
 	noOpen := fs.Bool("no-open", false, "Do not open browser automatically")
 	autoUpdateMode := fs.String("auto-update", defaultAutoUpdateMode(), "Toolchain auto-update policy for Numbat+Gleaner: check | auto | off")
 	updateInterval := fs.String("update-interval", "24h", "Background Numbat+Gleaner update check interval")
@@ -1555,7 +1680,7 @@ func cmdCockpit(args []string) error {
 	home, _ := os.UserHomeDir()
 	_, cfgs := agents.DiscoverInstalled(home, "")
 
-	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true"
+	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
 	apiKey := agentapi.ResolveAPIKey()
 	var gateCli cockpit.GateEvaluator
 	if apiKey != "" || os.Getenv("NIGHTJAR_DECIDER_URL") != "" {
@@ -1614,6 +1739,23 @@ func cmdCockpit(args []string) error {
 	return ck.ListenAndServe(ctx, *addr)
 }
 
+// isNightjarCheckout reports whether dir looks like a Nightjar git
+// checkout: a .git entry plus the Nightjar command source tree. The
+// Gleaner-backed commands (audit/tune) require such a checkout.
+func isNightjarCheckout(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cmd", "nightjar", "main.go")); err == nil {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	return err == nil && strings.Contains(string(data), "nightjar")
+}
+
 // cmdDoctor audits every piece of the local Nightjar stack (Numbat, custom YAML
 // rules, Perplexity Guardian key, Muse, Gleaner, Tern, and 12-agent configs).
 func cmdDoctor(args []string) error {
@@ -1626,15 +1768,28 @@ func cmdDoctor(args []string) error {
 	home, _ := os.UserHomeDir()
 	numbatFile, dbPath, _ := defaultPaths()
 
+	// checkBin resolves via preferredToolBin so the managed
+	// ~/.nightjar/bin/
+	// copy (including the .exe suffix on Windows) is detected.
 	checkBin := func(name string) string {
-		managed := filepath.Join(home, ".nightjar", "bin", name)
-		if fi, err := os.Stat(managed); err == nil && !fi.IsDir() {
-			return "OK (" + managed + " · managed by nightjar update)"
+		pref := preferredToolBin(name)
+		if strings.ContainsRune(pref, os.PathSeparator) {
+			return "OK (" + pref + " · managed by nightjar update)"
 		}
-		if p, err := exec.LookPath(name); err == nil {
+		if p, err := exec.LookPath(pref); err == nil {
 			return "OK (" + p + ")"
 		}
 		return "not found on PATH (run `nightjar update` or install manually)"
+	}
+	resolveToolBin := func(name string) string {
+		pref := preferredToolBin(name)
+		if strings.ContainsRune(pref, os.PathSeparator) {
+			return pref
+		}
+		if p, err := exec.LookPath(pref); err == nil {
+			return p
+		}
+		return ""
 	}
 
 	fmt.Println("Nightjar System Doctor")
@@ -1663,8 +1818,15 @@ func cmdDoctor(args []string) error {
 	}
 	if len(missing) == 0 {
 		fmt.Printf("  Custom Numbat YAML  : OK (%d/%d in %s)\n", found, len(ruleFiles), rulesDir)
+	} else if embedded, err := policy.EmbeddedCustomRules(); err == nil && len(embedded) == len(ruleFiles) {
+		fmt.Printf("  Custom Numbat YAML  : OK (%d/%d embedded — standalone binary; pass --repo \u003ccheckout\u003e for local YAML edits)\n", len(embedded), len(ruleFiles))
 	} else {
 		fmt.Printf("  Custom Numbat YAML  : %d/%d found in %s (missing: %s)\n", found, len(ruleFiles), rulesDir, strings.Join(missing, ", "))
+	}
+	if isNightjarCheckout(*repo) {
+		fmt.Printf("  Nightjar Checkout   : OK (%s is a Nightjar git checkout — `nightjar audit`/`tune` available)\n", *repo)
+	} else {
+		fmt.Printf("  Nightjar Checkout   : %s is not a Nightjar git checkout (standalone binary mode; `nightjar audit`/`tune` require a git checkout — pass --repo \u003ccheckout\u003e)\n", *repo)
 	}
 	if _, keySrc := agentapi.ResolveAPIKeyWithSource(); keySrc != "" {
 		switch keySrc {
@@ -1673,10 +1835,17 @@ func cmdDoctor(args []string) error {
 		case "env:PERPLEXITY_API_KEY":
 			fmt.Printf("  Perplexity API Key  : OK (PERPLEXITY_API_KEY set · powers both Guardian /v1/decisions & Agent API /v1/agent)\n")
 		default:
-			fmt.Printf("  Perplexity API Key  : OK (legacy PPLX_API_KEY set · prefer macOS Keychain or PERPLEXITY_API_KEY)\n")
+			fmt.Printf("  Perplexity API Key  : OK (legacy PPLX_API_KEY set · prefer PERPLEXITY_API_KEY)\n")
 		}
 	} else {
-		fmt.Printf("  Perplexity API Key  : missing (save in macOS Keychain with `security add-generic-password -U -a \"$USER\" -s %q -w` or export PERPLEXITY_API_KEY; `nightjar demo` works offline)\n", agentapi.KeychainService)
+		switch runtime.GOOS {
+		case "darwin":
+			fmt.Printf("  Perplexity API Key  : missing (save in macOS Keychain with `security add-generic-password -U -a \"$USER\" -s %q -w` or export PERPLEXITY_API_KEY; `nightjar demo` works offline)\n", agentapi.KeychainService)
+		case "windows":
+			fmt.Printf("  Perplexity API Key  : missing (set the PERPLEXITY_API_KEY environment variable locally — never in config.yaml; `nightjar demo` works offline)\n")
+		default:
+			fmt.Printf("  Perplexity API Key  : missing (export PERPLEXITY_API_KEY locally — never in config.yaml; `nightjar demo` works offline)\n")
+		}
 	}
 	// Check optional local Decider for Mac (no API key required on Apple Silicon).
 	if localDeciderReachable() {
@@ -1686,13 +1855,33 @@ func cmdDoctor(args []string) error {
 	}
 	fmt.Printf("  Muse Triage CLI     : %s\n", checkBin("muse"))
 	fmt.Printf("  OMP CLI             : %s\n", checkBin("omp"))
-	fmt.Printf("  Gleaner Batch CLI   : %s\n", checkBin("gleaner"))
+	if gleanerPath := resolveToolBin("gleaner"); gleanerPath != "" {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, probeErr := exec.CommandContext(probeCtx, gleanerPath, "--help").CombinedOutput()
+		probeCancel()
+		if probeErr == nil {
+			fmt.Printf("  Gleaner Batch CLI   : OK (%s · --help verified)\n", gleanerPath)
+		} else {
+			fmt.Printf("  Gleaner Batch CLI   : WARN (%s found but --help probe failed: %v)\n", gleanerPath, probeErr)
+		}
+	} else {
+		fmt.Printf("  Gleaner Batch CLI   : %s\n", checkBin("gleaner"))
+	}
 	fmt.Printf("  Toolchain Updater   : mode=%s (run `nightjar update --check` or `nightjar update --refresh-hooks`)\n", defaultAutoUpdateMode())
 	fmt.Printf("  Tern Desktop App    : %s\n", checkBin("tern"))
 	if fi, err := os.Stat(dbPath); err == nil {
 		fmt.Printf("  Local SQLite Store  : OK (%s, %.2f MB)\n", dbPath, float64(fi.Size())/(1024*1024))
 	} else {
 		fmt.Printf("  Local SQLite Store  : ready to initialize on first `nightjar up`\n")
+	}
+	if cfgPath, cfgErr := DefaultConfigPath(); cfgErr != nil {
+		fmt.Printf("  Config File         : ERROR (%v)\n", cfgErr)
+	} else if _, loadErr := loadDefaultUserConfig(); loadErr != nil {
+		fmt.Printf("  Config File         : ERROR (%s: %v)\n", cfgPath, loadErr)
+	} else if _, statErr := os.Stat(cfgPath); statErr == nil {
+		fmt.Printf("  Config File         : OK (%s)\n", cfgPath)
+	} else {
+		fmt.Printf("  Config File         : missing (%s — run `nightjar init` for defaults)\n", cfgPath)
 	}
 
 	discovered, watchPaths := agents.DiscoverInstalled(home, *repo)
@@ -1950,7 +2139,29 @@ func cmdShow(args []string) error {
 	return nil
 }
 
+// validateLocalBrowserURL allows only plain-http loopback URLs, so a
+// config- or env-influenced address can never steer the browser opener
+// to an external or file: URL.
+func validateLocalBrowserURL(u string) bool {
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "http" {
+		return false
+	}
+	switch parsed.Hostname() {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 func openLocalURL(u string) {
+	if !validateLocalBrowserURL(u) {
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -1961,6 +2172,8 @@ func openLocalURL(u string) {
 		cmd = exec.Command(openBin, u)
 	case "linux":
 		cmd = exec.Command("xdg-open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
 	default:
 		return
 	}

@@ -2,7 +2,7 @@
 
 # Capsem Compatibility Assessment
 
-Nightjar · 30 December 2026 · Assessment of Capsem 0.8.0 and Nightjar `31e330e`
+Nightjar · 30 December 2026 · Research baseline `31e330e` · Gleaner repair errata `12f90fe` · Target milestone: **v1.5** (see `docs/roadmap-v1.0.md`)
 
 #### Conclusion
 
@@ -221,9 +221,9 @@ Capsem timeline JSON is not shown to be a native Nightjar/Gleaner security-event
 
 At `31e330e`, Nightjar’s adapter built commands equivalent to `gleaner audit --batch --input …` and `gleaner compare --canary …`. The Gleaner commit pinned in Nightjar’s `versions.yaml` exposes a flat `gleaner [OPTIONS] [TASK_ROOT]` command with `--batch`, but its argument definition has no `audit` or `compare` subcommand and no `--input` or `--canary` options; the installed `gleaner --help` showed the same flat interface. Those invocations failed argument parsing (reproduced locally). [Nightjar adapter at `31e330e`][nightjar-gleaner] · [pinned Gleaner arguments][gleaner-main]
 
-**Status:** repaired after this assessment’s code snapshot. The adapter now runs committed, binary-embedded Gleaner tasks with redacted, ignore-filtered NDJSON on stdin; detector comparison invokes real `numbat rules test` through Gleaner’s records mapping; batch submission is asynchronous with `--status`/`--resume` collecting results by replaying the retained export. The repair was verified against the installed Gleaner and Numbat binaries with a local mock Decisions endpoint (no live Perplexity call, no real telemetry). A dry-run alone never proved acceptance, and still does not.
+**Status (repaired in `12f90fe` and hardened in `v1.0.0-rc.1`):** Nightjar’s adapter now invokes flat `gleaner [--batch] <task-root>` with redacted, ignore-filtered JSON on stdin. Default tasks live in the Nightjar git checkout and are byte-verified against the binary-embedded copies (`policy/policy.go`); running `audit`/`tune` still requires a git checkout at `HEAD`. Nightjar’s `--status` and `--resume` CLI flags wrap upstream `gleaner --batch-status` and `gleaner --batch` (replaying the retained redacted export snapshot), respectively — upstream Gleaner has no `--resume` flag of its own. The repair was verified against the installed Gleaner and Numbat binaries with a local mock Decisions endpoint (no live Perplexity call, no real telemetry). A dry-run alone never proved acceptance, and still does not. [Repaired adapter at `12f90fe`][nightjar-gleaner-fixed]
 
-One related repair: the bundled custom rules in `policy/rules/` were rewritten from one rejected multi-rule file into four valid Numbat v0.3.0 files; `numbat rules check` passes 55 compiled rules including 54 companion tests. The Gleaner/Numbat repair is commit `12f90fe` in this repository.
+One related repair: the bundled custom rules in `policy/rules/` were rewritten from one rejected multi-rule file into four valid Numbat v0.3.0 files; `numbat rules check --rules-dir policy/rules` reports 55 compiled rules (51 built-in Numbat rules plus 4 custom Nightjar YAML rules) and all companion tests passing. Capsem integration itself is parked as a **v1.5** target in [`docs/roadmap-v1.0.md`](roadmap-v1.0.md).
 
 The pinned Gleaner reference also documents that its Batch API supports a limited set of model IDs and refuses zero-data-retention organizations. The repaired bundled audit task therefore uses `pplx-decider-v1.3`, a documented Batch-compatible model, and refuses to run under ZDR. That does not prove any other configured model or endpoint is accepted; test those separately. [Gleaner batch contract][gleaner-reference]
 
@@ -389,7 +389,7 @@ For a later product pilot, agree numerical targets **before** the test for detec
 | Nightjar Gleaner invocation matches installed CLI | Was incompatible at `31e330e`; repaired and verified against installed Gleaner/Numbat with a local mock Decisions endpoint | High for local mock path; live Perplexity not tested |
 | Integration improves detection or response | No comparative pilot conducted | Not established |
 
-This assessment did not inspect private Capsem bodies, issue policy edits, resolve approvals, stop a VM, send telemetry to a decider, install dependencies or change Nightjar application code. The local command results were used only to check version, service status, inventory, counters and response shape. Source-code and documentation evidence do not replace tests on the specific installed build.
+This assessment itself did not inspect private Capsem bodies, issue policy edits, resolve approvals, stop a VM, send telemetry to a decider, or install dependencies. The Gleaner/Numbat compatibility repair noted in Section 6 was executed separately after the `31e330e` research snapshot (`12f90fe` onward). The local command results were used only to check version, service status, inventory, counters and response shape. Source-code and documentation evidence do not replace tests on the specific installed build.
 
 ### Primary sources
 
@@ -452,5 +452,6 @@ This assessment did not inspect private Capsem bodies, issue policy edits, resol
 [nightjar-store]: https://github.com/jayanthkumarak/nightjar/blob/31e330e04706240b10392362f7c7d009e84190eb/internal/store/sqlite.go#L376-L450
 [nightjar-slicer]: https://github.com/jayanthkumarak/nightjar/blob/31e330e04706240b10392362f7c7d009e84190eb/internal/hunt/slicer.go#L79-L120
 [nightjar-gleaner]: https://github.com/jayanthkumarak/nightjar/blob/31e330e04706240b10392362f7c7d009e84190eb/internal/gleaner/adapter.go#L139-L260
+[nightjar-gleaner-fixed]: https://github.com/jayanthkumarak/nightjar/blob/12f90fe/internal/gleaner/adapter.go
 [nightjar-cockpit]: https://github.com/jayanthkumarak/nightjar/blob/31e330e04706240b10392362f7c7d009e84190eb/internal/cockpit/server.go#L41-L78
 [otel-genai]: https://github.com/open-telemetry/semantic-conventions-genai
