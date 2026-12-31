@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -107,8 +108,10 @@ func TestOutputCaptureSpillsLosslesslyAcrossWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("spill file perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("spill file perm = %04o, want 0600", perm)
+		}
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {

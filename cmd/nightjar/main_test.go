@@ -32,6 +32,7 @@ func isolateCLIEnv(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("TMPDIR", home)
 	t.Setenv("PERPLEXITY_API_KEY", "")
 	t.Setenv("PPLX_API_KEY", "")

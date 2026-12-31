@@ -1596,6 +1596,7 @@ func TestPersistResumeSnapshotRefusesSymlinkedSnapshot(t *testing.T) {
 	tmp := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	rootAbs := filepath.Join(tmp, "task-root")
 	snapshot := expectedResumeExportPath(t, home, rootAbs)
 	if err := os.MkdirAll(filepath.Dir(snapshot), 0o700); err != nil {
@@ -1635,6 +1636,7 @@ func TestResumeSnapshotPathResolvesSymlinkedRoot(t *testing.T) {
 	tmp := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	real := filepath.Join(tmp, "real-root")
 	if err := os.MkdirAll(real, 0o700); err != nil {
 		t.Fatal(err)
