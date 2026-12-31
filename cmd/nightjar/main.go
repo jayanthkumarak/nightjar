@@ -12,6 +12,7 @@
 //	nightjar alerts  - list recent alerts from the local SQLite ledger
 //	nightjar inspect - show redacted session timeline, triggered lenses, and triage reports
 //	nightjar purple  - run the 5-suite local purple-team pentest harness
+//	nightjar version - print version and exit
 package main
 
 import (
@@ -50,6 +51,9 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
 )
+
+// version is set at release time via the -X main.version ldflag.
+var version = "dev"
 
 // rotatingLogWriter is a mutex-guarded append writer that rolls the log
 // file when it grows past maxBytes, keeping a rename chain of 3 backups
@@ -140,6 +144,12 @@ func setupLogRotation() {
 	go func() { _, _ = io.Copy(w, r) }()
 }
 
+// runVersion prints the version line to w and returns exit code 0.
+func runVersion(w io.Writer) int {
+	_, _ = fmt.Fprintf(w, "nightjar %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	return 0
+}
+
 func main() {
 	setupLogRotation()
 	if len(os.Args) < 2 {
@@ -184,6 +194,8 @@ func main() {
 		err = cmdInspect(args)
 	case "purple":
 		err = cmdPurple(args)
+	case "version", "--version", "-version":
+		os.Exit(runVersion(os.Stdout))
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -219,6 +231,7 @@ Usage:
   nightjar alerts  [--db PATH] [--json]  List recent alerts
   nightjar inspect [--db PATH] <session> Inspect a session's timeline, triggered lenses, and triage
   nightjar purple  [--repo DIR] [--json] Run the 5-suite purple-team pentest harness
+  nightjar version                       Print version and exit
 `)
 }
 

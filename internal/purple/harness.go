@@ -214,8 +214,7 @@ func RunCorpusBenchmark(ctx context.Context, repoRoot string) SuiteResult {
 	start := time.Now()
 	res := SuiteResult{Name: "corpus_benchmark", Passed: true, Metrics: map[string]any{}}
 
-	labelsPath := filepath.Join(repoRoot, "testdata", "numbat", "labels.yaml")
-	rawLabels, err := os.ReadFile(labelsPath)
+	rawLabels, err := loadLabels(repoRoot)
 	if err != nil {
 		return failSuite(res, start, fmt.Sprintf("read labels.yaml: %v", err))
 	}
@@ -239,7 +238,8 @@ func RunCorpusBenchmark(ctx context.Context, repoRoot string) SuiteResult {
 		Budget:  decider.DefaultBudgetPolicy(),
 	})
 
-	files, err := filepath.Glob(filepath.Join(repoRoot, "testdata", "numbat", "*", "*.ndjson"))
+	files, cleanupCorpus, err := corpusFiles(repoRoot)
+	defer cleanupCorpus()
 	if err != nil || len(files) == 0 {
 		return failSuite(res, start, "no testdata/numbat/*/*.ndjson files found")
 	}

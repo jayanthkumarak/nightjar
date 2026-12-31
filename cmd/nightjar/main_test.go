@@ -12,7 +12,9 @@ package main
 // print a plan before any upstream execution.
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -379,5 +381,16 @@ func TestCmdAuditReportsSanitizedGleanerFailure(t *testing.T) {
 	}
 	if strings.Contains(msg, syntheticKey) {
 		t.Fatalf("audit error must not leak the API key from the diagnostic, got: %v", err)
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	var buf bytes.Buffer
+	if code := runVersion(&buf); code != 0 {
+		t.Fatalf("runVersion exit code = %d, want 0", code)
+	}
+	want := fmt.Sprintf("nightjar %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	if got := buf.String(); got != want {
+		t.Fatalf("runVersion output = %q, want %q", got, want)
 	}
 }

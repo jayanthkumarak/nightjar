@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/jayanthkumarak/nightjar/internal/schema"
+
+	"gopkg.in/yaml.v3"
 )
 
 func repoRootFromHere(t *testing.T) string {
@@ -96,4 +98,35 @@ func TestPurpleCanaryRedactionAndIgnorePaths(t *testing.T) {
 
 func TestPurpleFloodBudgetAndCrashRecovery(t *testing.T) {
 	assertSuite(t, RunFloodBudgetAndCrashRecoverySuite(context.Background(), repoRootFromHere(t)))
+}
+
+// TestEmbeddedNumbatFixtures guards the embedded copy of the corpus: with no
+// checkout fixtures present, labels must parse and the corpus list must be
+// non-empty (this is what lets a standalone binary run purple).
+func TestEmbeddedNumbatFixtures(t *testing.T) {
+	empty := t.TempDir()
+	raw, err := loadLabels(empty)
+	if err != nil {
+		t.Fatalf("loadLabels from embedded fixtures: %v", err)
+	}
+	var lf labelFile
+	if err := yaml.Unmarshal(raw, &lf); err != nil {
+		t.Fatalf("parse embedded labels.yaml: %v", err)
+	}
+	if len(lf.Sessions) == 0 {
+		t.Fatal("embedded labels.yaml has no sessions")
+	}
+	files, cleanup, err := corpusFiles(empty)
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("corpusFiles from embedded fixtures: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatal("embedded corpus file list is empty")
+	}
+	for _, f := range files {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("embedded corpus file %s: %v", f, err)
+		}
+	}
 }
