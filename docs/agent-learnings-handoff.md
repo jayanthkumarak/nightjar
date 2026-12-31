@@ -15,7 +15,11 @@ without re-deriving it from transcripts. Companion docs: `docs/roadmap-v1.0.md` 
 - User-owned untracked files that must never be committed/deleted:
   `docs/remind-me.md` and root `nightjar` binary.
 - Live service: LaunchAgent `com.nightjar.agent` runs `~/.local/bin/nightjar watch`
-  on `127.0.0.1:7744` (updated to `v1.0.0-rc.1` upon release).
+  on `127.0.0.1:7744` (currently stamped `bb3c279`, post-rc.1 judge-wave code).
+- Post-rc.1 additions on `main`: Guardian firehose budget (2,400/hr · 20,000/day ·
+  $5/day), Sessions/Activity Explorer over all normalized events, quota circuit
+  breaker, IncidentStory narrative, 3-tab Cockpit consolidation. CI 6/6 green at
+  `7e39724` (incl. Windows path-separator fix in `shortenHomePath`).
 
 ## 1. What Nightjar is
 

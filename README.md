@@ -24,7 +24,7 @@ flowchart LR
 1. **Watch locally:** Reads normalized agent activity (via [Numbat](https://github.com/perplexityai/numbat)) and continuously checks your agent configs, hooks, and MCP manifests for unexpected edits.
 2. **Protect privacy first:** Scrubs detected secrets and filters out directories you mark in `IgnorePaths` before any optional external model sees evidence.
 3. **Lock the floor:** Deterministic rules and cross-session hunts set a minimum severity floor that downstream AI models can explain or escalate — never silently dismiss.
-4. **Review in one calm view:** Every alert shows a chronological decision timeline in your local loopback Cockpit, with optional web-grounded investigation and one-click feedback.
+4. **Review in one calm view:** Every alert shows a chronological decision timeline in your local loopback Cockpit, with optional web-grounded investigation and one-click feedback. The **Activity** tab lists every session Nightjar has seen — searchable by prompt, command, file, or workspace — so quiet sessions are as inspectable as alerted ones.
 
 ---
 
@@ -96,7 +96,8 @@ Launches an isolated sandbox with built-in emulators and opens the live Cockpit 
 ## Why Nightjar
 
 - **Zero-account baseline:** Fresh installs default `--triage` to `off`. Local rules, 5 stateful cross-session hunts, SQLite storage, and Cockpit run completely offline at `$0`.
-- **Modular AI analysis when you want it:** Optionally add Perplexity Guardian (L1) and pick any independent L2/L3 provider (`openai-compat`, `perplexity-agent`, `muse`, `omp`) in `~/.nightjar/config.yaml`. Plaintext API keys in `config.yaml` are rejected at load time.
+- **Modular AI analysis when you want it:** Optionally add Perplexity Guardian (L1, firehose-tuned defaults: 2,400 calls/hr · 20,000/day · $5/day at $0.02/1M tokens) and pick any independent L2/L3 provider (`openai-compat`, `perplexity-agent`, `muse`, `omp`) in `~/.nightjar/config.yaml`. Plaintext API keys in `config.yaml` are rejected at load time.
+- **Every session browsable:** The Cockpit **Activity** tab exposes the full normalized event stream (tens of thousands of events across 1,300+ sessions on a busy laptop) with per-session prompt, command/file/network filters — alerts are only the tip of what Nightjar records.
 - **Built-in self-verification:** `nightjar purple` runs 5 offline adversarial test suites (detection accuracy, evasion/tamper, prompt-injection hijack defense, secret-leak canaries, and crash recovery) in under a second with zero network calls.
 - **12 AI agent families supported:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents.
 - **Honest privacy boundaries:** Pattern-based redaction and `IgnorePaths` run before external calls (all-ignored sessions alert locally only). The local SQLite database (`0600`) stores incoming telemetry fields as received and should be treated as sensitive.
