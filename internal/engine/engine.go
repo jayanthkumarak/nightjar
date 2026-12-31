@@ -464,13 +464,104 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 			}
 			return stage
 		}
+		// latestStageForTier returns the most recent recorded stage for
+		// tier (stages are ordered by id ASC), optionally ignoring the
+		// in-flight running row excludeID. Best-effort: any store error
+		// reports not-found so recording proceeds as before.
+		latestStageForTier := func(tier string, excludeID int64) (store.TriageStage, bool) {
+			stages, err := p.cfg.Store.GetTriageStages(ctx, sessionKey)
+			if err != nil {
+				return store.TriageStage{}, false
+			}
+			for i := len(stages) - 1; i >= 0; i-- {
+				if excludeID != 0 && stages[i].ID == excludeID {
+					continue
+				}
+				if stages[i].Tier == tier {
+					return stages[i], true
+				}
+			}
+			return store.TriageStage{}, false
+		}
+		isPausedFailureClass := func(class string) bool {
+			switch class {
+			case "quota_exhausted", "auth_failed", "rate_limited":
+				return true
+			}
+			return false
+		}
+		// providerPaused reports whether the triage runner's circuit
+		// is actively paused for tier/provider right now, per its
+		// HealthReporter snapshot. Duplicate suppression is scoped
+		// to this active window only: once the pause expires, a
+		// genuine new failure must be recorded again.
+		providerPaused := func(tier, provider string) bool {
+			if p.cfg.Triage == nil {
+				return false
+			}
+			hr, ok := p.cfg.Triage.(triage.HealthReporter)
+			if !ok {
+				return false
+			}
+			now := p.now()
+			for _, h := range hr.ProviderHealth(now) {
+				if h.Tier != "" && h.Tier != tier && h.Tier != "L2/L3" {
+					continue
+				}
+				if h.Provider != "" && provider != "" && h.Provider != provider {
+					continue
+				}
+				if h.PausedUntil != nil && now.Before(*h.PausedUntil) {
+					return true
+				}
+			}
+			return false
+		}
+		// isDuplicateFailure is true only when the latest stage for
+		// the tier already failed with the same provider and error
+		// class AND the provider circuit is still actively paused.
+		isDuplicateFailure := func(tier, provider, class string, excludeID int64) bool {
+			if !isPausedFailureClass(class) {
+				return false
+			}
+			latest, ok := latestStageForTier(tier, excludeID)
+			if !ok || latest.Status != store.TriageStageStatusFailed || latest.ErrorClass != class {
+				return false
+			}
+			if latest.Provider != "" && provider != "" && latest.Provider != provider {
+				return false
+			}
+			return providerPaused(tier, provider)
+		}
 		// Best-effort: alert emission must not fail on stage
 		// bookkeeping; the scoring update below surfaces real
 		// DB failures.
 		recordStage := func(tier, status string, started, completed time.Time, report *triage.Report, runErr error) {
-			_, _ = p.cfg.Store.RecordTriageStage(ctx, buildStage(tier, status, started, completed, report, runErr))
+			stage := buildStage(tier, status, started, completed, report, runErr)
+			// Do not spam duplicate rows on repeated polls: a repeated
+			// skipped_cooldown, or a repeated quota/auth/rate failure
+			// with the same error_class as the latest stage for the
+			// tier, is not recorded again.
+			if stage.Status == store.TriageStageStatusSkippedCooldown {
+				if latest, ok := latestStageForTier(tier, 0); ok && latest.Status == store.TriageStageStatusSkippedCooldown {
+					return
+				}
+			}
+			if stage.Status == store.TriageStageStatusFailed && isDuplicateFailure(tier, stage.Provider, stage.ErrorClass, 0) {
+				return
+			}
+			_, _ = p.cfg.Store.RecordTriageStage(ctx, stage)
 		}
 		beginStage := func(tier string, started time.Time) int64 {
+			// Suppress the running row only while the provider
+			// circuit is actively paused: a retry fast-failing on
+			// the pause must not insert a duplicate row, and
+			// finishStage will drop that duplicate. When the pause
+			// has expired the attempt really runs, so its outcome
+			// is recorded as a genuine new row.
+			if providerPaused(tier, triage.ProviderName(p.cfg.Triage, tier)) {
+				return 0
+			}
 			id, err := p.cfg.Store.RecordTriageStage(ctx, store.TriageStage{
 				SessionKey:    sessionKey,
 				Tier:          tier,
@@ -491,6 +582,13 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 			// running row forever or lose the failed/timeout outcome.
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
+			// Only a suppressed-begin attempt (id == 0, circuit was
+			// paused when the attempt began) can be a duplicate.
+			// An attempt that actually ran (id != 0) always records
+			// its outcome, including a fresh failure after expiry.
+			if id == 0 && stage.Status == store.TriageStageStatusFailed && isDuplicateFailure(tier, stage.Provider, stage.ErrorClass, id) {
+				return
+			}
 			if id != 0 {
 				if err := p.cfg.Store.UpdateTriageStage(persistCtx, id, stage); err == nil {
 					return
@@ -553,7 +651,12 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				}
 			} else {
 				finishStage(l2ID, "L2", store.TriageStageStatusFailed, l2Start, p.now(), nil, err)
-				if base.ShouldEscalateL3 {
+				// A quota/auth failure from the same provider backing
+				// L3 would simply fail again: skip the redundant L3
+				// fallback attempt instead of hammering it.
+				skipL3SameProvider := (errors.Is(err, triage.ErrQuotaExhausted) || errors.Is(err, triage.ErrAuthFailed)) &&
+					triage.ProviderName(p.cfg.Triage, "L3") == triage.ProviderName(p.cfg.Triage, "L2")
+				if base.ShouldEscalateL3 && !skipL3SameProvider {
 					// Even if L2 errors on a critical incident, escalate straight to L3.
 					pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
 					l3Start := p.now()

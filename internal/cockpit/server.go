@@ -88,6 +88,23 @@ type sessionSurfaceSummary struct {
 	eventCount     int
 	ignoreGen      uint64
 	expiresAt      time.Time
+	// Scrubbed incident-story surface (ignore-path filtered).
+	userAskedFull         string
+	userAskedShort        string
+	promptCount           int
+	triggerAction         string
+	triggerTarget         string
+	triggerWhen           time.Time
+	triggerHighlights     []string
+	workspace             string
+	agent                 string
+	crossSession          bool
+	storyEventCount       int
+	unscoredReason        string
+	destructiveAction     string
+	destructiveTarget     string
+	destructiveWhen       time.Time
+	destructiveHighlights []string
 }
 
 const sessionSurfaceCacheTTL = 60 * time.Second
@@ -333,6 +350,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
 	s.mux.HandleFunc("GET /api/alerts/{id}/investigations", s.handleAlertInvestigations)
 	s.mux.HandleFunc("POST /api/alerts/{id}/deep-triage", s.handleAlertDeepTriage)
+	s.mux.HandleFunc("POST /api/triage/reset", s.handleTriageReset)
 	s.mux.HandleFunc("POST /api/investigate", s.handleInvestigate)
 	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
 	s.mux.HandleFunc("GET /api/sessions/{key}", s.handleSessionDetail)
@@ -370,34 +388,36 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 // OverviewResponse backs the calm always-on strip and Tern footer widget.
 type OverviewResponse struct {
-	Posture              string               `json:"posture"` // calm | watch | action_needed
-	PostureReason        string               `json:"posture_reason"`
-	UpdatedAt            time.Time            `json:"updated_at"`
-	DemoMode             bool                 `json:"demo_mode"`
-	DemoScenarios        []DemoScenarioInfo   `json:"demo_scenarios,omitempty"`
-	Coverage             store.CoverageStats  `json:"coverage"`
-	Cache                store.CacheSummary   `json:"cache"`
-	Budget               decider.BudgetPolicy `json:"budget"`
-	AgentsSupported      int                  `json:"agents_supported"`
-	AgentsActive         int                  `json:"agents_active"`
-	WatchedConfigs       int                  `json:"watched_configs"`
-	TamperHealthy        bool                 `json:"tamper_healthy"`
-	ScoreAllSessions     bool                 `json:"score_all_sessions"`
-	WebGrounding         bool                 `json:"web_grounding"`
-	ZDRMode              bool                 `json:"zdr_mode"`
-	CriticalAlerts       int                  `json:"critical_alerts"`
-	HighAlerts           int                  `json:"high_alerts"`
-	OpenAlerts           int                  `json:"open_alerts"`
-	FeedbackCount        int                  `json:"feedback_count"`
-	GateEventsCount      int                  `json:"gate_events_count"`
-	PurplePassed         *bool                `json:"purple_passed,omitempty"`
-	PurpleSuitesPass     int                  `json:"purple_suites_pass"`
-	PurpleSuitesTotal    int                  `json:"purple_suites_total"`
-	AgentAPIConfigured   bool                 `json:"agent_api_configured"`
-	AgentAPIMode         string               `json:"agent_api_mode"`
-	DeepTriageConfigured bool                 `json:"deep_triage_configured"`
-	UpdatesAvailable     int                  `json:"updates_available"`
-	AutoUpdateMode       string               `json:"auto_update_mode"`
+	Posture              string                        `json:"posture"` // calm | watch | action_needed
+	PostureReason        string                        `json:"posture_reason"`
+	UpdatedAt            time.Time                     `json:"updated_at"`
+	DemoMode             bool                          `json:"demo_mode"`
+	DemoScenarios        []DemoScenarioInfo            `json:"demo_scenarios,omitempty"`
+	Coverage             store.CoverageStats           `json:"coverage"`
+	Cache                store.CacheSummary            `json:"cache"`
+	Budget               decider.BudgetPolicy          `json:"budget"`
+	AgentsSupported      int                           `json:"agents_supported"`
+	AgentsActive         int                           `json:"agents_active"`
+	WatchedConfigs       int                           `json:"watched_configs"`
+	TamperHealthy        bool                          `json:"tamper_healthy"`
+	ScoreAllSessions     bool                          `json:"score_all_sessions"`
+	WebGrounding         bool                          `json:"web_grounding"`
+	ZDRMode              bool                          `json:"zdr_mode"`
+	CriticalAlerts       int                           `json:"critical_alerts"`
+	HighAlerts           int                           `json:"high_alerts"`
+	OpenAlerts           int                           `json:"open_alerts"`
+	FeedbackCount        int                           `json:"feedback_count"`
+	GateEventsCount      int                           `json:"gate_events_count"`
+	PurplePassed         *bool                         `json:"purple_passed,omitempty"`
+	PurpleSuitesPass     int                           `json:"purple_suites_pass"`
+	PurpleSuitesTotal    int                           `json:"purple_suites_total"`
+	AgentAPIConfigured   bool                          `json:"agent_api_configured"`
+	AgentAPIMode         string                        `json:"agent_api_mode"`
+	DeepTriageConfigured bool                          `json:"deep_triage_configured"`
+	UpdatesAvailable     int                           `json:"updates_available"`
+	AutoUpdateMode       string                        `json:"auto_update_mode"`
+	TriageHealth         []triage.ProviderHealthStatus `json:"triage_health,omitempty"`
+	GuardianHealth       GuardianHealthStatus          `json:"guardian_health"`
 }
 
 func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
@@ -496,6 +516,8 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 		AgentAPIMode:         s.agentAPIMode(),
 		DeepTriageConfigured: s.cfg.Triage != nil,
 	}
+	resp.TriageHealth = s.triageHealth(now)
+	resp.GuardianHealth = s.guardianHealth(cov)
 
 	if s.cfg.Updater != nil {
 		urep := s.cfg.Updater.LastReport(ctx)
@@ -518,6 +540,74 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 	}
 	s.mu.RUnlock()
 	return resp, nil
+}
+
+func (s *Server) triageHealth(now time.Time) []triage.ProviderHealthStatus {
+	if s.cfg.Triage == nil {
+		return []triage.ProviderHealthStatus{{
+			Provider: "none",
+			State:    triage.HealthStateOff,
+			Reason:   "Automatic L2/L3 triage is off.",
+		}}
+	}
+	if hr, ok := s.cfg.Triage.(triage.HealthReporter); ok {
+		return hr.ProviderHealth(now)
+	}
+	return nil
+}
+
+func (s *Server) guardianHealth(cov store.CoverageStats) GuardianHealthStatus {
+	gh := GuardianHealthStatus{
+		HourlyUsed:   cov.HourlyDeciderCost.Calls,
+		HourlyCap:    s.cfg.Budget.MaxCallsPerHour,
+		DailyUsed:    cov.DailyDeciderCost.Calls,
+		DailyCap:     s.cfg.Budget.MaxCallsPerDay,
+		DailyCostUSD: cov.DailyDeciderCost.CostUSD,
+		MaxCostUSD:   s.cfg.Budget.MaxUSDPerDay,
+	}
+	// Unconfigured is a property of the current runtime only: a restart
+	// without a Guardian key must never report healthy (or budget-capped)
+	// just because historical usage counters exist in the local DB.
+	switch {
+	case !s.cfg.DemoMode && s.cfg.Gate == nil:
+		gh.State = "unconfigured"
+		gh.Reason = "Guardian AI scoring is not configured."
+	case gh.HourlyCap > 0 && !(gh.HourlyCap > gh.HourlyUsed):
+		gh.State = "budget_capped"
+		gh.Reason = fmt.Sprintf("Hourly Guardian call budget reached (%d/%d calls).", gh.HourlyUsed, gh.HourlyCap)
+	case gh.DailyCap > 0 && !(gh.DailyCap > gh.DailyUsed):
+		gh.State = "budget_capped"
+		gh.Reason = fmt.Sprintf("Daily Guardian call budget reached (%d/%d calls).", gh.DailyUsed, gh.DailyCap)
+	case gh.MaxCostUSD > 0 && storyGTE(gh.DailyCostUSD, gh.MaxCostUSD):
+		gh.State = "budget_capped"
+		gh.Reason = fmt.Sprintf("Daily Guardian spend budget reached ($%.2f of $%.2f).", gh.DailyCostUSD, gh.MaxCostUSD)
+	default:
+		gh.State = "healthy"
+	}
+	return gh
+}
+
+// handleTriageReset clears provider quota/auth circuit state and broadcasts
+// a fresh overview. CSRF is enforced by the Handler middleware for POSTs.
+func (s *Server) handleTriageReset(w http.ResponseWriter, r *http.Request) {
+	if hr, ok := s.cfg.Triage.(triage.HealthReporter); ok {
+		hr.ResetHealth()
+	}
+	health := []triage.ProviderHealthStatus{}
+	if s.cfg.Triage != nil {
+		if hr, ok := s.cfg.Triage.(triage.HealthReporter); ok {
+			if fresh := hr.ProviderHealth(s.now()); len(fresh) > 0 {
+				health = fresh
+			}
+		}
+	}
+	if ov, err := s.buildOverview(r.Context()); err == nil {
+		s.hub.Broadcast("overview", ov)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"triage_health": health,
+	})
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -583,7 +673,8 @@ type EnrichedAlert struct {
 	TriageStages   []store.TriageStage   `json:"triage_stages"`
 	// SameModelCorrelation is true when the latest completed L2 and L3
 	// stages ran on the same model (any provider wrapper; not independent).
-	SameModelCorrelation bool `json:"same_model_correlation,omitempty"`
+	SameModelCorrelation bool           `json:"same_model_correlation,omitempty"`
+	Story                *IncidentStory `json:"story,omitempty"`
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -650,6 +741,9 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 	var summary sessionSurfaceSummary
 	summary.ignoreGen = curGen
 	summary.expiresAt = now.Add(sessionSurfaceCacheTTL)
+	if sess, ok, sessErr := s.cfg.Store.GetSession(ctx, sessionKey); sessErr == nil && ok {
+		summary.unscoredReason = sess.UnscoredReason
+	}
 
 	evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, sessionTreeID, sessionKey)
 	if len(evs) > 0 {
@@ -697,6 +791,22 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 		if slice.Signals.TouchedCredentialCloud {
 			summary.badges = append(summary.badges, "Credential Access")
 		}
+		inputs := buildSessionStoryInputs(evs, ign)
+		summary.userAskedFull = inputs.userAskedFull
+		summary.userAskedShort = inputs.userAskedShort
+		summary.promptCount = inputs.promptCount
+		summary.triggerAction = inputs.triggerAction
+		summary.triggerTarget = inputs.triggerTarget
+		summary.triggerWhen = inputs.triggerWhen
+		summary.triggerHighlights = inputs.triggerHighlights
+		summary.workspace = inputs.workspace
+		summary.agent = inputs.agent
+		summary.crossSession = inputs.crossSession
+		summary.storyEventCount = inputs.eventCount
+		summary.destructiveAction = inputs.destructiveAction
+		summary.destructiveTarget = inputs.destructiveTarget
+		summary.destructiveWhen = inputs.destructiveWhen
+		summary.destructiveHighlights = inputs.destructiveHighlights
 	}
 
 	s.mu.Lock()
@@ -750,8 +860,9 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 
 	// Derive redacted threat-surface badges and true activity timestamps from the session tree (cached).
 	ea.OccurredAt = a.CreatedAt
+	var surf sessionSurfaceSummary
 	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
-		surf := s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
+		surf = s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
 		ea.EventCount = surf.eventCount
 		if !surf.sessionFirstTS.IsZero() {
 			t := surf.sessionFirstTS
@@ -789,6 +900,7 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 		ea.ThreatBadges = append(ea.ThreatBadges, "L1/L2 Disagreement")
 	}
 	ea.Title, ea.TitleSource = ResolveAlertTitle(ea)
+	ea.Story = buildIncidentStory(ea, surf)
 	// Best-effort stage history: a lookup failure must not fail the alert list.
 	if a.SessionKey != "" {
 		if stages, err := s.cfg.Store.GetTriageStages(ctx, a.SessionKey); err == nil {
@@ -1648,6 +1760,11 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 	l3, err := s.cfg.Triage.RunL3(ctx, pkt, l2Ptr, "On-demand deep forensic case investigation requested by owner in Cockpit")
 	if err != nil {
 		recordStage(store.TriageStageStatusFailed, l3Start, nil, err)
+		// A failed L3 may have just tripped a provider quota/auth circuit;
+		// push a fresh overview so the Provider Health banner updates now.
+		if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
+			s.hub.Broadcast("overview", ov)
+		}
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}

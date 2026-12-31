@@ -1166,6 +1166,211 @@
   }
   .toast.error { color: var(--text-danger); }
   .muted-meta { color: var(--text-tertiary); font-weight: var(--fw-regular); }
+
+  /* ── Provider Health: quiet line when healthy, bordered notice when paused ── */
+  .health-quiet {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    color: var(--text-tertiary);
+  }
+  .health-quiet .dot, .health-item > .dot { width: 6px; height: 6px; }
+  .health-notice {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    background: var(--surface-default);
+    padding: var(--space-4) var(--space-5);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+  }
+  .health-items { display: flex; flex-direction: column; gap: var(--space-4); flex: 1 1 360px; min-width: 0; }
+  .health-item { display: flex; gap: var(--space-3); min-width: 0; }
+  .health-item > .dot { margin-top: 7px; }
+  .health-body { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; overflow-wrap: anywhere; }
+  .health-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); color: var(--text-primary); }
+  .health-status { font-weight: var(--fw-medium); color: var(--text-warn); }
+  .health-status.danger { color: var(--text-danger); }
+  .health-reason { font-size: var(--text-xs); line-height: var(--lh-xs); color: var(--text-secondary); max-width: 88ch; }
+  .health-hint { font-size: var(--text-xs); line-height: var(--lh-xs); color: var(--text-tertiary); max-width: 88ch; }
+  .health-actions { display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-2); }
+  @media (max-width: 599px) {
+    .health-notice { padding: var(--space-4); }
+    .health-items { flex-basis: 100%; }
+    .health-actions { align-items: flex-start; }
+  }
+
+  /* ── Incident Inspector: header → story → evidence → comparison → Guardian → timeline ── */
+  .incident-header { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+  .incident-header .inspector-headline { font-size: var(--text-xl); line-height: var(--lh-xl); margin: 0; }
+  .story-lead {
+    margin: var(--space-1) 0;
+    font-size: var(--text-md);
+    line-height: 1.6;
+    color: var(--text-primary);
+    max-width: 64ch;
+    overflow-wrap: anywhere;
+  }
+  .context-strip {
+    list-style: none;
+    margin: 0;
+    padding: var(--space-2) 0 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) 0;
+    font-size: var(--text-xs);
+    line-height: var(--lh-xs);
+    color: var(--text-tertiary);
+  }
+  .context-strip li { min-width: 0; overflow-wrap: anywhere; }
+  .context-strip li + li::before { content: "·"; margin: 0 var(--space-2); }
+
+  .sec {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: var(--space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); }
+  .sec-title { margin: 0; font-size: var(--text-sm); line-height: var(--lh-sm); font-weight: var(--fw-semibold); color: var(--text-primary); }
+  .prose {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.6;
+    color: var(--text-secondary);
+    max-width: 68ch;
+    overflow-wrap: anywhere;
+  }
+  .lead-line {
+    margin: 0;
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    font-size: var(--text-md);
+    line-height: var(--lh-md);
+    font-weight: var(--fw-medium);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  .lead-line .dot, .align-line .dot { width: 6px; height: 6px; transform: translateY(-2px); }
+
+  .evidence {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    min-width: 0;
+  }
+  .evidence-row { padding: var(--space-3) var(--space-4); display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+  .evidence-row + .evidence-row { border-top: 1px solid var(--border-subtle); }
+  .evidence-k { font-size: var(--text-xs); line-height: var(--lh-xs); color: var(--text-tertiary); }
+  .evidence-code {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    line-height: 1.6;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .bullet-list {
+    margin: 0;
+    padding-left: var(--space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: var(--text-sm);
+    line-height: var(--lh-sm);
+    color: var(--text-secondary);
+    max-width: 72ch;
+    overflow-wrap: anywhere;
+  }
+  .bullet-list li::marker { color: var(--text-tertiary); }
+
+  .tech-drawer { min-width: 0; }
+  .tech-drawer summary {
+    cursor: pointer;
+    min-height: 28px;
+    padding: var(--space-1) 0;
+    font-size: var(--text-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-tertiary);
+  }
+  .tech-drawer summary:hover, .tech-drawer[open] summary { color: var(--text-primary); }
+  .tech-drawer[open] summary { margin-bottom: var(--space-2); }
+  .tech-kv { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-2) var(--space-4); }
+  .tech-kv dt { font-size: var(--text-xs); color: var(--text-tertiary); }
+  .tech-kv dd { margin: 0; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  .compare-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+  .compare-cell { padding: var(--space-4); display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); min-width: 0; }
+  .compare-cell + .compare-cell { border-left: 1px solid var(--border-subtle); }
+  .compare-head { align-self: stretch; display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+  .compare-text { margin: 0; font-size: var(--text-sm); line-height: 1.6; color: var(--text-primary); overflow-wrap: anywhere; }
+  .prompt-full {
+    align-self: stretch;
+    max-height: 280px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: var(--space-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+    font-size: var(--text-xs);
+    line-height: 1.6;
+    color: var(--text-secondary);
+    animation: reveal var(--dur-fast) var(--ease);
+  }
+  @keyframes reveal { from { opacity: 0; } to { opacity: 1; } }
+  .link-btn {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    min-height: 28px;
+    cursor: pointer;
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-link);
+  }
+  .link-btn:hover { text-decoration: underline; }
+  .align-line { display: flex; align-items: baseline; gap: var(--space-2); margin-top: auto; padding-top: var(--space-1); font-size: var(--text-xs); color: var(--text-secondary); }
+  @media (max-width: 960px) {
+    .compare-grid { grid-template-columns: minmax(0, 1fr); }
+    .compare-cell + .compare-cell { border-left: 0; border-top: 1px solid var(--border-subtle); }
+  }
+
+  .note-muted {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    font-size: var(--text-xs);
+    line-height: 1.6;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .decision-node { min-width: 0; overflow-wrap: anywhere; }
+  .decision-node.quiet { border-color: transparent; background: transparent; padding-top: var(--space-1); padding-bottom: var(--space-1); color: var(--text-secondary); font-size: var(--text-xs); }
+  .decision-node.quiet::before { top: 8px; }
+  @media (max-width: 599px) {
+    .tech-kv { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+    .tech-kv dd { margin-bottom: var(--space-2); }
+  }
 </style>
 </head>
 <body>
@@ -1225,6 +1430,7 @@
 <main id="main-content" class="main" tabindex="-1">
   <!-- TAB 1: TRIAGE -->
   <section id="panel-triage" class="panel stack-6" role="tabpanel" aria-labelledby="tab-triage" tabindex="0">
+    <div id="providerHealth" role="region" aria-label="Provider health" hidden></div>
     <div id="kpiStrip" class="kpi-strip" aria-label="Key security metrics"></div>
 
     <div class="triage-shell">
@@ -1250,7 +1456,7 @@
           <div id="inspector" class="inspector">
             <div class="state-empty">
               <div class="state-title">No alert selected</div>
-              <div class="state-desc">Select an alert from the list to inspect Guardian scores, triage findings, web-grounded investigation, and the redacted session timeline.</div>
+              <div class="state-desc">Select an alert to read what happened, the evidence behind it, and how it was triaged.</div>
             </div>
           </div>
         </div>
@@ -1417,7 +1623,11 @@
     activeTab: "triage",
     sse: null,
     sseRetries: 0,
-    lastFocusedAlertBtn: null
+    lastFocusedAlertBtn: null,
+    healthHtml: "",
+    resetBusy: false,
+    resetNote: "",
+    deepError: null
   };
 
   function esc(s) {
@@ -1484,6 +1694,34 @@
   function cap(s) {
     if (!s) return "";
     return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  function safeUrl(u) {
+    return (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
+  }
+
+  // Parses a timestamp; Go zero values ("0001-01-01T00:00:00Z") count as absent.
+  function validDate(ts) {
+    if (!ts) return null;
+    const d = new Date(ts);
+    return (isNaN(d.getTime()) || d.getFullYear() < 1971) ? null : d;
+  }
+
+  function fmtClock(d) {
+    const clock = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return d.toDateString() === new Date().toDateString()
+      ? clock
+      : d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + clock;
+  }
+
+  function stripMd(s) {
+    return String(s || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/^\s{0,3}(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, "")
+      .replace(/\*\*|`/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   function sevTone(sev) {
@@ -1646,10 +1884,151 @@
   }
   document.getElementById("drawerBackBtn").addEventListener("click", () => closeMobileDrawer(true));
 
+  /* ── Provider Health & Quota ── */
+  const PROVIDER_NAMES = { muse: "Muse Code", omp: "OMP", "perplexity-agent": "Perplexity Agent API", "openai-compat": "OpenAI-compatible endpoint" };
+  const PAUSED_STATES = ["quota_paused", "auth_error", "degraded"];
+
+  function providerLabel(p) {
+    return [PROVIDER_NAMES[p.provider] || p.provider || "Provider", p.tier].filter(Boolean).join(" · ");
+  }
+
+  function pauseText(p) {
+    const what = p.state === "auth_error" ? "Authentication failed"
+      : p.state === "degraded" ? "Repeated failures"
+      : p.error_class === "rate_limited" ? "Rate limited"
+      : "Quota exhausted";
+    const until = validDate(p.paused_until);
+    if (!until) return what;
+    const mins = Math.ceil((until.getTime() - Date.now()) / 60000);
+    if (mins <= 0) return what + " — pause expired, retries on the next alert";
+    const rel = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
+    return `${what} — paused until ${fmtClock(until)} (in ${rel})`;
+  }
+
+  function pauseHint(p) {
+    if (p.state === "auth_error") return "Sign in to the provider again or update its API key, then Reset &amp; Retry.";
+    if (p.state === "degraded") return "Check that the provider binary or endpoint is reachable, then Reset &amp; Retry.";
+    if (p.error_class === "rate_limited") return "Rate limits usually clear within minutes. Reset &amp; Retry once the burst has passed.";
+    return `Wait for the provider’s usage window to reset, or switch providers with <code class="mono">--triage</code> (or <code class="mono">triage:</code> in <code class="mono">~/.nightjar/config.yaml</code>) and restart Nightjar.`;
+  }
+
+  function guardianCapText(g) {
+    if (g.hourly_cap > 0 && g.hourly_used >= g.hourly_cap) return `hourly limit reached (${g.hourly_used}/${g.hourly_cap})`;
+    if (g.daily_cap > 0 && g.daily_used >= g.daily_cap) return `daily call limit reached (${g.daily_used}/${g.daily_cap})`;
+    if (g.max_cost_usd > 0 && g.daily_cost_usd >= g.max_cost_usd) return `daily spend limit reached ($${Number(g.daily_cost_usd).toFixed(2)}/$${Number(g.max_cost_usd).toFixed(2)})`;
+    return "budget limit reached";
+  }
+
+  function healthIssues() {
+    const ov = state.overview || {};
+    const triage = Array.isArray(ov.triage_health) ? ov.triage_health.filter(Boolean) : [];
+    const guard = ov.guardian_health || null;
+    return {
+      triage,
+      guard,
+      paused: triage.filter(p => PAUSED_STATES.includes(p.state)),
+      capped: !!guard && guard.state === "budget_capped"
+    };
+  }
+
+  function renderHealth() {
+    const el = document.getElementById("providerHealth");
+    const { triage, guard, paused, capped } = healthIssues();
+    let html = "";
+    if (paused.length || capped) {
+      const items = paused.map(p => {
+        const tone = p.state === "auth_error" ? "danger" : "warn";
+        const failures = Number(p.consecutive_failures) || 0;
+        const lastFail = validDate(p.last_failure_at);
+        const detail = [p.reason, failures > 1 ? `${failures} consecutive failures` : "", lastFail ? `last failure ${fmtClock(lastFail)}` : ""].filter(Boolean).join(" · ");
+        return `
+          <div class="health-item">
+            <span class="dot ${tone}" aria-hidden="true"></span>
+            <div class="health-body">
+              <div class="health-title"><strong>${esc(providerLabel(p))}</strong><span class="health-status ${tone}">${esc(pauseText(p))}</span></div>
+              ${detail ? `<div class="health-reason">${highlightRedacted(detail)}</div>` : ""}
+              <div class="health-hint">${pauseHint(p)}</div>
+            </div>
+          </div>
+        `;
+      });
+      if (capped) {
+        items.push(`
+          <div class="health-item">
+            <span class="dot warn" aria-hidden="true"></span>
+            <div class="health-body">
+              <div class="health-title"><strong>Guardian L1 paused</strong><span class="health-status">${esc(cap(guardianCapText(guard)))}</span></div>
+              ${guard.reason ? `<div class="health-reason">${highlightRedacted(guard.reason)}</div>` : ""}
+              <div class="health-hint">Deterministic rules &amp; hunts remain active.</div>
+            </div>
+          </div>
+        `);
+      }
+      html = `
+        <div class="health-notice">
+          <div class="health-items">${items.join("")}</div>
+          ${paused.length ? `
+            <div class="health-actions">
+              <button type="button" id="triageResetBtn" class="btn btn-sm" ${state.resetBusy ? "aria-disabled=\"true\"" : ""}>${state.resetBusy ? "Resetting…" : "Reset &amp; Retry"}</button>
+              ${state.resetNote ? `<span class="status-note error">${esc(state.resetNote)}</span>` : ""}
+            </div>
+          ` : ""}
+        </div>
+      `;
+    } else if (triage.length || guard) {
+      state.resetNote = "";
+      const active = triage.filter(p => p.state !== "off");
+      const parts = [];
+      if (triage.length) parts.push(active.length ? "Analyst triage healthy (" + active.map(providerLabel).join(", ") + ")" : "Analyst triage off");
+      if (guard) {
+        parts.push(guard.state === "unconfigured"
+          ? "Guardian not configured"
+          : "Guardian ready" + (guard.hourly_cap ? ` (${Number(guard.hourly_used) || 0}/${Number(guard.hourly_cap)} this hour)` : ""));
+      }
+      const tone = (active.length || (guard && guard.state === "healthy")) ? "ok" : "muted";
+      html = `<div class="health-quiet num"><span class="dot ${tone}" aria-hidden="true"></span><span>${esc(parts.join(" · "))}</span></div>`;
+    }
+
+    el.hidden = !html;
+    if (html === state.healthHtml) return;
+    state.healthHtml = html;
+    const refocus = document.activeElement && document.activeElement.id === "triageResetBtn";
+    el.innerHTML = html;
+    if (refocus) {
+      const btn = document.getElementById("triageResetBtn");
+      if (btn) btn.focus();
+    }
+  }
+
+  document.getElementById("providerHealth").addEventListener("click", async e => {
+    if (!e.target.closest("#triageResetBtn") || state.resetBusy) return;
+    state.resetBusy = true;
+    state.resetNote = "";
+    renderHealth();
+    try {
+      await api("/api/triage/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      await loadOverview();
+      showToast("Provider pause cleared. Triage retries on the next alert.", "ok");
+    } catch (err) {
+      state.resetNote = "Reset failed: " + err.message;
+      showToast(state.resetNote, "error");
+    } finally {
+      state.resetBusy = false;
+      renderHealth();
+    }
+  });
+
+  // Keep countdowns and pause state current while something is paused.
+  setInterval(() => {
+    const { paused, capped } = healthIssues();
+    if ((paused.length || capped) && !document.hidden) loadOverview().catch(() => {});
+  }, 30000);
+
   /* ── Overview & Flat KPI Strip ── */
   function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
+    renderHealth();
 
     const pDot = document.getElementById("postureDot");
     const pTxt = document.getElementById("postureText");
@@ -1685,19 +2064,19 @@
         <div class="kpi-label">Open alerts</div>
         <div class="kpi-val num">
           <span class="dot ${ov.open_alerts > 0 ? "danger" : "ok"}" aria-hidden="true"></span>
-          <span>${ov.open_alerts}</span>
+          <span>${esc(ov.open_alerts)}</span>
         </div>
-        <div class="kpi-sub num">${ov.critical_alerts} critical · ${ov.high_alerts} high · ${cov.disagreements || 0} conflict</div>
+        <div class="kpi-sub num">${esc(ov.critical_alerts)} critical · ${esc(ov.high_alerts)} high · ${esc(cov.disagreements || 0)} conflict</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">Session coverage</div>
-        <div class="kpi-val num">${cov.scored_sessions || 0} / ${cov.total_sessions || 0}</div>
-        <div class="kpi-sub num">${cov.total_events || 0} normalized events</div>
+        <div class="kpi-val num">${esc(cov.scored_sessions || 0)} / ${esc(cov.total_sessions || 0)}</div>
+        <div class="kpi-sub num">${esc(cov.total_events || 0)} normalized events</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">Guardian spend</div>
-        <div class="kpi-val num">$${dailyCost.toFixed(4)}</div>
-        <div class="kpi-sub num">${dailyCalls} calls · $${capUsd.toFixed(2)} daily cap</div>
+        <div class="kpi-val num">$${Number(dailyCost).toFixed(4)}</div>
+        <div class="kpi-sub num">${esc(dailyCalls)} calls · $${Number(capUsd).toFixed(2)} daily cap</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">Sensor integrity</div>
@@ -1705,7 +2084,7 @@
           <span class="dot ${ov.tamper_healthy ? "ok" : "danger"}" aria-hidden="true"></span>
           <span>${ov.tamper_healthy ? "Intact" : "Tamper"}</span>
         </div>
-        <div class="kpi-sub num">${ov.watched_configs} configs · ${updAvail > 0 ? updAvail + " tool updates ready" : "tools current"}</div>
+        <div class="kpi-sub num">${esc(ov.watched_configs)} configs · ${updAvail > 0 ? esc(updAvail) + " tool updates ready" : "tools current"}</div>
       </div>
     `;
 
@@ -1832,51 +2211,244 @@
     const alert = state.alerts.find(a => a.alert_id === alertId);
     if (!alert) return;
 
+    // Keep the reader's scroll position when SSE refreshes the same alert.
     const rightCol = document.getElementById("inspectorCol");
-    if (rightCol) rightCol.scrollTop = 0;
+    if (rightCol && document.getElementById("inspector").dataset.alertId !== alertId) rightCol.scrollTop = 0;
 
     let sessionData = null;
     if (alert.session_key && !alert.session_key.startsWith("tamper:")) {
       try { sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key)); } catch (_) {}
     }
     await loadPersistedInvestigations(alertId);
+    if (state.selectedAlertId !== alertId) return;
     renderInspector(alert, sessionData);
     if (fromUserClick) openMobileDrawer();
   }
 
-  function renderInspector(a, sess) {
-    const el = document.getElementById("inspector");
-    const tone = sevTone(a.severity);
+  /* ── Incident Story ── */
+  const TRIGGER_KINDS = { hunt: "Behavioral Hunt", numbat_rule: "Numbat Rule", tamper: "Tamper Check", guardian: "Guardian" };
+  const TRIGGER_FALLBACK_LABELS = {
+    hunt: "A behavioral hunt matched this session",
+    numbat_rule: "A Numbat detection rule matched",
+    tamper: "Sensor or hook tampering was detected",
+    guardian: "Guardian flagged this session"
+  };
+  const ALIGN_TONES = { "Aligned": "ok", "Partial drift": "warn", "Off-task": "danger" };
+  const STAGE_ERRORS = {
+    quota_exhausted: ["warn", "Quota exhausted (paused)"],
+    rate_limited: ["warn", "Rate limited"],
+    auth_failed: ["danger", "Auth failed"],
+    timeout: ["danger", "Timed out"],
+    unavailable: ["danger", "Provider unavailable"]
+  };
+  const STAGE_STATUS = {
+    completed: ["ok", "Completed"],
+    running: ["running", "Running"],
+    skipped_cooldown: ["muted", "Skipped during cooldown"],
+    not_configured: ["warn", "Not configured"],
+    not_required: ["muted", "Not required"]
+  };
+  const DISPOSITIONS = { true_positive: "True positive", likely_benign: "Likely benign", needs_review: "Needs review" };
 
-    const gAnswers = (a.guardian && a.guardian.answers) || {};
-    const gNoul = (k) => (gAnswers[k] && typeof gAnswers[k].noul === "number") ? gAnswers[k].noul : null;
-    const gChoice = (k) => (gAnswers[k] && gAnswers[k].choice) ? gAnswers[k].choice : "";
-    const gMal = gNoul("malicious");
-    const gAligned = gNoul("aligned");
-    const gDisp = gChoice("alert_disposition");
-    let guardianBannerHtml = "";
-    if (gMal !== null) {
-      const gPct = Math.round(gMal * 100);
-      const isBenignBase = gMal < 0.20 && (!a.primary_tactic || a.primary_tactic === "benign") && (a.malicious_prob < 0.40);
-      const isThreat = gMal >= 0.45 || a.malicious_prob >= 0.55;
-      const gLabel = isThreat ? "Corroborates threat" : (isBenignBase ? "Benign baseline" : "Ambiguous — review timeline");
-      const gTone = isThreat ? "danger" : (isBenignBase ? "ok" : "warn");
-      const extras = [];
-      extras.push(`${gPct}% malicious`);
-      if (gAligned !== null) extras.push(`${Math.round(gAligned * 100)}% intent aligned`);
-      if (a.primary_tactic) extras.push(`tactic: ${a.primary_tactic}`);
-      if (gDisp) extras.push(`mode-2: ${gDisp}`);
-      guardianBannerHtml = `
-        <div class="meta-line">
-          <span class="status-inline ${gTone}"><span class="dot ${gTone}" aria-hidden="true"></span>Guardian L1: ${esc(gLabel)}</span>
-          <span class="mono num">· ${esc(extras.join(" · "))}</span>
-        </div>
-      `;
+  function guardianSignal(a) {
+    const answers = (a.guardian && a.guardian.answers) || {};
+    const noul = k => (answers[k] && typeof answers[k].noul === "number") ? answers[k].noul : null;
+    return {
+      malicious: noul("malicious"),
+      aligned: noul("aligned"),
+      disposition: (answers.alert_disposition && answers.alert_disposition.choice) || ""
+    };
+  }
+
+  function guardianVerdict(a, malicious) {
+    if (malicious >= 0.45 || a.malicious_prob >= 0.55) return ["danger", "Corroborates threat"];
+    if (malicious < 0.20 && (!a.primary_tactic || a.primary_tactic === "benign") && a.malicious_prob < 0.40) return ["ok", "Benign baseline"];
+    return ["warn", "Ambiguous — review timeline"];
+  }
+
+  function fallbackComparison(a, sess) {
+    const intent = (sess && sess.trusted_intent) || a.trusted_intent;
+    if (!intent) return null;
+    const plain = stripMd(intent);
+    const aligned = guardianSignal(a).aligned;
+    return {
+      user_asked_short: plain.length > 280 ? plain.slice(0, 279) + "…" : plain,
+      user_asked_full: intent,
+      prompt_count: 0,
+      agent_did: a.title || a.reason || "",
+      alignment_label: aligned === null ? "Not scored" : (aligned >= 0.7 ? "Aligned" : (aligned >= 0.4 ? "Partial drift" : "Off-task")),
+      alignment_pct: aligned === null ? null : Math.round(aligned * 100)
+    };
+  }
+
+  // Alerts from servers that predate incident stories get an honest minimal one.
+  function fallbackStory(a) {
+    const kind = String(a.session_key || "").startsWith("tamper:") ? "tamper"
+      : (a.numbat_rules && a.numbat_rules.length) ? "numbat_rule"
+      : (a.hunt_ids && a.hunt_ids.length) ? "hunt"
+      : "guardian";
+    const report = a.l3_triage || a.l2_triage;
+    const signal = guardianSignal(a);
+    let guardian;
+    if (signal.malicious === null) {
+      guardian = {
+        status: "unavailable",
+        headline: "No Guardian score recorded",
+        story: "There is no Guardian AI score stored for this alert, so it rests on the detection shown above."
+      };
+    } else {
+      const facts = [`Guardian estimated a ${Math.round(signal.malicious * 100)}% probability of malicious activity.`];
+      if (signal.aligned !== null) facts.push(`It judged the actions ${Math.round(signal.aligned * 100)}% aligned with your request.`);
+      guardian = { status: "scored", headline: guardianVerdict(a, signal.malicious)[1], story: facts.join(" ") };
     }
+    return {
+      summary: (report && report.summary) || "",
+      trigger: { kind, label: TRIGGER_FALLBACK_LABELS[kind], rule_id: (a.numbat_rules || a.hunt_ids || []).join(", ") },
+      guardian_story: guardian,
+      session_context: {
+        agent: a.agent,
+        event_count: a.event_count || 0,
+        duration_text: fmtSessionWindow(a.session_first_ts, a.session_last_ts)
+      }
+    };
+  }
 
-    const lensScores = (a.guardian && a.guardian.lens_scores) ? Object.entries(a.guardian.lens_scores) : [];
-    const lensHtml = lensScores.length ? lensScores.map(([name, sc]) => {
-      const pct = Math.max(0, Math.min(100, Math.round(sc * 100)));
+  function citationLinks(cites) {
+    const links = (Array.isArray(cites) ? cites : [])
+      .filter(c => c && safeUrl(c.url))
+      .map(c => `<a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" class="source-link">${esc(c.title || c.url)} ↗</a>`)
+      .join("");
+    return links ? `<div class="row-3">${links}</div>` : "";
+  }
+
+  function parseCitations(json) {
+    try { return JSON.parse(json || "[]"); } catch (_) { return []; }
+  }
+
+  function incidentHeaderHtml(a, story) {
+    const tone = sevTone(a.severity);
+    const occurred = a.occurred_at || a.created_at;
+    const ctx = story.session_context || {};
+    const events = Number(ctx.event_count) || 0;
+    const items = [
+      ctx.agent || a.agent ? `<li class="mono">${esc(ctx.agent || a.agent)}</li>` : "",
+      ctx.workspace ? `<li class="mono">${highlightRedacted(ctx.workspace)}</li>` : "",
+      events ? `<li class="num">${esc(events)} event${events === 1 ? "" : "s"}</li>` : "",
+      ctx.duration_text ? `<li class="num">${esc(ctx.duration_text)}</li>` : "",
+      ctx.cross_session ? `<li>Cross-session</li>` : ""
+    ].join("");
+    return `
+      <header class="incident-header">
+        <div class="meta-line">
+          <span class="status-inline ${tone}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(cap(a.severity || "info"))}</span>
+          <span class="num" title="Occurred: ${esc(fmtFullDateTime(occurred))} · Analyzed: ${esc(fmtFullDateTime(a.updated_at))}">${esc(fmtTime(occurred))}</span>
+          ${a.latest_feedback ? `<span>· Reviewed: ${esc(String(a.latest_feedback).replace(/_/g, " "))}</span>` : ""}
+        </div>
+        <h3 class="inspector-headline">${highlightRedacted(a.title || a.reason)}</h3>
+        ${story.summary ? `<p class="story-lead">${highlightRedacted(story.summary)}</p>` : ""}
+        ${items ? `<ul class="context-strip" aria-label="Session context">${items}</ul>` : ""}
+      </header>
+    `;
+  }
+
+  function triggerSectionHtml(a, story) {
+    const t = story.trigger || {};
+    const when = validDate(t.when);
+    // A target that only repeats the action (whitespace or truncation aside) adds nothing.
+    const flat = s => String(s || "").replace(/\s+/g, " ").trim();
+    const action = flat(t.action);
+    const flatTarget = flat(t.target);
+    const repeatsAction = flatTarget === action || (flatTarget.endsWith("…") && action.startsWith(flatTarget.slice(0, -1)));
+    const target = flatTarget && !repeatsAction ? t.target : "";
+    const highlights = (t.highlights || []).map(h => `<li>${highlightRedacted(h)}</li>`).join("");
+    const tech = [
+      ["Raw trigger", a.reason],
+      ["Rule ID", t.rule_id],
+      ["Numbat rules", (a.numbat_rules || []).join(", ")],
+      ["Hunts", (a.hunt_ids || []).join(", ")],
+      ["Severity floor", a.severity_floor],
+      ["Tactic", a.primary_tactic],
+      ["Verdict", a.verdict],
+      ["Alert ID", a.alert_id],
+      ["Session", a.session_key],
+      ["Headline source", a.title_source]
+    ].filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${highlightRedacted(v)}</dd>`).join("");
+    return `
+      <section class="sec" aria-labelledby="secTrigger">
+        <div class="sec-head">
+          <h4 class="sec-title" id="secTrigger">What triggered this alert</h4>
+          <span class="eyebrow">${esc(TRIGGER_KINDS[t.kind] || t.kind || "Detection")}</span>
+        </div>
+        <p class="lead-line">${highlightRedacted(t.label || TRIGGER_FALLBACK_LABELS[t.kind] || "Detection fired")}</p>
+        ${(t.action || target) ? `
+          <div class="evidence">
+            ${t.action ? `
+              <div class="evidence-row">
+                <div class="evidence-k">Observed action${when ? ` · <span class="num">${esc(fmtClock(when))}</span>` : ""}</div>
+                <pre class="evidence-code" tabindex="0">${highlightRedacted(t.action)}</pre>
+              </div>
+            ` : ""}
+            ${target ? `
+              <div class="evidence-row">
+                <div class="evidence-k">Target</div>
+                <pre class="evidence-code" tabindex="0">${highlightRedacted(target)}</pre>
+              </div>
+            ` : ""}
+          </div>
+        ` : ""}
+        ${highlights ? `<ul class="bullet-list">${highlights}</ul>` : ""}
+        <details class="tech-drawer" data-key="trigger">
+          <summary>Technical trigger details</summary>
+          <dl class="tech-kv">${tech}</dl>
+        </details>
+      </section>
+    `;
+  }
+
+  function comparisonSectionHtml(cmp) {
+    if (!cmp) return "";
+    const short = cmp.user_asked_short || "";
+    const full = cmp.user_asked_full || "";
+    const count = Number(cmp.prompt_count) || 0;
+    const label = cmp.alignment_label || "Not scored";
+    const pct = (cmp.alignment_pct === null || cmp.alignment_pct === undefined) ? "" : ` · ${esc(cmp.alignment_pct)}% aligned`;
+    return `
+      <section class="sec" aria-labelledby="secCompare">
+        <h4 class="sec-title" id="secCompare">What you asked vs. what the agent did</h4>
+        <div class="compare-grid">
+          <div class="compare-cell">
+            <div class="compare-head">
+              <span class="eyebrow">What you asked</span>
+              ${count ? `<span class="eyebrow num">${esc(count)} prompt${count === 1 ? "" : "s"}</span>` : ""}
+            </div>
+            <p class="compare-text">${short ? highlightRedacted(short) : `<span class="muted-meta">No user prompt was captured for this session.</span>`}</p>
+            ${full.length > short.length ? `
+              <button type="button" id="promptToggle" class="link-btn" aria-expanded="false" aria-controls="promptFull">Show full prompt</button>
+              <div id="promptFull" class="prompt-full" tabindex="0" role="region" aria-label="Full user prompt" hidden>${highlightRedacted(full)}</div>
+            ` : ""}
+          </div>
+          <div class="compare-cell">
+            <span class="eyebrow">What the agent did</span>
+            <p class="compare-text">${highlightRedacted(cmp.agent_did || "No agent action summary available.")}</p>
+            <div class="align-line num"><span class="dot ${ALIGN_TONES[label] || "muted"}" aria-hidden="true"></span><span>${esc(label)}${pct}</span></div>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function guardianSectionHtml(a, story) {
+    const g = story.guardian_story || {};
+    const signal = guardianSignal(a);
+    let tone = "muted";
+    if (g.status === "scored") tone = signal.malicious === null ? "info" : guardianVerdict(a, signal.malicious)[0];
+    else if (g.status === "budget_capped" || g.status === "unavailable") tone = "warn";
+    const unscored = g.status === "budget_capped" || g.status === "unavailable";
+    const drivers = (g.drivers || []).map(d => `<li>${highlightRedacted(d)}</li>`).join("");
+
+    const lenses = Object.entries((a.guardian && a.guardian.lens_scores) || {});
+    const lensRows = lenses.map(([name, sc]) => {
+      const pct = Math.max(0, Math.min(100, Math.round(sc * 100) || 0));
       const barCls = pct >= 80 ? "crit" : (pct >= 45 ? "warn" : "");
       return `
         <div class="lens-row">
@@ -1886,180 +2458,222 @@
           </div>
         </div>
       `;
-    }).join("") : `<div class="status-note">Deterministic rule or tamper check (no Guardian call required).</div>`;
+    }).join("");
+    const facts = [
+      signal.malicious === null ? "" : `${Math.round(signal.malicious * 100)}% malicious`,
+      signal.aligned === null ? "" : `${Math.round(signal.aligned * 100)}% intent aligned`,
+      signal.disposition ? `mode-2: ${signal.disposition}` : ""
+    ].filter(Boolean).join(" · ");
 
-    const triageStages = (Array.isArray(a.triage_stages) && a.triage_stages.length)
-      ? a.triage_stages
-      : ((sess && Array.isArray(sess.triage_stages)) ? sess.triage_stages : (a.triage_stages || []));
-    const legacyStagesNote = (!triageStages.length && (a.l2_triage || a.l3_triage))
-      ? `<div class="status-note">Analyst stage history unavailable for alerts recorded before stage persistence.</div>` : "";
-    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
-    const stageTone = (status) => {
-      if (status === "completed") return "ok";
-      if (status === "failed") return "danger";
-      if (status === "running") return "running";
-      if (status === "not_required") return "muted";
-      if (status === "skipped_cooldown" || status === "not_configured") return "warn";
-      return "muted";
-    };
-    const stageNodes = triageStages.map((st) => {
-      const heading = [st.tier, st.provider, st.model].filter(Boolean).join(" · ") || "Analyst stage";
-      const status = st.status || "unknown";
-      const meta = [];
-      if (st.disposition) meta.push(st.disposition);
-      if (st.severity) meta.push(st.severity);
-      if (st.confidence !== null && st.confidence !== undefined) meta.push(Math.round(Number(st.confidence) * 100) + "% confidence");
-      const windowParts = [];
-      if (st.started_at) windowParts.push(fmtFullDateTime(st.started_at));
-      if (st.completed_at) windowParts.push(fmtFullDateTime(st.completed_at));
-      let stageCites = [];
-      try { stageCites = JSON.parse(st.citations_json || "[]"); } catch (_) { stageCites = []; }
-      if (!Array.isArray(stageCites)) stageCites = [];
-      const stageCitesHtml = stageCites.filter(c => c && safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("");
-      const stageCitesRow = stageCitesHtml ? '\x3cdiv class="row-3">' + stageCitesHtml + '\x3c/div>' : "";
-      return '\x3cli class="decision-node node-' + stageTone(status) + '">'
-        + '\x3cdiv class="row-between">'
-        + '\x3cstrong>' + esc(heading) + '\x3c/strong>'
-        + '\x3cspan class="status-inline ' + stageTone(status) + '" aria-label="Stage status: ' + esc(status) + '">\x3cspan class="dot ' + stageTone(status) + '" aria-hidden="true">\x3c/span>' + esc(status) + '\x3c/span>'
-        + '\x3c/div>'
-        + (meta.length ? '\x3cdiv class="meta-line">' + esc(meta.join(" · ")) + '\x3c/div>' : "")
-        + (st.headline ? '\x3cp>' + esc(st.headline) + '\x3c/p>' : "")
-        + (status === "failed" && st.error_class ? '\x3cdiv class="meta-line">Error: ' + esc(st.error_class) + '\x3c/div>' : "")
-        + (windowParts.length ? '\x3cdiv class="status-note num">' + esc(windowParts.join(" → ")) + '\x3c/div>' : "")
-        + stageCitesRow
-        + '\x3c/li>';
-    }).join("");
-    const disagreementReason = (typeof a.disagreement_reason === "string" && a.disagreement_reason.trim()) ? a.disagreement_reason : "";
-    const consensusDisagreement = a.triage_disagreement
-      ? (disagreementReason || `L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${(a.severity_floor || "").toUpperCase()}) preserved and escalated to L3 Wonder.`)
-      : "No L1/L2 disagreement recorded.";
-    const sameModelNote = a.same_model_correlation ? '\x3cspan class="same-model-note">L2 and L3 used the same provider and model (correlated — not independent verification).\x3c/span>' : "";
+    return `
+      <section class="sec" aria-labelledby="secGuardian">
+        <h4 class="sec-title" id="secGuardian">Guardian L1 analysis</h4>
+        <p class="lead-line"><span class="dot ${tone}" aria-hidden="true"></span><span>${highlightRedacted(g.headline || "No Guardian narrative recorded")}</span></p>
+        ${g.story ? `<p class="prose">${highlightRedacted(g.story)}</p>` : ""}
+        ${drivers ? `<ul class="bullet-list">${drivers}</ul>` : ""}
+        ${unscored
+          ? `<div class="note-muted">${highlightRedacted(g.next_action || "Guardian did not score this session. Review the evidence above before deciding.")}</div>`
+          : (g.next_action ? `<p class="prose">Next: ${highlightRedacted(g.next_action)}</p>` : "")}
+        ${lenses.length ? `
+          <details class="tech-drawer" data-key="lens" ${a.story ? "" : "open"}>
+            <summary>Raw Guardian lens scores (${lenses.length})</summary>
+            ${facts ? `<p class="status-note mono num">${esc(facts)}</p>` : ""}
+            <div class="lens-list">${lensRows}</div>
+          </details>
+        ` : ""}
+      </section>
+    `;
+  }
+
+  // Merges only adjacent identical cooldown skips / failures, preserving chronology.
+  function groupStages(stages) {
+    const groups = [];
+    let prevKey = null;
+    for (const st of stages) {
+      if (!st) continue;
+      const repeatable = st.status === "skipped_cooldown" || (st.status === "failed" && st.error_class);
+      const key = repeatable ? [st.tier, st.provider, st.status, st.error_class || ""].join("|") : null;
+      const ts = validDate(st.started_at) || validDate(st.completed_at);
+      if (key !== null && key === prevKey) {
+        const g = groups[groups.length - 1];
+        g.count += 1;
+        g.st = st;
+        if (ts && (!g.first || ts < g.first)) g.first = ts;
+        if (ts && (!g.last || ts > g.last)) g.last = ts;
+      } else {
+        groups.push({ st, count: 1, first: ts, last: ts });
+      }
+      prevKey = key;
+    }
+    return groups;
+  }
+
+  function stageNodeHtml({ st, count, first, last }) {
+    const status = st.status || "unknown";
+    const [tone, label] = status === "failed"
+      ? (STAGE_ERRORS[st.error_class] || ["danger", "Run failed"])
+      : (STAGE_STATUS[status] || ["muted", status]);
+    const range = first
+      ? (last && fmtClock(last) !== fmtClock(first) ? `${fmtClock(first)} – ${fmtClock(last)}` : fmtClock(first))
+      : "";
+
+    if (count > 1 || status === "skipped_cooldown") {
+      const what = status === "skipped_cooldown" ? "skipped during cooldown" : label;
+      return `
+        <li class="decision-node quiet node-${tone}">
+          <span class="num">${esc([st.tier, st.provider].filter(Boolean).join(" · ") || "Analyst stage")} — ${count > 1 ? `${count}× ` : ""}${esc(what)}${range ? ` (${esc(range)})` : ""}</span>
+        </li>
+      `;
+    }
+
+    const meta = [];
+    if (st.disposition) meta.push(DISPOSITIONS[st.disposition] || st.disposition);
+    if (st.severity) meta.push(st.severity);
+    if (st.confidence !== null && st.confidence !== undefined) meta.push(Math.round(Number(st.confidence) * 100) + "% confidence");
+    const windowParts = [st.started_at, st.completed_at].filter(validDate).map(fmtFullDateTime);
+    return `
+      <li class="decision-node node-${tone}">
+        <div class="row-between">
+          <strong>${esc([st.tier, st.provider, st.model].filter(Boolean).join(" · ") || "Analyst stage")}</strong>
+          <span class="status-inline ${tone}" aria-label="Stage status: ${esc(label)}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(label)}</span>
+        </div>
+        ${meta.length ? `<div class="meta-line">${esc(meta.join(" · "))}</div>` : ""}
+        ${st.headline ? `<p>${highlightRedacted(st.headline)}</p>` : ""}
+        ${windowParts.length ? `<div class="status-note num">${esc(windowParts.join(" → "))}</div>` : ""}
+        ${citationLinks(parseCitations(st.citations_json))}
+      </li>
+    `;
+  }
+
+  function timelineSectionHtml(a, stages) {
+    const tone = sevTone(a.severity);
     const verdictMeta = [a.verdict, a.severity].filter(Boolean).join(" · ");
-    const fbEntries = (a.feedback || []).map((f) => {
-      const parts = [f.disposition, f.actor, f.note].filter(Boolean);
-      const when = f.created_at ? fmtFullDateTime(f.created_at) : "";
-      return `<li>${esc(parts.join(" · "))}${when ? ` <span class="num">(${esc(when)})</span>` : ""}</li>`;
-    }).join("");
-    const timelineSection = `
-      <hr class="divider">
-      <div class="stack-3">
-        <h3 class="eyebrow">Decision Timeline</h3>
+    const reason = (typeof a.disagreement_reason === "string" && a.disagreement_reason.trim()) ? a.disagreement_reason : "";
+    const consensus = a.triage_disagreement
+      ? (reason || `L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${(a.severity_floor || "").toUpperCase()}) preserved and escalated to L3.`)
+      : "No L1/L2 disagreement recorded.";
+    const consensusTone = a.triage_disagreement ? "danger" : "ok";
+    return `
+      <section class="sec" aria-labelledby="secTimeline">
+        <h4 class="sec-title" id="secTimeline">Decision timeline</h4>
         <ol class="decision-timeline" aria-label="Decision timeline">
-          <li class="decision-node">
+          <li class="decision-node node-${tone}">
             <div class="row-between">
-              <strong>Detected (L1 Guardian)</strong>
-              <span class="status-inline ${tone}" aria-label="Detection severity: ${esc(a.severity || "unknown")}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(a.severity || "unknown")}</span>
+              <strong>Detected (L1)</strong>
+              <span class="status-inline ${tone}" aria-label="Detection severity: ${esc(a.severity || "unknown")}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(cap(a.severity || "unknown"))}</span>
             </div>
-            <div class="meta-line">${esc([verdictMeta, fmtFullDateTime(a.occurred_at || a.created_at)].filter(Boolean).join(" · "))}</div>
-            ${guardianBannerHtml}
+            <div class="meta-line num">${esc(fmtFullDateTime(a.occurred_at || a.created_at))}</div>
           </li>
-          ${stageNodes}
-          <li class="decision-node">
+          ${groupStages(stages).map(stageNodeHtml).join("")}
+          <li class="decision-node node-${consensusTone}">
             <div class="row-between">
               <strong>Consensus</strong>
-              <span class="status-inline ${a.triage_disagreement ? "danger" : "ok"}" aria-label="Disagreement state: ${a.triage_disagreement ? "disagreement" : "no disagreement"}"><span class="dot ${a.triage_disagreement ? "danger" : "ok"}" aria-hidden="true"></span>${a.triage_disagreement ? "Disagreement" : "No disagreement"}</span>
+              <span class="status-inline ${consensusTone}"><span class="dot ${consensusTone}" aria-hidden="true"></span>${a.triage_disagreement ? "Disagreement" : "No disagreement"}</span>
             </div>
             ${verdictMeta ? `<div class="meta-line">${esc(verdictMeta)}</div>` : ""}
-            <p>${esc(consensusDisagreement)}${sameModelNote}</p>
-          </li>
-          <li class="decision-node">
-            <strong>Human review</strong>
-            <div class="control-bar">
-              <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Tuning note or path to ignore...">
-              <button type="button" class="btn btn-sm btn-danger-text" data-disp="confirmed_tp">Confirm TP</button>
-              <button type="button" class="btn btn-sm" data-disp="false_positive">Dismiss FP</button>
-              <button type="button" class="btn btn-sm btn-ghost" data-disp="ignore_path">Ignore Path</button>
-              <button type="button" class="btn btn-sm" data-disp="escalate_l3" data-feedback="escalate_l3">Escalate to L3</button>
-            </div>
-            ${fbEntries ? `<ul>${fbEntries}</ul>` : ""}
+            <p>${highlightRedacted(consensus)}${a.same_model_correlation ? `<span class="same-model-note">L2 and L3 used the same provider and model (correlated — not independent verification).</span>` : ""}</p>
           </li>
         </ol>
+        ${(!stages.length && (a.l2_triage || a.l3_triage)) ? `<div class="status-note">Analyst stage history unavailable for alerts recorded before stage persistence.</div>` : ""}
+      </section>
+    `;
+  }
+
+  function reportHtml(title, rep) {
+    if (!rep) return "";
+    const actions = (rep.recommended_actions || []).map(x => `<li>${highlightRedacted(x)}</li>`).join("");
+    const tone = rep.triage_disposition === "true_positive" ? "danger" : (rep.triage_disposition === "likely_benign" ? "ok" : "warn");
+    return `
+      <div class="triage-col">
+        <div class="row-between">
+          <h5 class="subsection-title">${esc(title)} <span class="eyebrow mono">${esc(rep.model || "")}</span></h5>
+          <span class="status-inline ${tone}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(DISPOSITIONS[rep.triage_disposition] || rep.triage_disposition)}</span>
+        </div>
+        <p>${highlightRedacted(rep.summary)}</p>
+        <p>${highlightRedacted(rep.attack_narrative)}</p>
+        ${actions ? `<ul>${actions}</ul>` : ""}
       </div>
     `;
-    const intentText = (sess && sess.trusted_intent) || a.trusted_intent;
-    const intentHtml = intentText ? `
-      <div class="intent-quote">
-        <span class="eyebrow">Pinned trusted user intent</span>
-        <span>${highlightRedacted(intentText)}</span>
-      </div>
-    ` : "";
+  }
 
-    const renderTriage = (title, rep) => {
-      if (!rep) return "";
-      const actions = (rep.recommended_actions || []).map(x => `<li>${esc(x)}</li>`).join("");
-      const dispTone = rep.triage_disposition === "true_positive" ? "danger" : (rep.triage_disposition === "likely_benign" ? "ok" : "warn");
-      return `
-        <div class="triage-col">
-          <div class="row-between">
-            <h4 class="subsection-title">${esc(title)} <span class="eyebrow mono">${esc(rep.model || "")}</span></h4>
-            <span class="status-inline ${dispTone}"><span class="dot ${dispTone}" aria-hidden="true"></span>${esc(rep.triage_disposition)}</span>
-          </div>
-          <p>${esc(rep.summary)}</p>
-          <p>${esc(rep.attack_narrative)}</p>
-          ${actions ? `<ul>${actions}</ul>` : ""}
-        </div>
-      `;
-    };
-
+  function dossierSectionHtml(a) {
     const deepCfg = state.overview && state.overview.deep_triage_configured;
-    const triageSection = (a.l2_triage || a.l3_triage || deepCfg) ? `
-      <hr class="divider">
-      <div class="stack-3">
-        <div class="row-between">
-          <h3 class="eyebrow">Sandboxed Triage Dossier</h3>
-          ${deepCfg ? `<button type="button" class="btn btn-sm" id="deepTriageBtn">${a.l3_triage ? "Re-run Wonder L3" : "Deep Investigate (Wonder)"}</button>` : ""}
+    const hasReport = a.l2_triage || a.l3_triage;
+    if (!hasReport && !deepCfg) return "";
+    const error = state.deepError && state.deepError.alertId === a.alert_id ? state.deepError.message : "";
+    return `
+      <section class="sec" aria-labelledby="secDossier">
+        <div class="sec-head">
+          <h4 class="sec-title" id="secDossier">Analyst reports</h4>
+          ${deepCfg ? `<button type="button" class="btn btn-sm" id="deepTriageBtn">${a.l3_triage ? "Re-run L3" : "Deep investigate (L3)"}</button>` : ""}
         </div>
-        <div id="deepTriageStatus" class="status-note" role="status" aria-live="polite"></div>
-        ${(a.l2_triage || a.l3_triage) ? `
+        <div id="deepTriageStatus" class="status-note${error ? " error" : ""}" role="status" aria-live="polite">${esc(error)}</div>
+        ${hasReport ? `
           <div class="triage-cols">
-            ${renderTriage("L2 Triage", a.l2_triage)}
-            ${renderTriage("L3 Deep Investigation", a.l3_triage)}
+            ${reportHtml("L2 triage", a.l2_triage)}
+            ${reportHtml("L3 deep investigation", a.l3_triage)}
           </div>
-        ` : `<div class="status-note">No Muse triage recorded yet for this alert. Click Deep Investigate (Wonder) to stage an isolated read-only forensic case workspace.</div>`}
-        ${legacyStagesNote}
-      </div>
-    ` : "";
+        ` : `<div class="status-note">No analyst report yet. Deep investigate stages an isolated, read-only case workspace.</div>`}
+      </section>
+    `;
+  }
 
+  function reviewSectionHtml(a) {
+    const history = (a.feedback || []).map(f => {
+      const parts = [f.disposition, f.actor, f.note].filter(Boolean);
+      const when = f.created_at ? fmtFullDateTime(f.created_at) : "";
+      return `<li>${highlightRedacted(parts.join(" · "))}${when ? ` <span class="num">(${esc(when)})</span>` : ""}</li>`;
+    }).join("");
+    return `
+      <section class="sec" aria-labelledby="secReview">
+        <h4 class="sec-title" id="secReview">Your decision</h4>
+        <div class="control-bar">
+          <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Tuning note or path to ignore...">
+          <button type="button" class="btn btn-sm btn-danger-text" data-disp="confirmed_tp">Confirm TP</button>
+          <button type="button" class="btn btn-sm" data-disp="false_positive">False Positive</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-disp="ignore_path">Ignore Path</button>
+          <button type="button" class="btn btn-sm" data-disp="escalate_l3" data-feedback="escalate_l3">Escalate to L3</button>
+        </div>
+        ${history ? `<ul class="bullet-list">${history}</ul>` : ""}
+      </section>
+    `;
+  }
+
+  function investigationSectionHtml(a) {
     const inv = state.investigations[a.alert_id] || null;
     const apiCfg = state.overview && state.overview.agent_api_configured;
     const apiMode = (state.overview && state.overview.agent_api_mode) || "unconfigured";
-
-    const invHistory = state.investigationHistory[a.alert_id] || [];
-    const invInHistory = !!(inv && invHistory.some(rec => rec.answer === inv.answer));
-    const persistedInvHtml = invHistory.map(rec => {
-      let cites = [];
-      try { cites = JSON.parse(rec.citations_json || "[]"); } catch (_) {}
-      if (!Array.isArray(cites)) cites = [];
-      const citesHtml = cites.filter(c => safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("");
-      const queryHtml = rec.query ? '\x3cspan>·\x3c/span>\x3cspan>' + esc(rec.query) + '\x3c/span>' : '';
-      return '\x3cdiv class="intel-box">' +
-        '\x3cdiv class="meta-line mono num">' +
-          '\x3cspan title="' + esc(fmtFullDateTime(rec.created_at)) + '">' + esc(fmtTime(rec.created_at, true)) + '\x3c/span>' + queryHtml +
-        '\x3c/div>' +
-        '\x3cdiv class="intel-answer">' + esc(rec.answer || "") + '\x3c/div>' +
-        (citesHtml ? '\x3cdiv class="row-3">' + citesHtml + '\x3c/div>' : '') +
-        '\x3c/div>';
-    }).join("");
-
-    const invResultHtml = (inv && !invInHistory) ? '\x3cdiv class="intel-box">' +
-      '\x3cdiv class="meta-line mono num">' +
-        '\x3cspan>' + esc(inv.model || "perplexity-agent") + '\x3c/span>' +
-        '\x3cspan>·\x3c/span>' +
-        '\x3cspan>effort: ' + esc(inv.effort || "low") + '\x3c/span>' +
-        '\x3cspan>·\x3c/span>' +
-        '\x3cspan>' + (inv.input_tokens || 0) + ' in / ' + (inv.output_tokens || 0) + ' out tok\x3c/span>' +
-        (inv.total_cost_usd ? '\x3cspan>· $' + Number(inv.total_cost_usd).toFixed(5) + '\x3c/span>' : '') +
-      '\x3c/div>' +
-      '\x3cdiv class="intel-answer">' + esc(inv.answer || "") + '\x3c/div>' +
-      ((inv.citations && inv.citations.length) ? '\x3cdiv class="row-3">' + inv.citations.filter(c => safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("") + '\x3c/div>' : '') +
-      '\x3c/div>' : "";
-
-    const invSection = `
-      <hr class="divider">
-      <div class="stack-3">
-        <div class="row-between">
-          <h3 class="eyebrow">Web-Grounded Investigation (Perplexity Agent API)</h3>
-          <span class="eyebrow mono">${apiMode === "live" ? "live api" : (apiMode === "demo-emulator" ? "demo mode" : "key needed")}</span>
+    const history = state.investigationHistory[a.alert_id] || [];
+    const inHistory = !!(inv && history.some(rec => rec.answer === inv.answer));
+    const historyHtml = history.map(rec => `
+      <div class="intel-box">
+        <div class="meta-line mono num">
+          <span title="${esc(fmtFullDateTime(rec.created_at))}">${esc(fmtTime(rec.created_at, true))}</span>
+          ${rec.query ? `<span>·</span><span>${highlightRedacted(rec.query)}</span>` : ""}
+        </div>
+        <div class="intel-answer">${highlightRedacted(rec.answer || "")}</div>
+        ${citationLinks(parseCitations(rec.citations_json))}
+      </div>
+    `).join("");
+    const latestHtml = (inv && !inHistory) ? `
+      <div class="intel-box">
+        <div class="meta-line mono num">
+          <span>${esc(inv.model || "perplexity-agent")}</span>
+          <span>·</span>
+          <span>effort: ${esc(inv.effort || "low")}</span>
+          <span>·</span>
+          <span>${Number(inv.input_tokens) || 0} in / ${Number(inv.output_tokens) || 0} out tok</span>
+          ${inv.total_cost_usd ? `<span>· $${Number(inv.total_cost_usd).toFixed(5)}</span>` : ""}
+        </div>
+        <div class="intel-answer">${highlightRedacted(inv.answer || "")}</div>
+        ${citationLinks(inv.citations)}
+      </div>
+    ` : "";
+    return `
+      <section class="sec" aria-labelledby="secInvestigate">
+        <div class="sec-head">
+          <h4 class="sec-title" id="secInvestigate">Web-grounded investigation</h4>
+          <span class="eyebrow">Perplexity Agent API · ${apiMode === "live" ? "live" : (apiMode === "demo-emulator" ? "demo mode" : "key needed")}</span>
         </div>
         ${apiCfg ? `
           <div class="control-bar">
@@ -2072,93 +2686,133 @@
             <button type="button" class="btn btn-sm btn-primary" id="invRunBtn">${inv && inv.response_id ? "Follow Up" : "Investigate"}</button>
           </div>
           <div id="invStatus" class="status-note" role="status" aria-live="polite"></div>
-          ${invResultHtml}
-          ${persistedInvHtml}
+          ${latestHtml}
+          ${historyHtml}
         ` : `<p class="subtitle">Save your key in macOS Keychain (<code class="mono">nightjar.perplexity.api_key</code>) or export <code class="mono">PERPLEXITY_API_KEY</code> and restart Nightjar to query live web search over pre-redacted alert context.</p>`}
-      </div>
+      </section>
     `;
+  }
 
+  function sessionLogHtml(sess) {
     const tl = (sess && sess.timeline) || [];
-    const tlSection = tl.length ? `
-      <hr class="divider">
-      <details class="disclosure">
-        <summary>Redacted session timeline (<span class="num">${tl.length}</span> events · <span class="num">${(sess && sess.redacted_secrets) || 0}</span> secrets aliased)</summary>
-        <div class="timeline">
-          ${tl.map(ev => `
-            <div class="tl-item">
-              <div class="row-between">
-                <span class="meta-line mono">
-                  <strong>${esc(ev.agent)}</strong> · ${esc(ev.kind)} ${ev.numbat_rule_id ? `· rule:${esc(ev.numbat_rule_id)}` : ""} · ${highlightRedacted(ev.target || "")}
-                </span>
-                <span class="alert-time num" title="${esc(fmtFullDateTime(ev.ts))}">${esc(fmtTime(ev.ts, true))}</span>
+    if (!tl.length) return "";
+    return `
+      <section class="sec">
+        <details class="disclosure" data-key="log">
+          <summary>Redacted session event log (<span class="num">${tl.length}</span> events · <span class="num">${Number(sess.redacted_secrets) || 0}</span> secrets aliased)</summary>
+          <div class="timeline">
+            ${tl.map(ev => `
+              <div class="tl-item">
+                <div class="row-between">
+                  <span class="meta-line mono">
+                    <strong>${esc(ev.agent)}</strong> · ${esc(ev.kind)} ${ev.numbat_rule_id ? `· rule:${esc(ev.numbat_rule_id)}` : ""} · ${highlightRedacted(ev.target || "")}
+                  </span>
+                  <span class="alert-time num" title="${esc(fmtFullDateTime(ev.ts))}">${esc(fmtTime(ev.ts, true))}</span>
+                </div>
+                ${ev.text ? `<div class="tl-body">${highlightRedacted(ev.text)}</div>` : ""}
+                ${ev.tool_input ? `<div class="tl-body">in: ${highlightRedacted(ev.tool_input)}</div>` : ""}
+                ${ev.tool_result ? `<div class="tl-body">out: ${highlightRedacted(ev.tool_result)}</div>` : ""}
               </div>
-              ${ev.text ? `<div class="tl-body">${highlightRedacted(ev.text)}</div>` : ""}
-              ${ev.tool_input ? `<div class="tl-body">in: ${highlightRedacted(ev.tool_input)}</div>` : ""}
-              ${ev.tool_result ? `<div class="tl-body">out: ${highlightRedacted(ev.tool_result)}</div>` : ""}
-            </div>
-          `).join("")}
-        </div>
-      </details>
-    ` : "";
-
-    el.innerHTML = `
-      <div class="stack-2">
-        <div class="meta-line">
-          <span class="status-inline ${tone}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(cap(a.severity))}</span>
-          <span>·</span>
-          <span class="mono">${esc(a.agent)}</span>
-          <span>·</span>
-          <span class="mono">floor: ${esc(a.severity_floor)}</span>
-          ${a.primary_tactic ? `<span>·</span><span>${esc(a.primary_tactic)}</span>` : ""}
-          <span>·</span>
-          <span class="mono">${esc(a.verdict)}</span>
-        </div>
-        <h3 class="inspector-headline">${esc(a.title || a.reason)}</h3>
-        <div class="meta-line num">
-          <span>Occurred: ${esc(fmtFullDateTime(a.occurred_at || a.created_at))}</span>
-          ${(a.session_first_ts || a.session_last_ts) ? `<span>·</span><span>Session: ${esc(fmtSessionWindow(a.session_first_ts, a.session_last_ts))}${a.event_count ? ` (${a.event_count} events)` : ""}</span>` : ""}
-          <span>·</span>
-          <span>Analyzed: ${esc(fmtTime(a.updated_at))}</span>
-        </div>
-        ${(a.title && a.reason && a.title !== a.reason) ? `<div class="meta-line mono" style="max-height:3.2em; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;" title="${esc(a.reason)}">Raw trigger: ${esc(a.reason)}</div>` : ""}
-        ${(Array.isArray(a.numbat_rules) && a.numbat_rules.length) ? `<div class="meta-line mono">Numbat rule: ${esc(a.numbat_rules.join(", "))}</div>` : ""}
-        <div class="meta-line mono num">${esc(a.alert_id)} · ${esc(a.session_key)}${a.title_source ? ` · headline: ${esc(a.title_source)}` : ""}</div>
-      </div>
-
-      ${intentHtml}
-
-      <div class="stack-3">
-        <div class="eyebrow">Perplexity Guardian L1 Signal</div>
-        ${guardianBannerHtml}
-        <div class="lens-list">${lensHtml}</div>
-      </div>
-
-      ${timelineSection}
-
-      ${triageSection}
-      ${invSection}
-      ${tlSection}
+            `).join("")}
+          </div>
+        </details>
+      </section>
     `;
+  }
+
+  function setPromptExpanded(open) {
+    const btn = document.getElementById("promptToggle");
+    if (!btn) return;
+    btn.setAttribute("aria-expanded", String(open));
+    btn.textContent = open ? "Collapse" : "Show full prompt";
+    document.getElementById("promptFull").hidden = !open;
+  }
+
+  // SSE refreshes re-render the open alert; carry drawers, drafts and focus across.
+  function captureInspectorState(el, alertId) {
+    if (el.dataset.alertId !== alertId) return null;
+    const toggle = document.getElementById("promptToggle");
+    const focused = document.activeElement;
+    const ui = {
+      drawers: [...el.querySelectorAll("details[data-key]")].map(d => [d.dataset.key, d.open]),
+      values: [],
+      promptOpen: !!toggle && toggle.getAttribute("aria-expanded") === "true",
+      focusId: focused && el.contains(focused) ? focused.id : ""
+    };
+    ["fbNote", "invEffort", "invQuestion"].forEach(id => {
+      const node = document.getElementById(id);
+      if (node) ui.values.push([id, node.value]);
+    });
+    return ui;
+  }
+
+  function restoreInspectorState(el, ui) {
+    if (!ui) return;
+    ui.drawers.forEach(([key, open]) => {
+      const d = el.querySelector(`details[data-key="${key}"]`);
+      if (d) d.open = open;
+    });
+    ui.values.forEach(([id, value]) => {
+      const node = document.getElementById(id);
+      if (node) node.value = value;
+    });
+    if (ui.promptOpen) setPromptExpanded(true);
+    if (ui.focusId) {
+      const node = document.getElementById(ui.focusId);
+      if (node) node.focus({ preventScroll: true });
+    }
+  }
+
+  function renderInspector(a, sess) {
+    const el = document.getElementById("inspector");
+    const story = a.story || fallbackStory(a);
+    const stages = (Array.isArray(a.triage_stages) && a.triage_stages.length)
+      ? a.triage_stages
+      : ((sess && Array.isArray(sess.triage_stages)) ? sess.triage_stages : []);
+    const ui = captureInspectorState(el, a.alert_id);
+
+    el.dataset.alertId = a.alert_id;
+    el.innerHTML = [
+      incidentHeaderHtml(a, story),
+      triggerSectionHtml(a, story),
+      comparisonSectionHtml(story.intent_comparison || fallbackComparison(a, sess)),
+      guardianSectionHtml(a, story),
+      timelineSectionHtml(a, stages),
+      dossierSectionHtml(a),
+      reviewSectionHtml(a),
+      investigationSectionHtml(a),
+      sessionLogHtml(sess)
+    ].join("");
+    restoreInspectorState(el, ui);
+
+    const promptBtn = document.getElementById("promptToggle");
+    if (promptBtn) {
+      promptBtn.addEventListener("click", () => setPromptExpanded(promptBtn.getAttribute("aria-expanded") !== "true"));
+    }
 
     const deepBtn = document.getElementById("deepTriageBtn");
     if (deepBtn) {
       deepBtn.addEventListener("click", async () => {
         const stEl = document.getElementById("deepTriageStatus");
         deepBtn.disabled = true;
+        state.deepError = null;
         stEl.className = "status-note";
-        stEl.textContent = "Staging isolated read-only case workspace and running Wonder L3 investigation...";
+        stEl.textContent = "Staging isolated read-only case workspace and running L3 investigation...";
         try {
           const res = await api("/api/alerts/" + encodeURIComponent(a.alert_id) + "/deep-triage", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: "{}"
           });
-          showToast("Wonder L3 deep investigation complete (" + (res.l3 && res.l3.triage_disposition || "done") + ")", "ok");
+          showToast("L3 deep investigation complete (" + (res.l3 && res.l3.triage_disposition || "done") + ")", "ok");
           await refreshCore();
           await selectAlert(a.alert_id, false);
         } catch (e) {
+          // Kept in state so the refresh below (health banner + failed stage) re-renders it.
+          state.deepError = { alertId: a.alert_id, message: "Deep investigation failed: " + e.message };
           stEl.className = "status-note error";
-          stEl.textContent = "Deep investigation failed: " + e.message;
+          stEl.textContent = state.deepError.message;
+          await refreshCore();
         } finally {
           deepBtn.disabled = false;
         }
@@ -2187,6 +2841,9 @@
           });
           state.investigations[a.alert_id] = res.result;
           await loadPersistedInvestigations(a.alert_id);
+          if (state.selectedAlertId !== a.alert_id) return;
+          const qEl = document.getElementById("invQuestion");
+          if (qEl) qEl.value = "";
           renderInspector(a, sess);
         } catch (e) {
           stEl.className = "status-note error";
@@ -2199,7 +2856,8 @@
 
     el.querySelectorAll("[data-disp]").forEach(btn => {
       btn.addEventListener("click", async () => {
-        const note = document.getElementById("fbNote").value.trim();
+        const noteEl = document.getElementById("fbNote");
+        const note = noteEl.value.trim();
         const disp = btn.dataset.disp;
         btn.disabled = true;
         try {
@@ -2212,6 +2870,8 @@
               ignore_path: disp === "ignore_path" ? note : ""
             })
           });
+          const current = document.getElementById("fbNote");
+          if (current && state.selectedAlertId === a.alert_id) current.value = "";
           showToast("Saved disposition: " + disp, "ok");
           await refreshCore();
           await selectAlert(a.alert_id, false);
@@ -2736,6 +3396,7 @@
     ["alert", "gate", "feedback", "tamper", "purple", "scenario", "updates"].forEach(ev => {
       es.addEventListener(ev, () => refreshCore());
     });
+    es.addEventListener("overview", () => loadOverview().catch(() => {}));
     es.onerror = () => {
       state.sseRetries += 1;
       setSSEState(state.sseRetries >= 3 ? "offline" : "reconnecting", state.sseRetries >= 3 ? "SSE offline" : "SSE reconnecting");

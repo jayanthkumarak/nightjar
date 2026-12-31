@@ -21,6 +21,35 @@ type fakeTriageRunner struct {
 	l3Calls  int
 	l2Err    error
 	l3Report *triage.Report
+	// pausedUntil/pausedClass simulate an actively paused provider
+	// circuit for engine dedup tests (nil means healthy).
+	pausedUntil *time.Time
+	pausedClass string
+}
+
+// ProviderHealth reports the fake circuit: paused while now is before
+// pausedUntil, healthy otherwise. Provider is "unknown", matching
+// triage.ProviderName for this fake.
+func (f *fakeTriageRunner) ProviderHealth(now time.Time) []triage.ProviderHealthStatus {
+	if f.pausedUntil != nil && now.Before(*f.pausedUntil) {
+		state := triage.HealthStateQuotaPaused
+		if f.pausedClass == "auth_failed" {
+			state = triage.HealthStateAuthError
+		}
+		until := *f.pausedUntil
+		return []triage.ProviderHealthStatus{{
+			Provider: "unknown", Tier: "L2/L3", State: state,
+			ErrorClass: f.pausedClass, PausedUntil: &until,
+		}}
+	}
+	return []triage.ProviderHealthStatus{{
+		Provider: "unknown", Tier: "L2/L3", State: triage.HealthStateHealthy,
+	}}
+}
+
+func (f *fakeTriageRunner) ResetHealth() {
+	f.pausedUntil = nil
+	f.pausedClass = ""
 }
 
 func (f *fakeTriageRunner) RunL2(_ context.Context, pkt triage.Packet) (triage.Report, error) {
@@ -347,6 +376,197 @@ func TestEvaluateSessionRecordsSkippedCooldownStage(t *testing.T) {
 	if stages[0].Tier != "L2" || stages[0].Status != store.TriageStageStatusSkippedCooldown {
 		t.Fatalf("stage = %+v, want skipped_cooldown L2", stages[0])
 	}
+}
+
+func TestEvaluateSessionDoesNotDuplicateSkippedCooldownStage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	seedCriticalSession(t, st)
+
+	fake := &fakeTriageRunner{}
+	p, err := New(Config{Store: st, Triage: fake, TriageCooldown: time.Hour})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	release, ok := p.cooldown.Acquire(ctx, "dev1:ses1", p.now())
+	if !ok {
+		t.Fatal("pre-acquire for cooldown test rejected")
+	}
+	defer release()
+
+	if _, err := p.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+		t.Fatalf("EvaluateSession #1: %v", err)
+	}
+	// Second poll: clear the scored hash so evaluation reaches the
+	// cooldown gate again instead of the unchanged-slice fast path.
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses1", "", "", "", ""); err != nil {
+		t.Fatalf("clear scored hash: %v", err)
+	}
+	if _, err := p.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+		t.Fatalf("EvaluateSession #2: %v", err)
+	}
+	stages, err := st.GetTriageStages(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	if len(stages) != 1 || stages[0].Status != store.TriageStageStatusSkippedCooldown {
+		t.Fatalf("stages = %+v, want exactly one skipped_cooldown row (no duplicate on repeated poll)", stages)
+	}
+	if fake.l2Calls != 0 {
+		t.Fatalf("L2 calls = %d, want 0 under cooldown", fake.l2Calls)
+	}
+}
+
+func TestEvaluateSessionDoesNotDuplicateQuotaStageAndSkipsSameProviderL3(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	seedCriticalSession(t, st)
+
+	// The fake reports provider name "unknown" for both tiers, so the
+	// same-provider L3 skip must engage on a quota failure.
+	pausedUntil := time.Now().Add(30 * time.Minute)
+	fake := &fakeTriageRunner{
+		l2Err:       fmt.Errorf("5-hour usage limit reached: %w", triage.ErrQuotaExhausted),
+		pausedUntil: &pausedUntil,
+		pausedClass: "quota_exhausted",
+	}
+	p, err := New(Config{Store: st, Triage: fake})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	out, err := p.EvaluateSession(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("EvaluateSession #1: %v", err)
+	}
+	if out.Reconciled.SeverityFloor != "critical" {
+		t.Fatalf("precondition: SeverityFloor = %q, want critical so L3 would normally escalate", out.Reconciled.SeverityFloor)
+	}
+	if fake.l3Calls != 0 {
+		t.Fatalf("L3 calls = %d, want 0 (same exhausted provider must not be retried via L3)", fake.l3Calls)
+	}
+	stages, err := st.GetTriageStages(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	if len(stages) != 1 || stages[0].Tier != "L2" || stages[0].Status != store.TriageStageStatusFailed || stages[0].ErrorClass != "quota_exhausted" {
+		t.Fatalf("stages = %+v, want one failed L2 quota_exhausted row", stages)
+	}
+
+	// Repeated poll with the same quota failure must not insert a
+	// duplicate failed row (and still must not call L3).
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses1", "", "", "", ""); err != nil {
+		t.Fatalf("clear scored hash: %v", err)
+	}
+	if _, err := p.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+		t.Fatalf("EvaluateSession #2: %v", err)
+	}
+	if fake.l3Calls != 0 {
+		t.Fatalf("L3 calls after #2 = %d, want 0", fake.l3Calls)
+	}
+	stages, err = st.GetTriageStages(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("GetTriageStages after #2: %v", err)
+	}
+	if len(stages) != 1 {
+		t.Fatalf("stages after repeated quota failure = %+v, want exactly one row (no duplicate)", stages)
+	}
+
+	// Recovery is still recorded: a later success appends a completed
+	// row even though the running row was suppressed for the retry.
+	fake.l2Err = nil
+	fake.pausedUntil = nil
+	fake.pausedClass = ""
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses1", "", "", "", ""); err != nil {
+		t.Fatalf("clear scored hash #3: %v", err)
+	}
+	if _, err := p.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+		t.Fatalf("EvaluateSession #3: %v", err)
+	}
+	stages, err = st.GetTriageStages(ctx, "dev1:ses1")
+	if err != nil {
+		t.Fatalf("GetTriageStages after #3: %v", err)
+	}
+	if len(stages) == 0 || len(stages) == 1 {
+		t.Fatalf("stages after recovery = %+v, want completed L2 row after failed quota row", stages)
+	}
+	if stages[1].Tier != "L2" || stages[1].Status != store.TriageStageStatusCompleted {
+		t.Fatalf("stage[1] after recovery = %+v, want completed L2", stages[1])
+	}
+}
+
+// TestEvaluateSessionQuotaDedupScopedToActivePauseAndProvider pins the
+// active-window scoping of quota/auth/rate duplicate suppression: a
+// duplicate is dropped only when tier, provider and error class all
+// match the latest stage AND the circuit is still actively paused. A
+// genuine new failure after expiry, or from a different provider, is
+// always recorded.
+func TestEvaluateSessionQuotaDedupScopedToActivePauseAndProvider(t *testing.T) {
+	seedFailedQuota := func(t *testing.T, st *store.SQLiteStore, provider string) {
+		t.Helper()
+		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		if _, err := st.RecordTriageStage(context.Background(), store.TriageStage{
+			SessionKey: "dev1:ses1", Tier: "L2", Provider: provider,
+			Status: store.TriageStageStatusFailed, ErrorClass: "quota_exhausted",
+			CitationsJSON: "[]", StartedAt: now, CompletedAt: now,
+		}); err != nil {
+			t.Fatalf("seed failed quota stage: %v", err)
+		}
+	}
+	runCase := func(t *testing.T, seedProvider string, pausedUntil time.Time, wantStages int) {
+		t.Helper()
+		ctx := context.Background()
+		st, err := store.OpenSQLite(":memory:")
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer st.Close()
+		seedCriticalSession(t, st)
+		seedFailedQuota(t, st, seedProvider)
+		until := pausedUntil
+		fake := &fakeTriageRunner{
+			l2Err:       fmt.Errorf("5-hour usage limit reached: %w", triage.ErrQuotaExhausted),
+			pausedUntil: &until,
+			pausedClass: "quota_exhausted",
+		}
+		p, err := New(Config{Store: st, Triage: fake})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+		if _, err := p.EvaluateSession(ctx, "dev1:ses1"); err != nil {
+			t.Fatalf("EvaluateSession: %v", err)
+		}
+		stages, err := st.GetTriageStages(ctx, "dev1:ses1")
+		if err != nil {
+			t.Fatalf("GetTriageStages: %v", err)
+		}
+		if len(stages) != wantStages {
+			t.Fatalf("stages = %+v, want %d rows", stages, wantStages)
+		}
+		for _, s := range stages {
+			if s.Status != store.TriageStageStatusFailed || s.ErrorClass != "quota_exhausted" {
+				t.Fatalf("stage = %+v, want failed quota_exhausted only", s)
+			}
+		}
+	}
+
+	t.Run("active pause matching provider suppresses duplicate", func(t *testing.T) {
+		runCase(t, "unknown", time.Now().Add(30*time.Minute), 1)
+	})
+	t.Run("expired pause records genuine new failure", func(t *testing.T) {
+		runCase(t, "unknown", time.Now().Add(-time.Minute), 2)
+	})
+	t.Run("different provider records new failure", func(t *testing.T) {
+		runCase(t, "some-other-provider", time.Now().Add(30*time.Minute), 2)
+	})
 }
 
 func TestEvaluateSessionRecordsNotConfiguredAndNotRequiredStages(t *testing.T) {

@@ -1401,3 +1401,238 @@ func TestCockpitAlertsIncludeTriageStages(t *testing.T) {
 		t.Fatalf("session detail alert triage_stages = %+v, want 2 entries", detail.Alert)
 	}
 }
+
+type fakeHealthTriageRunner struct {
+	resets int
+	health []triage.ProviderHealthStatus
+}
+
+func (f *fakeHealthTriageRunner) RunL2(_ context.Context, _ triage.Packet) (triage.Report, error) {
+	return triage.Report{}, nil
+}
+
+func (f *fakeHealthTriageRunner) RunL3(_ context.Context, _ triage.Packet, _ *triage.Report, _ string) (triage.Report, error) {
+	return triage.Report{}, nil
+}
+
+func (f *fakeHealthTriageRunner) ProviderHealth(_ time.Time) []triage.ProviderHealthStatus {
+	return f.health
+}
+
+func (f *fakeHealthTriageRunner) ResetHealth() {
+	f.resets++
+}
+
+func TestCockpitOverviewHealthAndTriageReset(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	fake := &fakeHealthTriageRunner{health: []triage.ProviderHealthStatus{
+		{Provider: "muse", Tier: "L2", State: triage.HealthStateHealthy},
+	}}
+	srv, err := cockpit.New(cockpit.Config{
+		Store:    st,
+		Triage:   fake,
+		Budget:   decider.DefaultBudgetPolicy(),
+		RepoRoot: "../..",
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ovResp, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET /api/overview: %v", err)
+	}
+	defer ovResp.Body.Close()
+	var ov map[string]any
+	if err := json.NewDecoder(ovResp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	healthRaw, ok := ov["triage_health"]
+	if !ok {
+		t.Fatalf("overview missing triage_health: %v", ov)
+	}
+	healthList, ok := healthRaw.([]any)
+	if !ok || len(healthList) == 0 {
+		t.Fatalf("triage_health = %v, want non-empty list", healthRaw)
+	}
+	first, _ := healthList[0].(map[string]any)
+	if first["provider"] != "muse" || first["state"] != triage.HealthStateHealthy {
+		t.Fatalf("triage_health[0] = %v, want muse/healthy", first)
+	}
+	guardianRaw, ok := ov["guardian_health"]
+	if !ok {
+		t.Fatalf("overview missing guardian_health: %v", ov)
+	}
+	guardianMap, _ := guardianRaw.(map[string]any)
+	if guardianMap["state"] != "unconfigured" {
+		t.Fatalf("guardian_health.state = %v, want unconfigured with no Gate and no usage", guardianMap["state"])
+	}
+
+	// CSRF: a cross-origin POST without the token must be rejected and must
+	// not reset provider health.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/triage/reset", strings.NewReader("{}"))
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("Content-Type", "application/json")
+	csrfResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/triage/reset without CSRF: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF token, got %d", csrfResp.StatusCode)
+	}
+	if fake.resets != 0 {
+		t.Fatalf("ResetHealth called %d times despite CSRF rejection, want 0", fake.resets)
+	}
+
+	// With the CSRF token the reset succeeds and calls ResetHealth once.
+	token := fetchCSRFToken(t, ts.URL)
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/triage/reset", strings.NewReader("{}"))
+	req2.Header.Set("Origin", ts.URL)
+	req2.Header.Set("X-Nightjar-CSRF", token)
+	req2.Header.Set("Content-Type", "application/json")
+	resetResp, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("POST /api/triage/reset: %v", err)
+	}
+	defer resetResp.Body.Close()
+	if resetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on triage reset, got %d", resetResp.StatusCode)
+	}
+	var resetBody struct {
+		OK           bool                          `json:"ok"`
+		TriageHealth []triage.ProviderHealthStatus `json:"triage_health"`
+	}
+	if err := json.NewDecoder(resetResp.Body).Decode(&resetBody); err != nil {
+		t.Fatalf("decode triage reset response: %v", err)
+	}
+	if !resetBody.OK {
+		t.Fatal("triage reset response ok=false, want true")
+	}
+	if len(resetBody.TriageHealth) == 0 || resetBody.TriageHealth[0].Provider != "muse" {
+		t.Fatalf("triage reset health = %+v, want muse entry", resetBody.TriageHealth)
+	}
+	if fake.resets != 1 {
+		t.Fatalf("ResetHealth called %d times, want 1", fake.resets)
+	}
+}
+
+func TestCockpitOverviewTriageHealthOffWhenUnconfigured(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	srv, err := cockpit.New(cockpit.Config{
+		Store:    st,
+		Budget:   decider.DefaultBudgetPolicy(),
+		RepoRoot: "../..",
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ovResp, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET /api/overview: %v", err)
+	}
+	defer ovResp.Body.Close()
+	var ov struct {
+		TriageHealth []triage.ProviderHealthStatus `json:"triage_health"`
+	}
+	if err := json.NewDecoder(ovResp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(ov.TriageHealth) != 1 || ov.TriageHealth[0].Provider != "none" || ov.TriageHealth[0].State != triage.HealthStateOff {
+		t.Fatalf("triage_health = %+v, want single none/off entry when triage is nil", ov.TriageHealth)
+	}
+
+	token := fetchCSRFToken(t, ts.URL)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/triage/reset", strings.NewReader("{}"))
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Nightjar-CSRF", token)
+	req.Header.Set("Content-Type", "application/json")
+	resetResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/triage/reset with nil triage: %v", err)
+	}
+	defer resetResp.Body.Close()
+	if resetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on triage reset with nil triage, got %d", resetResp.StatusCode)
+	}
+	var resetBody struct {
+		OK           bool  `json:"ok"`
+		TriageHealth []any `json:"triage_health"`
+	}
+	if err := json.NewDecoder(resetResp.Body).Decode(&resetBody); err != nil {
+		t.Fatalf("decode triage reset response: %v", err)
+	}
+	if !resetBody.OK || resetBody.TriageHealth == nil {
+		t.Fatalf("reset body = %+v, want ok=true with empty triage_health list", resetBody)
+	}
+}
+
+func TestCockpitOverviewGuardianUnconfiguredDespiteHistoricalUsage(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	// Seed historical decider usage above the hourly cap in the DB. With no
+	// Gate configured in this runtime, the overview must still report
+	// unconfigured rather than healthy or budget_capped from stale counters.
+	for range 3 {
+		if err := st.RecordUsage(context.Background(), store.UsageRecord{
+			Provider:  "decider",
+			Model:     "guardian-1-decider",
+			CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("RecordUsage: %v", err)
+		}
+	}
+
+	srv, err := cockpit.New(cockpit.Config{
+		Store: st,
+		Budget: decider.BudgetPolicy{
+			MaxCallsPerHour: 2,
+			MaxCallsPerDay:  5,
+			MaxUSDPerDay:    1,
+			PricePer1MInput: decider.DefaultPricePer1MInput,
+		},
+		RepoRoot: "../..",
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ovResp, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET /api/overview: %v", err)
+	}
+	defer ovResp.Body.Close()
+	var ov struct {
+		GuardianHealth cockpit.GuardianHealthStatus `json:"guardian_health"`
+	}
+	if err := json.NewDecoder(ovResp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.GuardianHealth.HourlyUsed == 0 {
+		t.Fatal("expected seeded hourly usage to be visible in guardian_health")
+	}
+	if ov.GuardianHealth.State != "unconfigured" {
+		t.Fatalf("guardian_health.state = %q, want unconfigured (runtime has no Gate) despite hourly_used=%d", ov.GuardianHealth.State, ov.GuardianHealth.HourlyUsed)
+	}
+}

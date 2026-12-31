@@ -140,6 +140,9 @@ type MuseRunner struct {
 	// store's getter (empty when not yet seeded for execDay).
 	execStoreSeededDay string
 	lastExhaustedLog   time.Time
+	// circuit gates execs while the provider is quota/rate/auth paused
+	// or degraded. Lazily initialized so zero-value runners are safe.
+	circuit *ProviderCircuit
 }
 
 // SetExecStore installs the persistent daily-exec counter (nil clears it).
@@ -156,7 +159,86 @@ func (m *MuseRunner) SetExecStore(s ExecCounterStore) {
 
 // NewMuseRunner builds a MuseRunner with safe hardened defaults.
 func NewMuseRunner(cfg MuseConfig) *MuseRunner {
-	return &MuseRunner{cfg: normalizeMuseConfig(cfg)}
+	return &MuseRunner{cfg: normalizeMuseConfig(cfg), circuit: NewProviderCircuit("muse", "L2/L3")}
+}
+
+// ensureCircuit returns the runner's provider circuit, creating it on
+// first use so zero-value struct literals work without panicking.
+func (m *MuseRunner) ensureCircuit() *ProviderCircuit {
+	if m == nil {
+		return NewProviderCircuit("muse", "L2/L3")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.circuit == nil {
+		m.circuit = NewProviderCircuit("muse", "L2/L3")
+	}
+	return m.circuit
+}
+
+func (m *MuseRunner) circuitNow() time.Time {
+	return m.ensureCircuit().clockNow()
+}
+
+func (m *MuseRunner) checkCircuitPaused() error {
+	c := m.ensureCircuit()
+	return c.checkPaused(c.clockNow())
+}
+
+// beginCircuit captures the circuit generation before an attempt runs.
+func (m *MuseRunner) beginCircuit() (uint64, bool, ProviderHealthStatus) {
+	c := m.ensureCircuit()
+	return c.Begin(c.clockNow())
+}
+
+func (m *MuseRunner) recordCircuitSuccess(gen uint64) {
+	c := m.ensureCircuit()
+	c.RecordSuccess(c.clockNow(), gen)
+}
+
+// isLocalExecRefusal reports whether err is a local admission/config
+// refusal (daily cap, busy semaphore, missing binary) rather than a
+// remote provider failure. Such refusals never trip the circuit:
+// counting them would pause the provider for local budget reasons and
+// block reserved critical slots.
+func isLocalExecRefusal(err error) bool {
+	return errors.Is(err, ErrTriageUnavailable) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)
+}
+
+// recordCircuitFailure trips the circuit for err and returns the error
+// wrapped with the matching quota/rate/auth sentinel when classified.
+// Local ErrTriageUnavailable refusals are returned untouched and are
+// never recorded.
+func (m *MuseRunner) recordCircuitFailure(err error) error {
+	if isLocalExecRefusal(err) {
+		return err
+	}
+	c := m.ensureCircuit()
+	_ = c.RecordFailure(c.clockNow(), err)
+	return wrapProviderError(err)
+}
+
+// ProviderHealth reports the Muse provider circuit health.
+func (m *MuseRunner) ProviderHealth(now time.Time) []ProviderHealthStatus {
+	if m == nil {
+		return []ProviderHealthStatus{{Provider: "muse", Tier: "L2/L3", State: HealthStateOff}}
+	}
+	st := m.ensureCircuit().Status(now)
+	if st.Provider == "" {
+		st.Provider = "muse"
+	}
+	if st.Tier == "" {
+		st.Tier = "L2/L3"
+	}
+	return []ProviderHealthStatus{st}
+}
+
+// ResetHealth clears any pause on the Muse provider circuit.
+func (m *MuseRunner) ResetHealth() {
+	if m == nil {
+		return
+	}
+	m.ensureCircuit().Reset()
 }
 
 // config returns the effective config with all zero fields defaulted.
@@ -334,13 +416,37 @@ func BuildMuseL3CaseArgs(model, reasoningEffort, caseDir, schemaPath, promptPath
 }
 
 func (m *MuseRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
+	if m == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	gen, paused, st := m.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	cfg := m.config()
-	return m.runL2(ctx, pkt, cfg.L2Model, "low", cfg.TimeoutL2, cfg.MaxStepsL2)
+	rep, err := m.runL2(ctx, pkt, cfg.L2Model, "low", cfg.TimeoutL2, cfg.MaxStepsL2)
+	if err != nil {
+		return Report{}, m.recordCircuitFailure(err)
+	}
+	m.recordCircuitSuccess(gen)
+	return rep, nil
 }
 
 func (m *MuseRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, escalationReason string) (Report, error) {
+	if m == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	gen, paused, st := m.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	cfg := m.config()
-	return m.runL3Case(ctx, pkt, cfg.L3Model, "high", cfg.TimeoutL3, cfg.MaxStepsL3, l2, escalationReason)
+	rep, err := m.runL3Case(ctx, pkt, cfg.L3Model, "high", cfg.TimeoutL3, cfg.MaxStepsL3, l2, escalationReason)
+	if err != nil {
+		return Report{}, m.recordCircuitFailure(err)
+	}
+	m.recordCircuitSuccess(gen)
+	return rep, nil
 }
 
 func (m *MuseRunner) runL2(ctx context.Context, pkt Packet, model, effort string, timeout time.Duration, maxSteps int) (Report, error) {
@@ -583,6 +689,81 @@ type OMPRunner struct {
 	L2Model string
 	L3Model string
 	Timeout time.Duration
+
+	// mu guards lazy circuit initialization (OMPRunner is commonly
+	// struct-literal constructed, so circuit starts nil).
+	mu      sync.Mutex
+	circuit *ProviderCircuit
+}
+
+// ensureCircuit returns the OMP provider circuit, creating it lazily so
+// zero-value struct literals work without panicking.
+func (o *OMPRunner) ensureCircuit() *ProviderCircuit {
+	if o == nil {
+		return NewProviderCircuit("omp", "L2/L3")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.circuit == nil {
+		o.circuit = NewProviderCircuit("omp", "L2/L3")
+	}
+	return o.circuit
+}
+
+func (o *OMPRunner) circuitNow() time.Time {
+	return o.ensureCircuit().clockNow()
+}
+
+func (o *OMPRunner) checkCircuitPaused() error {
+	c := o.ensureCircuit()
+	return c.checkPaused(c.clockNow())
+}
+
+// beginCircuit captures the circuit generation before an attempt runs.
+func (o *OMPRunner) beginCircuit() (uint64, bool, ProviderHealthStatus) {
+	c := o.ensureCircuit()
+	return c.Begin(c.clockNow())
+}
+
+func (o *OMPRunner) recordCircuitSuccess(gen uint64) {
+	c := o.ensureCircuit()
+	c.RecordSuccess(c.clockNow(), gen)
+}
+
+// recordCircuitFailure trips the circuit for a provider failure and
+// returns it sentinel-wrapped when classified. Local refusals
+// (ErrTriageUnavailable from the daily cap / busy semaphore, missing
+// binary) are never recorded.
+func (o *OMPRunner) recordCircuitFailure(err error) error {
+	if isLocalExecRefusal(err) {
+		return err
+	}
+	c := o.ensureCircuit()
+	_ = c.RecordFailure(c.clockNow(), err)
+	return wrapProviderError(err)
+}
+
+// ProviderHealth reports the OMP provider circuit health.
+func (o *OMPRunner) ProviderHealth(now time.Time) []ProviderHealthStatus {
+	if o == nil {
+		return []ProviderHealthStatus{{Provider: "omp", Tier: "L2/L3", State: HealthStateOff}}
+	}
+	st := o.ensureCircuit().Status(now)
+	if st.Provider == "" {
+		st.Provider = "omp"
+	}
+	if st.Tier == "" {
+		st.Tier = "L2/L3"
+	}
+	return []ProviderHealthStatus{st}
+}
+
+// ResetHealth clears any pause on the OMP provider circuit.
+func (o *OMPRunner) ResetHealth() {
+	if o == nil {
+		return
+	}
+	o.ensureCircuit().Reset()
 }
 
 // BuildOMPArgs constructs tool-disabled, no-session `omp` CLI flags.
@@ -594,11 +775,21 @@ func BuildOMPArgs(model string) []string {
 	return args
 }
 
+// RunL2 and RunL3 delegate to run, which owns circuit accounting: it
+// captures the generation via Begin before executing, re-checks Begin
+// after acquiring the semaphore slot, records failures, and records
+// success against the captured generation.
 func (o *OMPRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
+	if o == nil {
+		o = &OMPRunner{}
+	}
 	return o.run(ctx, pkt, "L2", o.L2Model, nil, "")
 }
 
 func (o *OMPRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreement string) (Report, error) {
+	if o == nil {
+		o = &OMPRunner{}
+	}
 	return o.run(ctx, pkt, "L3", o.L3Model, l2, disagreement)
 }
 
@@ -634,7 +825,7 @@ func acquireOMP(ctx context.Context, critical bool) (func(), error) {
 	n := ompDailyCountLocked()
 	ompDaily.mu.Unlock()
 	if n >= limit {
-		return nil, fmt.Errorf("omp daily triage cap reached")
+		return nil, fmt.Errorf("%w: omp daily triage cap reached", ErrTriageUnavailable)
 	}
 	select {
 	case ompSem <- struct{}{}:
@@ -646,7 +837,7 @@ func acquireOMP(ctx context.Context, critical bool) (func(), error) {
 	ompDaily.mu.Unlock()
 	if n >= limit {
 		<-ompSem
-		return nil, fmt.Errorf("omp daily triage cap reached")
+		return nil, fmt.Errorf("%w: omp daily triage cap reached", ErrTriageUnavailable)
 	}
 	var once sync.Once
 	return func() { once.Do(func() { <-ompSem }) }, nil
@@ -669,11 +860,23 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	if o == nil {
 		o = &OMPRunner{}
 	}
+	if _, paused, st := o.beginCircuit(); paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	release, err := acquireOMP(ctx, isCriticalFloor(pkt))
 	if err != nil {
+		// Local admission refusal (daily cap or context done while
+		// waiting for a slot): never recorded on the circuit.
 		return Report{}, err
 	}
 	defer release()
+	// Re-check the circuit after acquiring the semaphore slot: this
+	// request may have queued while another request tripped the
+	// circuit, and it must not launch a subprocess while paused.
+	gen, paused, st := o.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	bin := o.Binary
 	if bin == "" {
 		bin = "omp"
@@ -684,7 +887,7 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	}
 	prompt, _, err := BuildPrompt(pkt, tier, l2, disagreement)
 	if err != nil {
-		return Report{}, err
+		return Report{}, o.recordCircuitFailure(err)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -700,7 +903,7 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
+		return Report{}, o.recordCircuitFailure(fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String())))
 	}
 	// Charge the daily cap only now that the process has started;
 	// chargeOMP re-checks the cap under ompDaily.mu so concurrent
@@ -708,15 +911,17 @@ func (o *OMPRunner) run(ctx context.Context, pkt Packet, tier, model string, l2 
 	if !chargeOMP(isCriticalFloor(pkt)) {
 		cancel()
 		_ = cmd.Wait()
-		return Report{}, fmt.Errorf("omp daily triage cap reached")
+		// Local daily-cap refusal: never recorded on the circuit.
+		return Report{}, fmt.Errorf("%w: omp daily triage cap reached", ErrTriageUnavailable)
 	}
 	if err := cmd.Wait(); err != nil {
-		return Report{}, fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String()))
+		return Report{}, o.recordCircuitFailure(fmt.Errorf("omp %s failed: %w (stderr: %s)", tier, err, strings.TrimSpace(stderr.String())))
 	}
 	rep, err := ParseStrictReport(extractMuseJSONLFinalText(stdout.Bytes()))
 	if err != nil {
-		return Report{}, err
+		return Report{}, o.recordCircuitFailure(err)
 	}
+	o.recordCircuitSuccess(gen)
 	rep.Tier = tier
 	rep.Model = model
 	rep.CreatedAt = time.Now().UTC()

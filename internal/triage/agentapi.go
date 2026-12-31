@@ -3,8 +3,10 @@ package triage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
@@ -28,6 +30,85 @@ type AgentAPIRunner struct {
 	WebSearch bool
 	// FetchURL enables the fetch_url tool on L3 when true (default off).
 	FetchURL bool
+
+	// mu guards lazy circuit initialization; circuit gates calls while
+	// the provider is paused and starts nil so zero-value struct
+	// literals work without panicking.
+	mu      sync.Mutex
+	circuit *ProviderCircuit
+}
+
+// ensureCircuit returns the runner's provider circuit, creating it on
+// first use so zero-value struct literals work without panicking.
+func (r *AgentAPIRunner) ensureCircuit() *ProviderCircuit {
+	if r == nil {
+		return NewProviderCircuit("perplexity-agent", "L2/L3")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.circuit == nil {
+		r.circuit = NewProviderCircuit("perplexity-agent", "L2/L3")
+	}
+	return r.circuit
+}
+
+func (r *AgentAPIRunner) circuitNow() time.Time {
+	if r != nil && r.Now != nil {
+		return r.Now()
+	}
+	return r.ensureCircuit().clockNow()
+}
+
+func (r *AgentAPIRunner) checkCircuitPaused() error {
+	c := r.ensureCircuit()
+	return c.checkPaused(r.circuitNow())
+}
+
+// beginCircuit captures the circuit generation before an attempt runs.
+func (r *AgentAPIRunner) beginCircuit() (uint64, bool, ProviderHealthStatus) {
+	c := r.ensureCircuit()
+	return c.Begin(r.circuitNow())
+}
+
+func (r *AgentAPIRunner) recordCircuitSuccess(gen uint64) {
+	c := r.ensureCircuit()
+	c.RecordSuccess(r.circuitNow(), gen)
+}
+
+// recordCircuitFailure trips the circuit for a provider failure and
+// returns it sentinel-wrapped when classified. Local
+// ErrTriageUnavailable refusals (missing client/configuration) are
+// never recorded.
+func (r *AgentAPIRunner) recordCircuitFailure(err error) error {
+	if errors.Is(err, ErrTriageUnavailable) {
+		return err
+	}
+	c := r.ensureCircuit()
+	_ = c.RecordFailure(r.circuitNow(), err)
+	return wrapProviderError(err)
+}
+
+// ProviderHealth reports the Agent API provider circuit health.
+func (r *AgentAPIRunner) ProviderHealth(now time.Time) []ProviderHealthStatus {
+	if r == nil {
+		return []ProviderHealthStatus{{Provider: "perplexity-agent", Tier: "L2/L3", State: HealthStateOff}}
+	}
+	st := r.ensureCircuit().Status(now)
+	if st.Provider == "" {
+		st.Provider = "perplexity-agent"
+	}
+	if st.Tier == "" {
+		st.Tier = "L2/L3"
+	}
+	return []ProviderHealthStatus{st}
+}
+
+// ResetHealth clears any pause on the Agent API provider circuit.
+func (r *AgentAPIRunner) ResetHealth() {
+	if r == nil {
+		return
+	}
+	r.ensureCircuit().Reset()
 }
 
 // NewAgentAPIRunner constructs a Perplexity Agent API triage runner.
@@ -37,28 +118,53 @@ func NewAgentAPIRunner(cli *agentapi.Client) *AgentAPIRunner {
 		L2Effort: "low",
 		L3Effort: "medium",
 		Now:      func() time.Time { return time.Now().UTC() },
+		circuit:  NewProviderCircuit("perplexity-agent", "L2/L3"),
 	}
 }
 
 func (r *AgentAPIRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
+	if r == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	gen, paused, st := r.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	effort := r.L2Effort
 	if effort == "" {
 		effort = "low"
 	}
-	return r.runTier(ctx, pkt, "L2", effort, nil, "")
+	rep, err := r.runTier(ctx, pkt, "L2", effort, nil, "")
+	if err != nil {
+		return Report{}, r.recordCircuitFailure(err)
+	}
+	r.recordCircuitSuccess(gen)
+	return rep, nil
 }
 
 func (r *AgentAPIRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreementReason string) (Report, error) {
+	if r == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	gen, paused, st := r.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
 	effort := r.L3Effort
 	if effort == "" {
 		effort = "medium"
 	}
-	return r.runTier(ctx, pkt, "L3", effort, l2, disagreementReason)
+	rep, err := r.runTier(ctx, pkt, "L3", effort, l2, disagreementReason)
+	if err != nil {
+		return Report{}, r.recordCircuitFailure(err)
+	}
+	r.recordCircuitSuccess(gen)
+	return rep, nil
 }
 
 func (r *AgentAPIRunner) runTier(ctx context.Context, pkt Packet, tier, effort string, l2 *Report, disagreementReason string) (Report, error) {
 	if r.Client == nil {
-		return Report{}, fmt.Errorf("perplexity agent api client is nil")
+		return Report{}, fmt.Errorf("%w: perplexity agent api client is nil", ErrTriageUnavailable)
 	}
 	prompt, _, err := BuildPrompt(pkt, tier, l2, disagreementReason)
 	if err != nil {

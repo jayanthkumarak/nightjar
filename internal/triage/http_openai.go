@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayanthkumarak/nightjar/internal/redact"
 )
 
 const (
@@ -110,6 +113,81 @@ type OpenAICompatRunner struct {
 	execStore ExecCounterStore
 	inFlight  int // in-flight execs across L2+L3 (total)
 	activeL2  int // in-flight L2 execs (subset of inFlight)
+	// circuit gates HTTP calls while the provider is paused. Lazily
+	// initialized so zero-value runners are safe.
+	circuit *ProviderCircuit
+}
+
+// ensureCircuit returns the runner's provider circuit, creating it on
+// first use so zero-value struct literals work without panicking.
+func (r *OpenAICompatRunner) ensureCircuit() *ProviderCircuit {
+	if r == nil {
+		return NewProviderCircuit("openai-compat", "L2/L3")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.circuit == nil {
+		r.circuit = NewProviderCircuit("openai-compat", "L2/L3")
+	}
+	return r.circuit
+}
+
+func (r *OpenAICompatRunner) circuitNow() time.Time {
+	return r.ensureCircuit().clockNow()
+}
+
+func (r *OpenAICompatRunner) checkCircuitPaused() error {
+	c := r.ensureCircuit()
+	return c.checkPaused(c.clockNow())
+}
+
+// beginCircuit captures the circuit generation before an attempt runs.
+func (r *OpenAICompatRunner) beginCircuit() (uint64, bool, ProviderHealthStatus) {
+	c := r.ensureCircuit()
+	return c.Begin(c.clockNow())
+}
+
+func (r *OpenAICompatRunner) recordCircuitSuccess(gen uint64) {
+	c := r.ensureCircuit()
+	c.RecordSuccess(c.clockNow(), gen)
+}
+
+// recordCircuitFailure trips the circuit for a provider failure and
+// returns it sentinel-wrapped when classified. Local
+// ErrTriageUnavailable refusals (daily cap, busy semaphore, missing
+// model configuration) are never recorded: they are local budget
+// decisions, not remote provider failures, and counting them would
+// block the reserved critical slots.
+func (r *OpenAICompatRunner) recordCircuitFailure(err error) error {
+	if errors.Is(err, ErrTriageUnavailable) {
+		return err
+	}
+	c := r.ensureCircuit()
+	_ = c.RecordFailure(c.clockNow(), err)
+	return wrapProviderError(err)
+}
+
+// ProviderHealth reports the OpenAI-compatible provider circuit health.
+func (r *OpenAICompatRunner) ProviderHealth(now time.Time) []ProviderHealthStatus {
+	if r == nil {
+		return []ProviderHealthStatus{{Provider: "openai-compat", Tier: "L2/L3", State: HealthStateOff}}
+	}
+	st := r.ensureCircuit().Status(now)
+	if st.Provider == "" {
+		st.Provider = "openai-compat"
+	}
+	if st.Tier == "" {
+		st.Tier = "L2/L3"
+	}
+	return []ProviderHealthStatus{st}
+}
+
+// ResetHealth clears any pause on the provider circuit.
+func (r *OpenAICompatRunner) ResetHealth() {
+	if r == nil {
+		return
+	}
+	r.ensureCircuit().Reset()
 }
 
 // SetExecStore installs the persistent daily-exec counter (nil clears it),
@@ -305,6 +383,7 @@ func NewOpenAICompatRunner(cfg OpenAICompatConfig) (*OpenAICompatRunner, error) 
 		loopback: loopback,
 		l2Model:  l2Model,
 		l3Model:  l3Model,
+		circuit:  NewProviderCircuit("openai-compat", "L2/L3"),
 	}, nil
 }
 
@@ -517,6 +596,22 @@ func (r *OpenAICompatRunner) RunL2(ctx context.Context, pkt Packet) (Report, err
 	if r == nil {
 		return Report{}, ErrTriageUnavailable
 	}
+	gen, paused, st := r.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
+	rep, err := r.runL2(ctx, pkt)
+	if err != nil {
+		return Report{}, r.recordCircuitFailure(err)
+	}
+	r.recordCircuitSuccess(gen)
+	return rep, nil
+}
+
+func (r *OpenAICompatRunner) runL2(ctx context.Context, pkt Packet) (Report, error) {
+	if r == nil {
+		return Report{}, ErrTriageUnavailable
+	}
 	model := r.modelL2()
 	if model == "" {
 		return Report{}, fmt.Errorf("%w: no L2 model configured", ErrTriageUnavailable)
@@ -534,6 +629,22 @@ func (r *OpenAICompatRunner) RunL2(ctx context.Context, pkt Packet) (Report, err
 }
 
 func (r *OpenAICompatRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, escalationReason string) (Report, error) {
+	if r == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	gen, paused, st := r.beginCircuit()
+	if paused {
+		return Report{}, pausedErrorFromStatus(st)
+	}
+	rep, err := r.runL3(ctx, pkt, l2, escalationReason)
+	if err != nil {
+		return Report{}, r.recordCircuitFailure(err)
+	}
+	r.recordCircuitSuccess(gen)
+	return rep, nil
+}
+
+func (r *OpenAICompatRunner) runL3(ctx context.Context, pkt Packet, l2 *Report, escalationReason string) (Report, error) {
 	if r == nil {
 		return Report{}, ErrTriageUnavailable
 	}
@@ -727,6 +838,68 @@ func truncateTimelineHeadTail(data []byte, capBytes int, totalSize int64) []byte
 	return out
 }
 
+// openAIErrorDetail extracts scrubbed error code/type/message fields
+// from a bounded provider error body. It returns "" when the body is
+// not structured JSON with a usable error object.
+func openAIErrorDetail(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var decoded struct {
+		Error *struct {
+			Code    json.RawMessage `json:"code"`
+			Type    json.RawMessage `json:"type"`
+			Message json.RawMessage `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil || decoded.Error == nil {
+		return ""
+	}
+	scrubber := redact.NewScrubber(nil)
+	rawField := func(raw json.RawMessage) string {
+		if len(raw) == 0 {
+			return ""
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	safeToken := func(s string) string {
+		cleaned, _ := scrubber.Text(s)
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" || len(cleaned) > 64 {
+			return ""
+		}
+		const allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+		for _, ch := range cleaned {
+			if !strings.ContainsRune(allowed, ch) {
+				return ""
+			}
+		}
+		return cleaned
+	}
+	var parts []string
+	if code := safeToken(rawField(decoded.Error.Code)); code != "" {
+		parts = append(parts, "error_code="+code)
+	}
+	if typ := safeToken(rawField(decoded.Error.Type)); typ != "" {
+		parts = append(parts, "error_type="+typ)
+	}
+	if msg := rawField(decoded.Error.Message); msg != "" {
+		cleaned, _ := scrubber.Text(msg)
+		cleaned = strings.Join(strings.Fields(cleaned), " ")
+		if runes := []rune(cleaned); len(runes) > 160 {
+			cleaned = string(runes[:160])
+		}
+		if cleaned != "" {
+			parts = append(parts, "error_message="+cleaned)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 func (r *OpenAICompatRunner) doChat(ctx context.Context, tier, model, systemPrompt, prompt string) (Report, error) {
 	timeout := r.timeoutOrDefault()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -760,6 +933,14 @@ func (r *OpenAICompatRunner) doChat(ctx context.Context, tier, model, systemProm
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		// Parse a bounded snippet for structured error code/type so
+		// classification sees provider signals such as
+		// "insufficient_quota" on a 429. Only scrubbed, token-safe
+		// fields are included; raw or large bodies never leak.
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if detail := openAIErrorDetail(snippet); detail != "" {
+			return Report{}, fmt.Errorf("triage http %s: status %d %s", tier, resp.StatusCode, detail)
+		}
 		return Report{}, fmt.Errorf("triage http %s: status %d", tier, resp.StatusCode)
 	}
 	// Charge at response receipt, before parsing, mirroring MuseRunner's

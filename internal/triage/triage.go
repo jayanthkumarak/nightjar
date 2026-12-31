@@ -195,6 +195,79 @@ func (r *tieredRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagr
 	return r.l3.RunL3(ctx, pkt, l2, disagreementReason)
 }
 
+// ProviderHealth merges the L2 and L3 runners' health. When both tiers
+// share one runner the single entry is labeled "L2/L3"; distinct tiers
+// are labeled "L2"/"L3" and a nil tier reports off.
+func (r *tieredRunner) ProviderHealth(now time.Time) []ProviderHealthStatus {
+	if r == nil {
+		return []ProviderHealthStatus{
+			{Provider: "none", Tier: "L2", State: HealthStateOff},
+			{Provider: "none", Tier: "L3", State: HealthStateOff},
+		}
+	}
+	if r.l2 == nil && r.l3 == nil {
+		return []ProviderHealthStatus{
+			{Provider: "none", Tier: "L2", State: HealthStateOff},
+			{Provider: "none", Tier: "L3", State: HealthStateOff},
+		}
+	}
+	if sameRunner(r.l2, r.l3) {
+		out := runnerHealth(r.l2, "L2", now)
+		for i := range out {
+			out[i].Tier = "L2/L3"
+		}
+		return out
+	}
+	out := runnerHealth(r.l2, "L2", now)
+	out = append(out, runnerHealth(r.l3, "L3", now)...)
+	return out
+}
+
+// runnerHealth returns one tier's health entries, synthesizing an off
+// entry for a nil runner and a healthy entry for a runner that does not
+// implement HealthReporter.
+func runnerHealth(r Runner, tier string, now time.Time) []ProviderHealthStatus {
+	if r == nil {
+		return []ProviderHealthStatus{{Provider: "none", Tier: tier, State: HealthStateOff}}
+	}
+	if hr, ok := r.(HealthReporter); ok {
+		out := hr.ProviderHealth(now)
+		if len(out) == 0 {
+			return []ProviderHealthStatus{{Provider: ProviderName(r, tier), Tier: tier, State: HealthStateHealthy}}
+		}
+		for i := range out {
+			if out[i].Provider == "" {
+				out[i].Provider = ProviderName(r, tier)
+			}
+			out[i].Tier = tier
+		}
+		return out
+	}
+	return []ProviderHealthStatus{{Provider: ProviderName(r, tier), Tier: tier, State: HealthStateHealthy}}
+}
+
+// ResetHealth forwards the reset to each distinct tier runner that
+// implements HealthReporter.
+func (r *tieredRunner) ResetHealth() {
+	if r == nil {
+		return
+	}
+	if sameRunner(r.l2, r.l3) {
+		if hr, ok := r.l2.(HealthReporter); ok && r.l2 != nil {
+			hr.ResetHealth()
+		}
+		return
+	}
+	for _, tierRunner := range []Runner{r.l2, r.l3} {
+		if tierRunner == nil {
+			continue
+		}
+		if hr, ok := tierRunner.(HealthReporter); ok {
+			hr.ResetHealth()
+		}
+	}
+}
+
 // ProviderName returns the canonical provider label for a runner:
 // "muse", "omp", "perplexity-agent", "openai-compat", or "unknown".
 // Tiered runners recurse into the runner for the requested tier ("L3"
@@ -226,9 +299,24 @@ func ProviderName(r Runner, tier string) string {
 }
 
 // ErrorClass maps a triage run error to its stage error_class label:
-// "unavailable" for ErrTriageUnavailable, "timeout" for a (possibly
-// wrapped) context.DeadlineExceeded, and "error" otherwise.
+// "quota_exhausted" / "rate_limited" / "auth_failed" for provider
+// quota, rate-limit and auth failures (checked first, via the
+// sentinels and ClassifyProviderError), then "unavailable" for
+// ErrTriageUnavailable, "timeout" for a (possibly wrapped)
+// context.DeadlineExceeded, and "error" otherwise.
 func ErrorClass(err error) string {
+	if errors.Is(err, ErrQuotaExhausted) {
+		return "quota_exhausted"
+	}
+	if errors.Is(err, ErrRateLimited) {
+		return "rate_limited"
+	}
+	if errors.Is(err, ErrAuthFailed) {
+		return "auth_failed"
+	}
+	if class, _, _ := ClassifyProviderError(err); class != "" {
+		return class
+	}
 	if errors.Is(err, ErrTriageUnavailable) {
 		return "unavailable"
 	}
