@@ -243,7 +243,7 @@ func TestGuardianHealthUnconfiguredIgnoresHistoricalUsage(t *testing.T) {
 	// Historical DB counters at/above caps must not mask a runtime with no
 	// Guardian Gate configured: unconfigured is decided first.
 	cov := store.CoverageStats{
-		HourlyDeciderCost: store.UsageSummary{Calls: 240},
+		HourlyDeciderCost: store.UsageSummary{Calls: decider.DefaultBudgetPolicy().MaxCallsPerHour},
 		DailyDeciderCost:  store.UsageSummary{Calls: 99999, CostUSD: 99},
 	}
 	gh := srv.guardianHealth(cov)

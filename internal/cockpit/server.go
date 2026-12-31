@@ -772,7 +772,7 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 			}
 		}
 		slice := hunt.BuildEvidenceSlice(sessionKey, sessionTreeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
-		summary.trustedIntent = slice.Signals.TrustedIntent
+		summary.trustedIntent = triage.SanitizeText(slice.Signals.TrustedIntent, 0)
 		if slice.Signals.LethalTrifecta {
 			summary.badges = append(summary.badges, "Lethal Trifecta")
 		}
@@ -1020,21 +1020,10 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := s.cfg.Store.ListSessions(r.Context(), 100)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"sessions": sessions,
-		"total":    len(sessions),
-	})
-}
-
 // RedactedTimelineEvent is one strictly scrubbed event safe for cockpit rendering.
 type RedactedTimelineEvent struct {
 	EventID      string    `json:"event_id"`
+	RecordKey    string    `json:"record_key,omitempty"`
 	SessionKey   string    `json:"session_key"`
 	Agent        string    `json:"agent"`
 	TS           time.Time `json:"ts"`
@@ -1084,16 +1073,52 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 	sc := redact.NewScrubber(ign)
 	slice := hunt.BuildEvidenceSlice(sessionKey, treeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
+	slice.Signals.TrustedIntent = triage.SanitizeText(slice.Signals.TrustedIntent, 0)
 
-	timeline := make([]RedactedTimelineEvent, 0, len(evs))
-	for _, ev := range evs {
-		if sc.ShouldIgnore(ev.Target, ev.ProjectPath) {
+	kindFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	searchQ := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	limit := parseSessionQueryInt(r, "limit", 300)
+	if !(limit > 0) {
+		limit = 300
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	offset := parseSessionQueryInt(r, "offset", 0)
+	if !(offset > 0) {
+		offset = 0
+	}
+
+	countsByKind := map[string]int{"command": 0, "file": 0, "mcp": 0, "prompt": 0, "network": 0, "other": 0}
+	filtered := make([]RedactedTimelineEvent, 0, len(evs))
+	totalEvents := 0
+	for _, rawEv := range evs {
+		if sc.ShouldIgnoreEvent(rawEv) {
 			continue
 		}
-		// Scrub every field (Actor/MCPServer/MCPTool included) before encoding.
-		ev = sc.Event(ev)
-		timeline = append(timeline, RedactedTimelineEvent{
+		totalEvents++
+		// Scrub every field (Actor/MCPServer/MCPTool included) before
+		// encoding, then sanitize free text so raw URLs and HTML never
+		// leak through the session detail either.
+		ev := sc.Event(rawEv)
+		bucket := classifyEventBucket(ev)
+		countsByKind[bucket]++
+		if kindFilter != "" && kindFilter != "all" && bucket != kindFilter {
+			continue
+		}
+		ev.Target = triage.SanitizeText(ev.Target, 0)
+		ev.ToolInput = triage.SanitizeText(ev.ToolInput, 0)
+		ev.ToolResult = triage.SanitizeText(ev.ToolResult, 0)
+		ev.Text = triage.SanitizeText(ev.Text, 0)
+		if searchQ != "" {
+			haystack := strings.ToLower(strings.Join([]string{ev.Target, ev.ToolInput, ev.ToolResult, ev.Text, ev.Kind, ev.MCPTool, ev.MCPServer}, "\n"))
+			if !strings.Contains(haystack, searchQ) {
+				continue
+			}
+		}
+		filtered = append(filtered, RedactedTimelineEvent{
 			EventID:      ev.EventID,
+			RecordKey:    fmt.Sprintf("%s#%d", ev.EventID, totalEvents),
 			SessionKey:   ev.SessionKey,
 			Agent:        agents.NormalizeAgentName(ev.Agent),
 			TS:           ev.TS,
@@ -1111,6 +1136,18 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 			ToolResult:   ev.ToolResult,
 		})
 	}
+	redactedSecrets := sc.RedactionCount()
+	filteredEvents := len(filtered)
+	start := offset
+	if start > filteredEvents {
+		start = filteredEvents
+	}
+	end := start + limit
+	if end > filteredEvents {
+		end = filteredEvents
+	}
+	timeline := filtered[start:end]
+	hasMore := filteredEvents > end
 
 	var enrichedAlert *EnrichedAlert
 	if hasAlert {
@@ -1125,17 +1162,49 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 		triageStages = stages
 	}
 
+	// Scrub the session summary copy too: ignored workspaces are masked
+	// wholesale so no ignored-path bytes reach the cockpit.
+	sessOut := sess
+	if hasSess {
+		if sessOut.UnscoredReason == "ignored_path" || sc.ShouldIgnore(sessOut.ProjectPath) {
+			sessOut.ProjectPath = "[IGNORED_PATH]"
+		} else {
+			sessOut.ProjectPath = scrubSessionText(sc, sessOut.ProjectPath)
+		}
+		sessOut.Agent = scrubSessionText(sc, sessOut.Agent)
+		sessOut.LastVerdict = scrubSessionText(sc, sessOut.LastVerdict)
+		sessOut.LastSeverity = scrubSessionText(sc, sessOut.LastSeverity)
+		sessOut.UnscoredReason = scrubSessionText(sc, sessOut.UnscoredReason)
+	}
+
+	alertID := ""
+	if hasAlert {
+		alertID = alert.AlertID
+	}
+	userAskedFull := buildSessionStoryInputs(evs, ign).userAskedFull
+	eventsCapped := len(evs) == 5000 || len(evs) > 5000
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":          sess,
+		"session":          sessOut,
 		"alert":            enrichedAlert,
 		"triage_stages":    triageStages,
 		"signals":          sigs,
 		"trusted_intent":   slice.Signals.TrustedIntent,
 		"threat_signals":   slice.Signals,
-		"redacted_secrets": sc.RedactionCount(),
+		"redacted_secrets": redactedSecrets,
 		"skipped_ignored":  slice.EventCount - slice.IncludedEvents,
 		"estimated_tokens": slice.EstimatedTokens,
 		"timeline":         timeline,
+		"events":           timeline,
+		"user_asked_full":  userAskedFull,
+		"total_events":     totalEvents,
+		"filtered_events":  filteredEvents,
+		"counts_by_kind":   countsByKind,
+		"alert_id":         alertID,
+		"limit":            limit,
+		"offset":           offset,
+		"has_more":         hasMore,
+		"events_capped":    eventsCapped,
 	})
 }
 

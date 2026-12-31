@@ -12,6 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/jayanthkumarak/nightjar/internal/agents"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 )
 
@@ -605,6 +606,189 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]SessionRec
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// sessionStatusExpr classifies a joined session/alert row. Precedence:
+// alerted > ignored > scored > unscored.
+const sessionStatusExpr = `
+	CASE
+		WHEN a.alert_id IS NOT NULL AND a.alert_id != '' THEN 'alerted'
+		WHEN s.unscored_reason = 'ignored_path' THEN 'ignored'
+		WHEN s.last_scored_hash != '' THEN 'scored'
+		ELSE 'unscored'
+	END`
+
+// agentFilterValues expands a raw or canonical agent filter (for example
+// "omp", "OMP / Pi", "oh-my-pi", or "pi") to every stored spelling of the
+// matching registered profile: canonical ID, display name, and aliases.
+// Unknown agents expand to just themselves.
+func agentFilterValues(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	seen := map[string]bool{}
+	values := []string{}
+	add := func(v string) {
+		k := strings.ToLower(strings.TrimSpace(v))
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		values = append(values, v)
+	}
+	add(trimmed)
+	canonical := agents.NormalizeAgentName(trimmed)
+	for _, p := range agents.BuiltInProfiles() {
+		matched := canonical == p.ID
+		if strings.EqualFold(trimmed, p.DisplayName) {
+			matched = true
+		}
+		if matched {
+			add(p.ID)
+			add(p.DisplayName)
+			for _, a := range p.Aliases {
+				add(a)
+			}
+		}
+	}
+	return values
+}
+
+func (s *SQLiteStore) QuerySessions(ctx context.Context, q SessionQuery) (SessionPage, error) {
+	n := q.Limit
+	n = max(n, 0)
+	if n == 0 {
+		n = 50
+	}
+	if n > 200 {
+		n = 200
+	}
+	off := max(q.Offset, 0)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SessionPage{}, err
+	}
+	defer tx.Rollback()
+	var counts SessionListCounts
+	countsSQL := "SELECT COUNT(*), " +
+		"COALESCE(SUM(CASE WHEN st.status = 'alerted' THEN 1 ELSE 0 END), 0), " +
+		"COALESCE(SUM(CASE WHEN st.status = 'scored' THEN 1 ELSE 0 END), 0), " +
+		"COALESCE(SUM(CASE WHEN st.status = 'unscored' THEN 1 ELSE 0 END), 0), " +
+		"COALESCE(SUM(CASE WHEN st.status = 'ignored' THEN 1 ELSE 0 END), 0) " +
+		"FROM (SELECT " + sessionStatusExpr + " AS status FROM sessions s LEFT JOIN alerts a ON a.session_key = s.session_key) st"
+	if err := tx.QueryRowContext(ctx, countsSQL).Scan(&counts.Total, &counts.Alerted, &counts.Scored, &counts.Unscored, &counts.Ignored); err != nil {
+		return SessionPage{}, err
+	}
+	agents := []string{}
+	agentRows, err := tx.QueryContext(ctx, "SELECT DISTINCT agent FROM sessions WHERE agent != '' ORDER BY agent ASC")
+	if err != nil {
+		return SessionPage{}, err
+	}
+	for agentRows.Next() {
+		var ag string
+		if err := agentRows.Scan(&ag); err != nil {
+			agentRows.Close()
+			return SessionPage{}, err
+		}
+		agents = append(agents, ag)
+	}
+	if err := agentRows.Err(); err != nil {
+		agentRows.Close()
+		return SessionPage{}, err
+	}
+	agentRows.Close()
+	conds := []string{}
+	args := []any{}
+	switch q.Status {
+	case "alerted", "scored", "unscored", "ignored":
+		conds = append(conds, "("+sessionStatusExpr+") = ?")
+		args = append(args, q.Status)
+	}
+	if q.Agent != "" {
+		vals := agentFilterValues(q.Agent)
+		placeholders := make([]string, len(vals))
+		for i := 0; i != len(vals); i++ {
+			placeholders[i] = "LOWER(?)"
+			args = append(args, vals[i])
+		}
+		conds = append(conds, "LOWER(s.agent) IN ("+strings.Join(placeholders, ", ")+")")
+	}
+	if q.Query != "" {
+		escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q.Query)
+		pattern := "%" + escaped + "%"
+		conds = append(conds, "(LOWER(s.session_key) LIKE LOWER(?) ESCAPE '\\' OR LOWER(s.agent) LIKE LOWER(?) ESCAPE '\\' OR LOWER(s.project_path) LIKE LOWER(?) ESCAPE '\\' OR LOWER(s.last_verdict) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(a.reason, '')) LIKE LOWER(?) ESCAPE '\\')")
+		for i := 0; i != 5; i++ {
+			args = append(args, pattern)
+		}
+	}
+	where := ""
+	if len(conds) != 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	joinSQL := " FROM sessions s LEFT JOIN alerts a ON a.session_key = s.session_key"
+	var total int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+joinSQL+where, args...).Scan(&total); err != nil {
+		return SessionPage{}, err
+	}
+	pageArgs := append(append([]any{}, args...), n, off)
+	pageSQL := "SELECT s.session_key, s.session_id, s.session_tree_id, s.parent_session_id, s.device_id, s.agent, s.project_path, s.first_ts, s.last_ts, s.event_count, s.last_scored_hash, s.last_verdict, s.last_severity, s.unscored_reason, COALESCE(a.alert_id, ''), COALESCE(a.severity, ''), COALESCE(a.verdict, ''), " + sessionStatusExpr + joinSQL + where + " ORDER BY s.last_ts DESC, s.session_key ASC LIMIT ? OFFSET ?"
+	rows, err := tx.QueryContext(ctx, pageSQL, pageArgs...)
+	if err != nil {
+		return SessionPage{}, err
+	}
+	defer rows.Close()
+	sessions := []SessionListEntry{}
+	for rows.Next() {
+		var e SessionListEntry
+		var firstTS, lastTS string
+		if err := rows.Scan(&e.SessionKey, &e.SessionID, &e.SessionTreeID, &e.ParentSessionID, &e.DeviceID, &e.Agent, &e.ProjectPath, &firstTS, &lastTS, &e.EventCount, &e.LastScoredHash, &e.LastVerdict, &e.LastSeverity, &e.UnscoredReason, &e.AlertID, &e.AlertSeverity, &e.AlertVerdict, &e.Status); err != nil {
+			return SessionPage{}, err
+		}
+		e.FirstTS = parseTS(firstTS)
+		e.LastTS = parseTS(lastTS)
+		sessions = append(sessions, e)
+	}
+	if err := rows.Err(); err != nil {
+		return SessionPage{}, err
+	}
+	return SessionPage{Sessions: sessions, Total: total, Counts: counts, Agents: agents, Limit: n, Offset: off, HasMore: total-(off+len(sessions)) > 0}, nil
+}
+
+// GetSessionPromptPreviews returns the first user prompt text for each
+// requested session key in a single query, avoiding N+1 per-session reads.
+// At most the first 200 keys are considered.
+func (s *SQLiteStore) GetSessionPromptPreviews(ctx context.Context, sessionKeys []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(sessionKeys) == 0 {
+		return out, nil
+	}
+	keys := sessionKeys
+	if len(keys) > 200 {
+		keys = keys[:200]
+	}
+	placeholders := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i := 0; i != len(keys); i++ {
+		placeholders[i] = "?"
+		args[i] = keys[i]
+	}
+	query := "SELECT session_key, text FROM events WHERE session_key IN (" + strings.Join(placeholders, ", ") + ") AND (kind = 'prompt.user' OR (LOWER(actor) = 'user' AND kind IN ('user.prompt', 'prompt'))) AND text != '' ORDER BY ts_epoch ASC, rowid ASC"
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, text string
+		if err := rows.Scan(&key, &text); err != nil {
+			return nil, err
+		}
+		if _, seen := out[key]; !seen {
+			out[key] = text
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 type scanner interface {

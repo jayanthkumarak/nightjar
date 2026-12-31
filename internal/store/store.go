@@ -27,6 +27,46 @@ type SessionRecord struct {
 	UnscoredReason  string    `json:"unscored_reason"`
 }
 
+// SessionQuery filters and paginates the sessions explorer listing.
+type SessionQuery struct {
+	Status string // "" | "all" | "alerted" | "scored" | "unscored" | "ignored"
+	Agent  string // optional exact/case-insensitive canonical or raw agent filter
+	Query  string // optional substring match on session_key, agent, project_path, last_verdict
+	Limit  int    // default 50, max 200
+	Offset int    // >= 0
+}
+
+// SessionListEntry is one session row joined with its alert (if any) and
+// classified status for the sessions explorer.
+type SessionListEntry struct {
+	SessionRecord
+	AlertID       string `json:"alert_id,omitempty"`
+	AlertSeverity string `json:"alert_severity,omitempty"`
+	AlertVerdict  string `json:"alert_verdict,omitempty"`
+	Status        string `json:"status"` // "alerted" | "scored" | "ignored" | "unscored"
+}
+
+// SessionListCounts reports global session counts by status.
+type SessionListCounts struct {
+	Total    int `json:"total"`
+	Alerted  int `json:"alerted"`
+	Scored   int `json:"scored"`
+	Unscored int `json:"unscored"`
+	Ignored  int `json:"ignored"`
+}
+
+// SessionPage is one filtered, paginated page of sessions plus global
+// counts and the distinct agent list for filter dropdowns.
+type SessionPage struct {
+	Sessions []SessionListEntry `json:"sessions"`
+	Total    int                `json:"total"`  // matching current filters
+	Counts   SessionListCounts  `json:"counts"` // global counts across all sessions
+	Agents   []string           `json:"agents"` // distinct non-empty agent names sorted
+	Limit    int                `json:"limit"`
+	Offset   int                `json:"offset"`
+	HasMore  bool               `json:"has_more"`
+}
+
 // AlertRecord is one durable security alert written by the pipeline.
 type AlertRecord struct {
 	AlertID            string    `json:"alert_id"`
@@ -223,6 +263,8 @@ type Store interface {
 
 	GetSession(ctx context.Context, sessionKey string) (SessionRecord, bool, error)
 	ListSessions(ctx context.Context, limit int) ([]SessionRecord, error)
+	QuerySessions(ctx context.Context, q SessionQuery) (SessionPage, error)
+	GetSessionPromptPreviews(ctx context.Context, sessionKeys []string) (map[string]string, error)
 	UpdateSessionScoring(ctx context.Context, sessionKey, scoredHash, verdict, severity, unscoredReason string) error
 
 	// PruneOldEvents deletes events older than maxAge and orphaned

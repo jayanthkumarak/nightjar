@@ -852,3 +852,248 @@ func TestInvestigationsRoundTripOrderingAndPrune(t *testing.T) {
 		t.Fatalf("investigations after prune = %+v, want only the new investigation", list)
 	}
 }
+
+func TestQuerySessions(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	mkEvent := func(dedupe, sessionKey, sessionID, agent, project string, mins int) normalize.AgentEvent {
+		ts := now.Add(time.Duration(mins) * time.Minute)
+		return normalize.AgentEvent{
+			DedupeKey: dedupe, DeviceID: "dev1", SessionKey: sessionKey,
+			SessionID: sessionID, SessionTreeID: "tree-" + sessionID, TS: ts, ReceivedAt: ts,
+			EventID: dedupe, Agent: agent, Kind: "prompt", Actor: "user",
+			Target: "hello", ProjectPath: project,
+		}
+	}
+	batch := normalize.Batch{Events: []normalize.AgentEvent{
+		mkEvent("dev1:event:a1", "dev1:ses_alert", "ses_alert", "codex", "/work/app", 5),
+		mkEvent("dev1:event:s1", "dev1:ses_scored", "ses_scored", "pi", "/work/scored", 4),
+		mkEvent("dev1:event:u1", "dev1:ses_plain", "ses_plain", "pi", "/work/plain", 3),
+		mkEvent("dev1:event:i1", "dev1:ses_ignored", "ses_ignored", "claude-code", "/work/ignored", 2),
+		mkEvent("dev1:event:p1", "dev1:ses_pct", "ses_pct", "codex", "/work/100%_done", 1),
+	}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses_alert", "hash-alert", "malicious", "high", ""); err != nil {
+		t.Fatalf("UpdateSessionScoring alert: %v", err)
+	}
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses_scored", "hash-scored", "benign", "info", ""); err != nil {
+		t.Fatalf("UpdateSessionScoring scored: %v", err)
+	}
+	if err := st.UpdateSessionScoring(ctx, "dev1:ses_ignored", "", "", "", "ignored_path"); err != nil {
+		t.Fatalf("UpdateSessionScoring ignored: %v", err)
+	}
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID: "alert-1", SessionKey: "dev1:ses_alert", SessionTreeID: "tree-ses_alert",
+		Agent: "codex", Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		Reason: "evil-domain exfiltration", HuntIDsJSON: "[]", DeciderJSON: "{}",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	keysOf := func(page store.SessionPage) string {
+		ks := []string{}
+		for _, e := range page.Sessions {
+			ks = append(ks, e.SessionKey)
+		}
+		return strings.Join(ks, ",")
+	}
+	page, err := st.QuerySessions(ctx, store.SessionQuery{})
+	if err != nil {
+		t.Fatalf("QuerySessions default: %v", err)
+	}
+	if page.Total != 5 || len(page.Sessions) != 5 || page.Limit != 50 || page.Offset != 0 || page.HasMore {
+		t.Fatalf("default page = total=%d len=%d limit=%d offset=%d hasMore=%v, want 5/5/50/0/false", page.Total, len(page.Sessions), page.Limit, page.Offset, page.HasMore)
+	}
+	wantCounts := store.SessionListCounts{Total: 5, Alerted: 1, Scored: 1, Unscored: 2, Ignored: 1}
+	if page.Counts != wantCounts {
+		t.Fatalf("counts = %+v, want %+v", page.Counts, wantCounts)
+	}
+	if got := strings.Join(page.Agents, ","); got != "claude-code,codex,pi" {
+		t.Fatalf("agents = %q, want claude-code,codex,pi", got)
+	}
+	wantOrder := "dev1:ses_alert,dev1:ses_scored,dev1:ses_plain,dev1:ses_ignored,dev1:ses_pct"
+	if got := keysOf(page); got != wantOrder {
+		t.Fatalf("order = %q, want %q", got, wantOrder)
+	}
+	first := page.Sessions[0]
+	if first.Status != "alerted" || first.AlertID != "alert-1" || first.AlertSeverity != "high" || first.AlertVerdict != "malicious" {
+		t.Fatalf("alerted entry = status=%q alertID=%q severity=%q verdict=%q", first.Status, first.AlertID, first.AlertSeverity, first.AlertVerdict)
+	}
+	statusByKey := map[string]string{}
+	for _, e := range page.Sessions {
+		statusByKey[e.SessionKey] = e.Status
+	}
+	wantStatus := map[string]string{
+		"dev1:ses_alert": "alerted", "dev1:ses_scored": "scored", "dev1:ses_plain": "unscored",
+		"dev1:ses_ignored": "ignored", "dev1:ses_pct": "unscored",
+	}
+	for k, want := range wantStatus {
+		if statusByKey[k] != want {
+			t.Fatalf("status[%q] = %q, want %q", k, statusByKey[k], want)
+		}
+	}
+	statusCases := []struct {
+		status string
+		want   int
+	}{
+		{"", 5}, {"all", 5}, {"alerted", 1}, {"scored", 1}, {"unscored", 2}, {"ignored", 1},
+	}
+	for _, tc := range statusCases {
+		p, err := st.QuerySessions(ctx, store.SessionQuery{Status: tc.status})
+		if err != nil {
+			t.Fatalf("QuerySessions status %q: %v", tc.status, err)
+		}
+		if p.Total != tc.want || len(p.Sessions) != tc.want {
+			t.Fatalf("status %q: total=%d len=%d, want %d", tc.status, p.Total, len(p.Sessions), tc.want)
+		}
+		if p.Counts != wantCounts {
+			t.Fatalf("status %q: counts = %+v, want global %+v", tc.status, p.Counts, wantCounts)
+		}
+		for _, e := range p.Sessions {
+			if tc.status != "" && tc.status != "all" && e.Status != tc.status {
+				t.Fatalf("status %q: entry %q has status %q", tc.status, e.SessionKey, e.Status)
+			}
+		}
+	}
+	agentCases := []struct {
+		agent string
+		want  string
+	}{
+		{"PI", "dev1:ses_scored,dev1:ses_plain"},
+		{"codex", "dev1:ses_alert,dev1:ses_pct"},
+		{"Claude-Code", "dev1:ses_ignored"},
+	}
+	for _, tc := range agentCases {
+		p, err := st.QuerySessions(ctx, store.SessionQuery{Agent: tc.agent})
+		if err != nil {
+			t.Fatalf("QuerySessions agent %q: %v", tc.agent, err)
+		}
+		if p.Total != len(p.Sessions) || keysOf(p) != tc.want {
+			t.Fatalf("agent %q: keys=%q total=%d, want %q", tc.agent, keysOf(p), p.Total, tc.want)
+		}
+	}
+	queryCases := []struct {
+		query string
+		want  string
+	}{
+		{"evil-domain", "dev1:ses_alert"},
+		{"BENIGN", "dev1:ses_scored"},
+		{"%", "dev1:ses_pct"},
+		{"%_", "dev1:ses_pct"},
+		{"work/app", "dev1:ses_alert"},
+		{"ses_plain", "dev1:ses_plain"},
+	}
+	for _, tc := range queryCases {
+		p, err := st.QuerySessions(ctx, store.SessionQuery{Query: tc.query})
+		if err != nil {
+			t.Fatalf("QuerySessions query %q: %v", tc.query, err)
+		}
+		if keysOf(p) != tc.want || p.Total != 1 {
+			t.Fatalf("query %q: keys=%q total=%d, want %q", tc.query, keysOf(p), p.Total, tc.want)
+		}
+	}
+	p1, err := st.QuerySessions(ctx, store.SessionQuery{Limit: 2, Offset: 0})
+	if err != nil {
+		t.Fatalf("QuerySessions page1: %v", err)
+	}
+	if p1.Total != 5 || len(p1.Sessions) != 2 || !p1.HasMore || keysOf(p1) != "dev1:ses_alert,dev1:ses_scored" {
+		t.Fatalf("page1: total=%d keys=%q hasMore=%v", p1.Total, keysOf(p1), p1.HasMore)
+	}
+	p2, err := st.QuerySessions(ctx, store.SessionQuery{Limit: 2, Offset: 4})
+	if err != nil {
+		t.Fatalf("QuerySessions page3: %v", err)
+	}
+	if p2.Total != 5 || len(p2.Sessions) != 1 || p2.HasMore || keysOf(p2) != "dev1:ses_pct" {
+		t.Fatalf("page3: total=%d keys=%q hasMore=%v", p2.Total, keysOf(p2), p2.HasMore)
+	}
+	pNorm, err := st.QuerySessions(ctx, store.SessionQuery{Limit: 999, Offset: -3})
+	if err != nil {
+		t.Fatalf("QuerySessions normalize: %v", err)
+	}
+	if pNorm.Limit != 200 || pNorm.Offset != 0 || len(pNorm.Sessions) != 5 || pNorm.HasMore {
+		t.Fatalf("normalize: limit=%d offset=%d len=%d hasMore=%v, want 200/0/5/false", pNorm.Limit, pNorm.Offset, len(pNorm.Sessions), pNorm.HasMore)
+	}
+	pDefault, err := st.QuerySessions(ctx, store.SessionQuery{Limit: 0, Offset: -1})
+	if err != nil {
+		t.Fatalf("QuerySessions default limit: %v", err)
+	}
+	if pDefault.Limit != 50 || pDefault.Offset != 0 {
+		t.Fatalf("default limit: limit=%d offset=%d, want 50/0", pDefault.Limit, pDefault.Offset)
+	}
+	canonicalCases := []struct {
+		agent string
+		want  string
+	}{
+		{"omp", "dev1:ses_scored,dev1:ses_plain"},
+		{"OMP / Pi", "dev1:ses_scored,dev1:ses_plain"},
+		{"oh-my-pi", "dev1:ses_scored,dev1:ses_plain"},
+		{"omp-cli", "dev1:ses_scored,dev1:ses_plain"},
+	}
+	for _, tc := range canonicalCases {
+		p, err := st.QuerySessions(ctx, store.SessionQuery{Agent: tc.agent})
+		if err != nil {
+			t.Fatalf("QuerySessions canonical agent %q: %v", tc.agent, err)
+		}
+		if keysOf(p) != tc.want || p.Total != 2 {
+			t.Fatalf("canonical agent %q: keys=%q total=%d, want %q", tc.agent, keysOf(p), p.Total, tc.want)
+		}
+	}
+}
+
+func TestGetSessionPromptPreviews(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	mk := func(dedupe, sessionKey, kind, actor, text string, mins int) normalize.AgentEvent {
+		ts := now.Add(time.Duration(mins) * time.Minute)
+		return normalize.AgentEvent{
+			DedupeKey: dedupe, DeviceID: "dev1", SessionKey: sessionKey,
+			SessionID: sessionKey, TS: ts, ReceivedAt: ts,
+			EventID: dedupe, Agent: "pi", Kind: kind, Actor: actor, Text: text,
+		}
+	}
+	batch := normalize.Batch{Events: []normalize.AgentEvent{
+		mk("dev1:event:x0", "dev1:ses_a", "file.read", "user", "not a prompt", -1),
+		mk("dev1:event:x1", "dev1:ses_a", "prompt.user", "user", "first prompt", 0),
+		mk("dev1:event:x2", "dev1:ses_a", "prompt.user", "user", "second prompt", 1),
+		mk("dev1:event:y1", "dev1:ses_b", "prompt", "user", "hello b", 0),
+		mk("dev1:event:z1", "dev1:ses_c", "command.exec", "assistant", "ls -la", 0),
+	}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	got, err := st.GetSessionPromptPreviews(ctx, []string{"dev1:ses_a", "dev1:ses_b", "dev1:ses_c", "dev1:ses_missing"})
+	if err != nil {
+		t.Fatalf("GetSessionPromptPreviews: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("previews = %v, want exactly ses_a and ses_b", got)
+	}
+	if got["dev1:ses_a"] != "first prompt" {
+		t.Fatalf("ses_a preview = %q, want %q", got["dev1:ses_a"], "first prompt")
+	}
+	if got["dev1:ses_b"] != "hello b" {
+		t.Fatalf("ses_b preview = %q, want %q", got["dev1:ses_b"], "hello b")
+	}
+	if _, ok := got["dev1:ses_c"]; ok {
+		t.Fatalf("ses_c has no prompt event, got preview %q", got["dev1:ses_c"])
+	}
+	empty, err := st.GetSessionPromptPreviews(ctx, nil)
+	if err != nil {
+		t.Fatalf("GetSessionPromptPreviews nil: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("nil keys previews = %v, want empty", empty)
+	}
+}

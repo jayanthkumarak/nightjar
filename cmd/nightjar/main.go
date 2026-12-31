@@ -731,9 +731,10 @@ func cmdWatch(args []string) error {
 	watchCfgCSV := fs.String("watch-configs", "", "Comma-separated hook/MCP config files to SHA-256 tamper-monitor (defaults to auto-discover across all 12 agent families)")
 	notify := fs.Bool("notify", userConfigBool(userCfg.Notify, true), "Show macOS desktop notifications on alerts")
 	pollMS := fs.Int("poll-ms", 1000, "File poll interval in milliseconds")
-	maxHr := fs.Int("max-calls-hour", 240, "Guardian API max calls per hour")
-	maxDay := fs.Int("max-calls-day", 2500, "Guardian API max calls per day")
-	maxUSD := fs.Float64("max-usd-day", 2.0, "Guardian API max estimated USD spend per day")
+	defBudget := decider.DefaultBudgetPolicy()
+	maxHr := fs.Int("max-calls-hour", defBudget.MaxCallsPerHour, "Guardian API max calls per hour")
+	maxDay := fs.Int("max-calls-day", defBudget.MaxCallsPerDay, "Guardian API max calls per day")
+	maxUSD := fs.Float64("max-usd-day", defBudget.MaxUSDPerDay, "Guardian API max estimated USD spend per day")
 	validateSchema := fs.Bool("validate-schema", false, "Validate every line against vendored Numbat 0.5.0 schema")
 	enableCockpit := fs.Bool("cockpit", false, "Also serve the embedded loopback Cockpit UI + SSE API")
 	cockpitAddr := fs.String("cockpit-addr", stringDefaultFromConfig(userCfg.Addr, "127.0.0.1:7744"), "Loopback address for the embedded Cockpit server")
@@ -1231,7 +1232,8 @@ func cmdGate(args []string) error {
 	if url == "" && apiKey != "" {
 		url = decider.DefaultBaseURL
 	}
-	client := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 240, 2500, 2.0)
+	defBudget := decider.DefaultBudgetPolicy()
+	client := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, defBudget.MaxCallsPerHour, defBudget.MaxCallsPerDay, defBudget.MaxUSDPerDay)
 	if client == nil {
 		// Fail safe to "ask" when no API key/endpoint is configured.
 		return json.NewEncoder(os.Stdout).Encode(decider.GateDecision{
@@ -1688,7 +1690,8 @@ func cmdCockpit(args []string) error {
 		if url == "" {
 			url = decider.DefaultBaseURL
 		}
-		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
+		defBudget := decider.DefaultBudgetPolicy()
+		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, defBudget.MaxCallsPerHour, defBudget.MaxCallsPerDay, defBudget.MaxUSDPerDay)
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	offline := zdrMode || *triageOffline

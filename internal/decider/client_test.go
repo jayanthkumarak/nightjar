@@ -362,3 +362,19 @@ func TestNewClientRejectsPlaintextRemoteEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultBudgetPolicyFirehose(t *testing.T) {
+	p := DefaultBudgetPolicy()
+	if p.MaxCallsPerHour != 2400 {
+		t.Fatalf("MaxCallsPerHour = %d, want 2400", p.MaxCallsPerHour)
+	}
+	if p.MaxCallsPerDay != 20000 {
+		t.Fatalf("MaxCallsPerDay = %d, want 20000", p.MaxCallsPerDay)
+	}
+	if p.MaxUSDPerDay != 5.00 {
+		t.Fatalf("MaxUSDPerDay = %v, want 5.00", p.MaxUSDPerDay)
+	}
+	if p.PricePer1MInput != DefaultPricePer1MInput {
+		t.Fatalf("PricePer1MInput = %v, want %v", p.PricePer1MInput, DefaultPricePer1MInput)
+	}
+}

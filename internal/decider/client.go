@@ -44,13 +44,14 @@ type BudgetPolicy struct {
 	PricePer1MInput float64
 }
 
-// DefaultBudgetPolicy provides generous yet bounded local defaults calibrated
-// for Guardian's $0.02/1M pricing (~$0.48/mo under liberal all-session scoring).
+// DefaultBudgetPolicy provides firehose defaults calibrated for Guardian's
+// $0.02 / 1M input tokens so active coding sessions are never throttled
+// while still guarding against runaway loops.
 func DefaultBudgetPolicy() BudgetPolicy {
 	return BudgetPolicy{
-		MaxCallsPerHour: 240,
-		MaxCallsPerDay:  2500,
-		MaxUSDPerDay:    2.00,
+		MaxCallsPerHour: 2400,
+		MaxCallsPerDay:  20000,
+		MaxUSDPerDay:    5.00,
 		PricePer1MInput: DefaultPricePer1MInput,
 	}
 }
@@ -134,15 +135,15 @@ type Client interface {
 
 // HTTPConfig configures the direct Go /v1/decisions HTTP client.
 type HTTPConfig struct {
-	BaseURL           string
-	APIKey            string
-	Model             string
-	EnableWebGround   bool // opt-in live mode: "web_grounding" for supply-chain / novel-domain lenses
-	HTTPClient        *http.Client
-	Store             store.Store
-	Budget            BudgetPolicy
-	MaxRetries        int
-	Now               func() time.Time
+	BaseURL         string
+	APIKey          string
+	Model           string
+	EnableWebGround bool // opt-in live mode: "web_grounding" for supply-chain / novel-domain lenses
+	HTTPClient      *http.Client
+	Store           store.Store
+	Budget          BudgetPolicy
+	MaxRetries      int
+	Now             func() time.Time
 }
 
 // HTTPClient speaks POST /v1/decisions directly with per-lens caching,
