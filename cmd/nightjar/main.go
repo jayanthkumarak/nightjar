@@ -1240,7 +1240,8 @@ func cmdBackfill(args []string) error {
 		if url == "" && apiKey != "" {
 			url = decider.DefaultBaseURL
 		}
-		dec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 500, 5000, 10.0)
+		defBudget := decider.DefaultBudgetPolicy()
+		dec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, defBudget.MaxCallsPerHour, defBudget.MaxCallsPerDay, defBudget.MaxUSDPerDay)
 		if dec == nil {
 			return fmt.Errorf("backfill requires a configured Guardian decider (set PERPLEXITY_API_KEY or --decider-url)")
 		}
