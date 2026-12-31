@@ -3,6 +3,7 @@ package triage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ type openAITestCapture struct {
 	path  string
 	auth  string
 	model string
+	hits  int
 }
 
 func (c *openAITestCapture) handler() http.HandlerFunc {
@@ -35,6 +37,7 @@ func (c *openAITestCapture) handler() http.HandlerFunc {
 		}
 		_ = json.Unmarshal(body, &decoded)
 		c.mu.Lock()
+		c.hits++
 		c.body = append([]byte(nil), body...)
 		c.path = r.URL.Path
 		c.auth = r.Header.Get("Authorization")
@@ -54,6 +57,64 @@ func (c *openAITestCapture) snapshot() (body string, path, auth, model string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return string(c.body), c.path, c.auth, c.model
+}
+
+func (c *openAITestCapture) hitCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits
+}
+
+// fakeOpenAIExecStore is an in-memory ExecCounterStore (with getter, like
+// the persistent store) for daily-cap tests.
+type fakeOpenAIExecStore struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func newFakeOpenAIExecStore() *fakeOpenAIExecStore {
+	return &fakeOpenAIExecStore{counts: map[string]int{}}
+}
+
+func (s *fakeOpenAIExecStore) IncrTriageExecs(day string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.counts[day]++
+	return s.counts[day], nil
+}
+
+func (s *fakeOpenAIExecStore) GetTriageExecs(day string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.counts[day], nil
+}
+
+func (s *fakeOpenAIExecStore) seed(day string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.counts[day] = n
+}
+
+func (s *fakeOpenAIExecStore) count(day string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.counts[day]
+}
+
+func openAITestToday() string { return time.Now().Format("2006-01-02") }
+
+func openAITestRunnerWithStore(t *testing.T, baseURL string, store ExecCounterStore) *OpenAICompatRunner {
+	t.Helper()
+	runner, err := NewOpenAICompatRunner(OpenAICompatConfig{
+		BaseURL: baseURL,
+		ModelL2: "compat-l2",
+		ModelL3: "compat-l3",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatRunner: %v", err)
+	}
+	runner.SetExecStore(store)
+	return runner
 }
 
 func openAITestPacket() Packet {
@@ -233,5 +294,135 @@ func TestOpenAICompatRunnerRunL3StagesTimeline(t *testing.T) {
 	}
 	if model != "compat-l3" {
 		t.Fatalf("RunL3 request model = %q, want compat-l3", model)
+	}
+}
+
+func TestOpenAICompatRunnerExecCapReachedBlocksBeforeServer(t *testing.T) {
+	capture := &openAITestCapture{}
+	srv := httptest.NewServer(capture.handler())
+	defer srv.Close()
+
+	store := newFakeOpenAIExecStore()
+	store.seed(openAITestToday(), DefaultMaxExecsPerDay)
+	runner := openAITestRunnerWithStore(t, srv.URL, store)
+
+	_, err := runner.RunL2(context.Background(), openAITestPacket())
+	if !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("RunL2 at cap error = %v, want ErrTriageUnavailable", err)
+	}
+	if hits := capture.hitCount(); hits != 0 {
+		t.Fatalf("server hits = %d, want 0 (cap must block before HTTP)", hits)
+	}
+	if got := store.count(openAITestToday()); got != DefaultMaxExecsPerDay {
+		t.Fatalf("exec count = %d, want unchanged %d", got, DefaultMaxExecsPerDay)
+	}
+}
+
+func TestOpenAICompatRunnerExecCapCriticalReserveBoundary(t *testing.T) {
+	softLimit := dailyCapLimit(DefaultMaxExecsPerDay, false)
+	if softLimit != DefaultMaxExecsPerDay-DailyExecSoftCapReserve {
+		t.Fatalf("soft limit = %d, want cap minus reserve %d", softLimit, DefaultMaxExecsPerDay-DailyExecSoftCapReserve)
+	}
+	cases := []struct {
+		name        string
+		severityFlr string
+		seed        int
+		wantErr     bool
+		wantHits    int
+		wantCount   int
+	}{
+		{name: "non-critical blocked at soft limit", severityFlr: "low", seed: softLimit, wantErr: true, wantHits: 0, wantCount: softLimit},
+		{name: "critical allowed at soft limit", severityFlr: "critical", seed: softLimit, wantErr: false, wantHits: 1, wantCount: softLimit + 1},
+		{name: "critical blocked at full cap", severityFlr: "critical", seed: DefaultMaxExecsPerDay, wantErr: true, wantHits: 0, wantCount: DefaultMaxExecsPerDay},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &openAITestCapture{}
+			srv := httptest.NewServer(capture.handler())
+			defer srv.Close()
+
+			store := newFakeOpenAIExecStore()
+			store.seed(openAITestToday(), tc.seed)
+			runner := openAITestRunnerWithStore(t, srv.URL, store)
+
+			pkt := openAITestPacket()
+			pkt.Decision.SeverityFloor = tc.severityFlr
+			_, err := runner.RunL2(context.Background(), pkt)
+			if tc.wantErr {
+				if !errors.Is(err, ErrTriageUnavailable) {
+					t.Fatalf("RunL2 error = %v, want ErrTriageUnavailable", err)
+				}
+			} else if err != nil {
+				t.Fatalf("RunL2: %v", err)
+			}
+			if hits := capture.hitCount(); hits != tc.wantHits {
+				t.Fatalf("server hits = %d, want %d", hits, tc.wantHits)
+			}
+			if got := store.count(openAITestToday()); got != tc.wantCount {
+				t.Fatalf("exec count = %d, want %d", got, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatRunnerExecChargeOnSuccessNotOnFailure(t *testing.T) {
+	t.Run("success increments by one", func(t *testing.T) {
+		capture := &openAITestCapture{}
+		srv := httptest.NewServer(capture.handler())
+		defer srv.Close()
+
+		store := newFakeOpenAIExecStore()
+		runner := openAITestRunnerWithStore(t, srv.URL, store)
+		if _, err := runner.RunL2(context.Background(), openAITestPacket()); err != nil {
+			t.Fatalf("RunL2: %v", err)
+		}
+		if got := store.count(openAITestToday()); got != 1 {
+			t.Fatalf("exec count after success = %d, want 1", got)
+		}
+	})
+
+	t.Run("failed 500 does not charge", func(t *testing.T) {
+		var mu sync.Mutex
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		store := newFakeOpenAIExecStore()
+		runner := openAITestRunnerWithStore(t, srv.URL, store)
+		if _, err := runner.RunL2(context.Background(), openAITestPacket()); err == nil {
+			t.Fatal("RunL2 with 500 server: expected error, got nil")
+		}
+		mu.Lock()
+		gotHits := hits
+		mu.Unlock()
+		if gotHits != 1 {
+			t.Fatalf("server hits = %d, want 1", gotHits)
+		}
+		if got := store.count(openAITestToday()); got != 0 {
+			t.Fatalf("exec count after failure = %d, want 0", got)
+		}
+	})
+}
+
+func TestOpenAICompatRunnerExecCapReachedBlocksRunL3(t *testing.T) {
+	capture := &openAITestCapture{}
+	srv := httptest.NewServer(capture.handler())
+	defer srv.Close()
+
+	store := newFakeOpenAIExecStore()
+	store.seed(openAITestToday(), DefaultMaxExecsPerDay)
+	runner := openAITestRunnerWithStore(t, srv.URL, store)
+
+	_, err := runner.RunL3(context.Background(), openAITestPacket(), &Report{}, "test escalation")
+	if !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("RunL3 at cap error = %v, want ErrTriageUnavailable", err)
+	}
+	if hits := capture.hitCount(); hits != 0 {
+		t.Fatalf("server hits = %d, want 0 (cap must block before HTTP)", hits)
 	}
 }

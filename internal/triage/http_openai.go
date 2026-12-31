@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,6 +68,70 @@ type OpenAICompatRunner struct {
 	loopback bool
 	l2Model  string
 	l3Model  string
+
+	mu        sync.Mutex
+	execStore ExecCounterStore
+}
+
+// SetExecStore installs the persistent daily-exec counter (nil clears it),
+// sharing the same daily pool as MuseRunner. It is safe to call on a nil
+// receiver and concurrent with RunL2/RunL3.
+func (r *OpenAICompatRunner) SetExecStore(s ExecCounterStore) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.execStore = s
+}
+
+func (r *OpenAICompatRunner) execStoreSnapshot() ExecCounterStore {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.execStore
+}
+
+// checkDailyExecCap fails fast with ErrTriageUnavailable when the shared
+// daily exec count (seeded from the store's getter, as in MuseRunner's
+// acquireExec) has reached the effective cap for this packet. A missing
+// getter or a store error is non-fatal: the call proceeds, mirroring
+// acquireExec.
+func (r *OpenAICompatRunner) checkDailyExecCap(tier string, pkt Packet) error {
+	store := r.execStoreSnapshot()
+	if store == nil {
+		return nil
+	}
+	getter, ok := store.(execCounterGetter)
+	if !ok {
+		return nil
+	}
+	day := time.Now().Format("2006-01-02")
+	n, err := getter.GetTriageExecs(day)
+	if err != nil {
+		return nil
+	}
+	critical := isCriticalFloor(pkt)
+	limit := dailyCapLimit(DefaultMaxExecsPerDay, critical)
+	if n >= limit {
+		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d cap=%d limit=%d critical=%v", tier, day, n, DefaultMaxExecsPerDay, limit, critical)
+		return fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
+	}
+	return nil
+}
+
+// chargeExec charges one HTTP exec against the shared daily cap. Best
+// effort: store errors are ignored, as in MuseRunner's chargeExec
+// fallback path. Called only after a successful HTTP response, so failed
+// requests never consume quota.
+func (r *OpenAICompatRunner) chargeExec() {
+	store := r.execStoreSnapshot()
+	if store == nil {
+		return
+	}
+	_, _ = store.IncrTriageExecs(time.Now().Format("2006-01-02"))
 }
 
 // NewOpenAICompatRunner validates cfg and builds a runner. Plain http is
@@ -297,6 +362,9 @@ func (r *OpenAICompatRunner) RunL2(ctx context.Context, pkt Packet) (Report, err
 	if model == "" {
 		return Report{}, fmt.Errorf("%w: no L2 model configured", ErrTriageUnavailable)
 	}
+	if err := r.checkDailyExecCap("L2", pkt); err != nil {
+		return Report{}, err
+	}
 	prompt, _, err := BuildPrompt(pkt, "L2", nil, "")
 	if err != nil {
 		return Report{}, err
@@ -311,6 +379,9 @@ func (r *OpenAICompatRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, 
 	model := r.modelL3()
 	if model == "" {
 		return Report{}, fmt.Errorf("%w: no L3 model configured", ErrTriageUnavailable)
+	}
+	if err := r.checkDailyExecCap("L3", pkt); err != nil {
+		return Report{}, err
 	}
 
 	tmpDir, err := os.MkdirTemp("", "nightjar-case-*")
@@ -419,6 +490,10 @@ func (r *OpenAICompatRunner) doChat(ctx context.Context, tier, model, systemProm
 	if resp.StatusCode != http.StatusOK {
 		return Report{}, fmt.Errorf("triage http %s: status %d", tier, resp.StatusCode)
 	}
+	// Charge at response receipt, before parsing, mirroring MuseRunner's
+	// charge-after-start semantics: a malformed body still consumed an exec,
+	// while non-2xx/network failures above never reach here.
+	r.chargeExec()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, openAIMaxResponseBytes+1))
 	if err != nil {
 		return Report{}, fmt.Errorf("triage http %s: read response: %w", tier, err)
