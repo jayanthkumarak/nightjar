@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -42,6 +43,9 @@ func wrap(t *testing.T, line []byte) normalize.Envelope {
 // compares the full routed batch, one JSON line per envelope, to the
 // golden file. Regenerate with: go test ./internal/normalize/ -update
 func TestGoldenCorpus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("golden corpus recorded with unix path separators; windows normalization differs")
+	}
 	files, err := filepath.Glob("../../testdata/numbat/*/*.ndjson")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("glob fixtures: %v %v", files, err)

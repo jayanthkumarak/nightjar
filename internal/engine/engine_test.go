@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -132,16 +133,19 @@ func TestEvaluateSessionFiltersIgnoredEventsFromPacket(t *testing.T) {
 }
 
 func TestFilterIgnoredEventsAndReplaceIgnoredPaths(t *testing.T) {
+	vaultPath := filepath.Join(string(filepath.Separator), "vault")
+	workPath := filepath.Join(string(filepath.Separator), "work", "app")
 	events := []normalize.AgentEvent{
-		{EventID: "v", ProjectPath: "/vault", Text: "VAULTMARKER"},
-		{EventID: "n", ProjectPath: "/work/app", Text: "hello"},
-		{EventID: "t", ProjectPath: "/work/app", Text: "mentions /vault/deep inside"},
+		{EventID: "v", ProjectPath: vaultPath, Text: "VAULTMARKER"},
+		{EventID: "n", ProjectPath: workPath, Text: "hello"},
+		{EventID: "t", ProjectPath: workPath, Text: "mentions " + filepath.Join(vaultPath, "deep") + " inside"},
 	}
-	kept := filterIgnoredEvents(events, []string{"/vault"})
+	kept := filterIgnoredEvents(events, []string{vaultPath})
 	if len(kept) != 1 || kept[0].EventID != "n" {
 		t.Fatalf("filterIgnoredEvents = %+v, want only the normal event", kept)
 	}
-	if got := replaceIgnoredPaths("read /VAULT/secret and /vault/x", []string{"/vault"}); strings.Contains(strings.ToLower(got), "/vault") || !strings.Contains(got, "[IGNORED_PATH]") {
+	replaceIn := "read " + strings.ToUpper(filepath.Join(vaultPath, "secret")) + " and " + filepath.Join(vaultPath, "x")
+	if got := replaceIgnoredPaths(replaceIn, []string{vaultPath}); strings.Contains(strings.ToLower(got), strings.ToLower(vaultPath)) || !strings.Contains(got, "[IGNORED_PATH]") {
 		t.Fatalf("replaceIgnoredPaths = %q, want [IGNORED_PATH] replacements", got)
 	}
 }

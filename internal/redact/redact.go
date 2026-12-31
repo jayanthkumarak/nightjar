@@ -168,6 +168,14 @@ func hasPathPrefixFold(s, prefix string) bool {
 	return strings.EqualFold(s[:len(prefix)], prefix)
 }
 
+// slashPath normalizes both separators to "/" so unix-style candidates
+// ("/vault/secret", "$HOME/Vault/secret" after home expansion) still match
+// ignores stored in OS form ("\\vault" on Windows) and vice versa. On unix
+// the separator is already "/", so this is a no-op for ordinary paths.
+func slashPath(p string) string {
+	return strings.ReplaceAll(p, "\\", "/")
+}
+
 // embeddedPathRe finds absolute paths inside free text, so `/a/./b` and
 // `/a/x/../b` compare equal to an ignored `/a/b`.
 var embeddedPathRe = regexp.MustCompile("/[^\\s\"'`;|&<>(),]*")
@@ -200,6 +208,11 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 		if strings.Contains(lower, "/.") || strings.Contains(lower, "//") {
 			cleaned = embeddedPathRe.ReplaceAllStringFunc(lower, filepath.Clean)
 		}
+		slashExp := slashPath(exp)
+		slashCanon := slashPath(canon)
+		slashCandidate := slashPath(candidate)
+		slashLower := slashPath(lower)
+		slashCleaned := slashPath(cleaned)
 		for _, ig := range s.ignorePaths {
 			// NJ-RT-19 dot-guard: skip degenerate entries entirely.
 			if ig == "" || ig == "." || ig == "/" {
@@ -214,6 +227,27 @@ func (s *Scrubber) ShouldIgnore(paths ...string) bool {
 			}
 			if hasPathPrefixFold(exp, ig+string(os.PathSeparator)) || hasPathPrefixFold(canon, igCanon+string(os.PathSeparator)) {
 				return true
+			}
+			// Slash-normalized equality/prefix/substring checks: on
+			// Windows filepath.Clean turns "/vault" into "\\vault", so
+			// unix-style candidates must also be compared in "/" form
+			// (and vice versa). The dot/root guards above apply to the
+			// slash forms too: "/" would substring-match nearly all text.
+			if slashIg := slashPath(ig); slashIg != "" && slashIg != "." && slashIg != "/" {
+				if strings.EqualFold(slashExp, slashIg) || hasPathPrefixFold(slashExp, slashIg+"/") ||
+					strings.Contains(slashCandidate, slashIg) ||
+					strings.Contains(slashLower, strings.ToLower(slashIg)) ||
+					strings.Contains(slashCleaned, strings.ToLower(slashIg)) {
+					return true
+				}
+			}
+			if slashIgCanon := slashPath(igCanon); slashIgCanon != "" && slashIgCanon != "." && slashIgCanon != "/" {
+				if strings.EqualFold(slashCanon, slashIgCanon) || hasPathPrefixFold(slashCanon, slashIgCanon+"/") ||
+					strings.Contains(slashCandidate, slashIgCanon) ||
+					strings.Contains(slashLower, strings.ToLower(slashIgCanon)) ||
+					strings.Contains(slashCleaned, strings.ToLower(slashIgCanon)) {
+					return true
+				}
 			}
 			// Also match (case-insensitively) path substrings embedded in
 			// free text/commands, e.g. `cat ~/Vault/x` or text-only paths.

@@ -651,10 +651,11 @@ func TestCockpitGateTestIgnoredPathShortCircuits(t *testing.T) {
 	}
 	defer st.Close()
 	spy := &ignoredPathSpyGate{}
+	vaultPath := filepath.Join(string(filepath.Separator), "vault")
 	srv, err := cockpit.New(cockpit.Config{
 		Store:       st,
 		Gate:        spy,
-		IgnorePaths: []string{"/vault"},
+		IgnorePaths: []string{vaultPath},
 	})
 	if err != nil {
 		t.Fatalf("cockpit.New: %v", err)
@@ -662,7 +663,9 @@ func TestCockpitGateTestIgnoredPathShortCircuits(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Post(ts.URL+"/api/gate/test", "application/json", strings.NewReader(`{"agent":"claude-code","trusted_intent":"read docs","action_summary":"cat /vault/secret.txt","content":"hello"}`))
+	actionSummary := "cat " + filepath.Join(vaultPath, "secret.txt")
+	gateBody := fmt.Sprintf(`{"agent":"claude-code","trusted_intent":"read docs","action_summary":%q,"content":"hello"}`, actionSummary)
+	resp, err := http.Post(ts.URL+"/api/gate/test", "application/json", strings.NewReader(gateBody))
 	if err != nil {
 		t.Fatalf("POST /api/gate/test: %v", err)
 	}
@@ -907,13 +910,15 @@ func TestCockpitFeedbackRejectsDotIgnorePath(t *testing.T) {
 		t.Fatalf("expected 400 for ignore_path '.', got %d", resp.StatusCode)
 	}
 
-	resp, err = http.Post(ts.URL+"/api/alerts/alt_fb_dot/feedback", "application/json", strings.NewReader(`{"disposition":"ignore_path","ignore_path":"/vault"}`))
+	vaultPath := filepath.Join(string(filepath.Separator), "vault")
+	feedbackBody := fmt.Sprintf(`{"disposition":"ignore_path","ignore_path":%q}`, vaultPath)
+	resp, err = http.Post(ts.URL+"/api/alerts/alt_fb_dot/feedback", "application/json", strings.NewReader(feedbackBody))
 	if err != nil {
-		t.Fatalf("POST feedback '/vault': %v", err)
+		t.Fatalf("POST feedback %q: %v", vaultPath, err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for ignore_path '/vault', got %d", resp.StatusCode)
+		t.Fatalf("expected 200 for ignore_path %q, got %d", vaultPath, resp.StatusCode)
 	}
 
 	mResp, err := http.Get(ts.URL + "/api/modes")
@@ -936,12 +941,12 @@ func TestCockpitFeedbackRejectsDotIgnorePath(t *testing.T) {
 		if p == "." {
 			t.Fatalf("ignore_paths must not contain '.', got %v", ignorePaths)
 		}
-		if p == "/vault" {
+		if p == filepath.Clean(vaultPath) {
 			foundVault = true
 		}
 	}
 	if !foundVault {
-		t.Fatalf("expected '/vault' in ignore_paths, got %v", ignorePaths)
+		t.Fatalf("expected %q in ignore_paths, got %v", filepath.Clean(vaultPath), ignorePaths)
 	}
 }
 
