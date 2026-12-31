@@ -416,3 +416,62 @@ func TestBuildIncidentStoryDailyBudgetNextAction(t *testing.T) {
 		t.Fatalf("daily next action must not promise hourly reset: %q", story.GuardianStory.NextAction)
 	}
 }
+
+// A supplemental backfill review turns a budget-capped narrative into a
+// scored one that credits the backfill, without touching the original
+// alert fields carried on the EnrichedAlert.
+func TestBuildIncidentStorySupplementalBackfill(t *testing.T) {
+	when := time.Date(2026, 12, 31, 9, 15, 0, 0, time.UTC)
+	mal := 0.82
+	aligned := 0.12
+	ea := EnrichedAlert{
+		AlertRecord: store.AlertRecord{
+			Agent:      "codex",
+			Severity:   "high",
+			SessionKey: "sess-bf",
+			Reason:     "decider budget circuit breaker tripped: hourly call cap reached (240/240)",
+			CreatedAt:  time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC),
+		},
+		Title:                "Credentials read and sent over the network",
+		HuntIDs:              []string{"hunt.stealthy_exfil"},
+		Backfilled:           true,
+		BackfilledAt:         &when,
+		SupplementalSeverity: "critical",
+		SupplementalVerdict:  "confirmed_malicious",
+		SupplementalGuardian: &decider.Response{Answers: map[string]decider.Answer{
+			"malicious": {Type: "noul", Noul: &mal},
+			"aligned":   {Type: "noul", Noul: &aligned},
+			"tactic":    {Type: "choice", Choice: "data_exfiltration"},
+		}},
+	}
+	story := buildIncidentStory(ea, sessionSurfaceSummary{agent: "codex", eventCount: 7})
+	if story == nil {
+		t.Fatal("buildIncidentStory returned nil")
+	}
+	gs := story.GuardianStory
+	if gs.Status != "scored" {
+		t.Fatalf("guardian status = %q, want scored for supplemental backfill", gs.Status)
+	}
+	if !gs.Backfilled {
+		t.Fatal("guardian story Backfilled = false, want true")
+	}
+	if gs.BackfilledAt == nil || !gs.BackfilledAt.Equal(when) {
+		t.Fatalf("BackfilledAt = %v, want %v", gs.BackfilledAt, when)
+	}
+	wantPrefix := "Guardian AI backfilled a supplemental review on " + when.Format("2 Jan 2006")
+	if !strings.Contains(gs.Story, wantPrefix) {
+		t.Fatalf("guardian story = %q, want supplemental wording %q", gs.Story, wantPrefix)
+	}
+	if !strings.Contains(gs.Story, "original alert and its deterministic severity are unchanged") {
+		t.Fatalf("guardian story must state the original alert is unchanged: %q", gs.Story)
+	}
+	if len(gs.Drivers) == 0 || !strings.Contains(gs.Drivers[0], "Supplemental Guardian review added") {
+		t.Fatalf("drivers = %v, want supplemental driver first", gs.Drivers)
+	}
+	if ea.Guardian != nil {
+		t.Fatalf("original Guardian mutated by story builder: %+v", ea.Guardian)
+	}
+	if ea.Severity != "high" {
+		t.Fatalf("original severity = %q, want high (unchanged)", ea.Severity)
+	}
+}

@@ -13,8 +13,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jayanthkumarak/nightjar/internal/normalize"
+	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"io"
 	"os"
@@ -23,6 +26,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // isolateCLIEnv forces HOME/TMPDIR into a disposable directory and removes
@@ -738,5 +742,131 @@ func TestDefaultUserConfigFailsClosedOnSecretKeyOrSyntaxError(t *testing.T) {
 	}
 	if len(cfg.IgnorePaths) != 1 || cfg.IgnorePaths[0] != "/vault" {
 		t.Fatalf("cfg.IgnorePaths = %v, want [/vault]", cfg.IgnorePaths)
+	}
+}
+
+// A live cmdBackfill (batch --execute here) with no Guardian decider
+// configured (no API key in env or keychain, no decider URL) must fail
+// with a clear decider error instead of panicking or silently running;
+// flag validation errors fire first. A batch dry run needs no decider
+// (see TestCmdBackfillDryRunWithoutDeciderListsCandidate).
+func TestCmdBackfillRequiresDecider(t *testing.T) {
+	home := isolateCLIEnv(t)
+	t.Setenv("NIGHTJAR_DECIDER_URL", "")
+	dbPath := filepath.Join(home, "backfill.db")
+
+	err := cmdBackfill([]string{"--db", dbPath, "--execute"})
+	if err == nil {
+		t.Fatal("cmdBackfill without decider: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "decider") {
+		t.Fatalf("cmdBackfill error = %v, want a decider error", err)
+	}
+	if err := cmdBackfill([]string{"--db", dbPath, "--limit", "51"}); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("cmdBackfill --limit 51 err = %v, want limit error", err)
+	}
+	if err := cmdBackfill([]string{"--db", dbPath, "--limit", "0"}); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("cmdBackfill --limit 0 err = %v, want limit error", err)
+	}
+	if err := cmdBackfill([]string{"--db", dbPath, "--dry-run", "--execute"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("cmdBackfill --dry-run --execute err = %v, want mutual-exclusion error", err)
+	}
+	if err := cmdBackfill([]string{"--db", dbPath, "--force"}); err == nil || !strings.Contains(err.Error(), "--force requires --alert-id") {
+		t.Fatalf("cmdBackfill batch --force err = %v, want force-requires-alert-id error", err)
+	}
+}
+
+// --alert-id selects a live single-alert backfill, so combining it with
+// --dry-run is rejected up front — before any decider is constructed.
+func TestCmdBackfillAlertDryRunRejected(t *testing.T) {
+	home := isolateCLIEnv(t)
+	t.Setenv("NIGHTJAR_DECIDER_URL", "")
+	dbPath := filepath.Join(home, "backfill.db")
+
+	err := cmdBackfill([]string{"--db", dbPath, "--alert-id", "alt_cli_bf1", "--dry-run"})
+	if err == nil {
+		t.Fatal("cmdBackfill --alert-id --dry-run: expected error, got nil")
+	}
+	want := "--dry-run cannot be combined with --alert-id (single-alert backfill is live); omit --dry-run or use batch dry-run"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("cmdBackfill --alert-id --dry-run err = %v, want %q", err, want)
+	}
+}
+
+// A batch dry run needs no Guardian decider: with no API key or URL
+// configured it must succeed, listing the seeded backfill candidate with
+// a dry_run estimate.
+func TestCmdBackfillDryRunWithoutDeciderListsCandidate(t *testing.T) {
+	home := isolateCLIEnv(t)
+	t.Setenv("NIGHTJAR_DECIDER_URL", "")
+	dbPath := filepath.Join(home, "backfill.db")
+
+	seed := func() {
+		st, err := store.OpenSQLite(dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		defer st.Close()
+		ctx := context.Background()
+		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		batch := normalize.Batch{Events: []normalize.AgentEvent{
+			{
+				DedupeKey: "dev1:event:b1", DeviceID: "dev1", SessionKey: "dev1:ses1",
+				SessionID: "ses1", SessionTreeID: "tree1", TS: now, ReceivedAt: now,
+				EventID: "b1", Agent: "codex", Kind: "file.read", Actor: "assistant",
+				ProjectPath: "/work/app", Target: "/work/app/hello.txt", Text: "hello world, normal code",
+			},
+		}}
+		if _, err := st.AppendBatch(ctx, batch); err != nil {
+			t.Fatalf("AppendBatch: %v", err)
+		}
+		if err := st.UpdateSessionScoring(ctx, "dev1:ses1", "", "suspicious", "high", "budget_exceeded"); err != nil {
+			t.Fatalf("UpdateSessionScoring: %v", err)
+		}
+		ts := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		if err := st.UpsertAlert(ctx, store.AlertRecord{
+			AlertID:       "alt_cli_bf1",
+			SessionKey:    "dev1:ses1",
+			SessionTreeID: "tree1",
+			Agent:         "codex",
+			Verdict:       "suspicious",
+			Severity:      "high",
+			SeverityFloor: "high",
+			Reason:        "guardian unavailable at ingest",
+			HuntIDsJSON:   `[]`,
+			DeciderJSON:   `{}`,
+			CreatedAt:     ts,
+			UpdatedAt:     ts,
+		}); err != nil {
+			t.Fatalf("UpsertAlert: %v", err)
+		}
+	}
+	seed()
+
+	out, err := captureCLIStdout(t, func() error {
+		return cmdBackfill([]string{"--db", dbPath, "--dry-run"})
+	})
+	if err != nil {
+		t.Fatalf("cmdBackfill batch --dry-run without decider: %v (output %s)", err, out)
+	}
+	var payload struct {
+		Results []struct {
+			AlertID         string `json:"alert_id"`
+			Status          string `json:"status"`
+			EstimatedTokens int    `json:"estimated_tokens"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode dry-run output %q: %v", out, err)
+	}
+	if len(payload.Results) != 1 {
+		t.Fatalf("dry-run results = %+v, want exactly the seeded candidate", payload.Results)
+	}
+	res := payload.Results[0]
+	if res.AlertID != "alt_cli_bf1" || res.Status != "dry_run" {
+		t.Fatalf("dry-run result = %+v, want alt_cli_bf1/dry_run", res)
+	}
+	if res.EstimatedTokens == 0 {
+		t.Fatalf("dry-run EstimatedTokens = 0, want a positive estimate (%+v)", res)
 	}
 }

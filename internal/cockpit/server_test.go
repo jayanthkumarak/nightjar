@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/engine"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/store"
@@ -1634,5 +1636,359 @@ func TestCockpitOverviewGuardianUnconfiguredDespiteHistoricalUsage(t *testing.T)
 	}
 	if ov.GuardianHealth.State != "unconfigured" {
 		t.Fatalf("guardian_health.state = %q, want unconfigured (runtime has no Gate) despite hourly_used=%d", ov.GuardianHealth.State, ov.GuardianHealth.HourlyUsed)
+	}
+}
+
+// fakeBackfiller records backfill calls and scripts errors for route tests.
+type fakeBackfiller struct {
+	alertErr    error
+	batchErr    error
+	lastAlertID string
+	lastForce   bool
+	lastIgnore  []string
+	lastLimit   int
+	lastDry     bool
+	alertCalls  int
+	batchCalls  int
+}
+
+func (f *fakeBackfiller) BackfillAlert(ctx context.Context, alertID string, ignorePaths []string, force bool) (engine.BackfillResult, error) {
+	f.alertCalls++
+	f.lastAlertID = alertID
+	f.lastForce = force
+	f.lastIgnore = append([]string(nil), ignorePaths...)
+	if f.alertErr != nil {
+		return engine.BackfillResult{}, f.alertErr
+	}
+	return engine.BackfillResult{
+		AlertID:              alertID,
+		Status:               engine.BackfillStatusEnriched,
+		SupplementalSeverity: "high",
+		SupplementalVerdict:  "suspicious",
+		MaliciousProb:        0.82,
+		IntentAlignment:      0.12,
+		PrimaryTactic:        "data_exfiltration",
+		InputTokens:          10,
+		OutputTokens:         5,
+		CostUSD:              0.01,
+	}, nil
+}
+
+func (f *fakeBackfiller) BackfillBatch(ctx context.Context, ignorePaths []string, limit int, dryRun bool) ([]engine.BackfillResult, error) {
+	f.batchCalls++
+	f.lastIgnore = append([]string(nil), ignorePaths...)
+	f.lastLimit = limit
+	f.lastDry = dryRun
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+	res := engine.BackfillResult{AlertID: "alt_bf1", Status: engine.BackfillStatusEnriched}
+	if dryRun {
+		res.Status = engine.BackfillStatusDryRun
+		res.EstimatedTokens = 123
+	}
+	return []engine.BackfillResult{res}, nil
+}
+
+func postBackfillURL(t *testing.T, url, body string) (int, []byte) {
+	t.Helper()
+	resp, err := http.Post(url, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read POST %s response: %v", url, err)
+	}
+	return resp.StatusCode, data
+}
+
+func TestCockpitBackfillRoutes(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	fake := &fakeBackfiller{}
+	srv, err := cockpit.New(cockpit.Config{
+		Store:       st,
+		Backfiller:  fake,
+		IgnorePaths: []string{"/vault"},
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// A persisted ignore_path feedback row (never added to the in-memory
+	// list) must be merged into the list handed to the backfiller.
+	if err := st.RecordAlertFeedback(context.Background(), store.AlertFeedback{
+		AlertID:     "alt_bf1",
+		Disposition: "ignore_path",
+		Note:        "/feedback-only",
+		Actor:       "owner",
+	}); err != nil {
+		t.Fatalf("RecordAlertFeedback ignore_path: %v", err)
+	}
+
+	// Single-alert backfill with force passes the live ignore list through.
+	code, data := postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{"force":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("single backfill = %d, want 200 (body %s)", code, data)
+	}
+	var res engine.BackfillResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		t.Fatalf("decode single backfill result: %v", err)
+	}
+	if res.AlertID != "alt_bf1" || res.Status != engine.BackfillStatusEnriched || res.SupplementalSeverity != "high" {
+		t.Fatalf("single backfill result = %+v", res)
+	}
+	if !fake.lastForce || fake.lastAlertID != "alt_bf1" {
+		t.Fatalf("fake saw alertID=%q force=%v, want alt_bf1/true", fake.lastAlertID, fake.lastForce)
+	}
+	foundVault := false
+	foundFeedback := false
+	for _, p := range fake.lastIgnore {
+		if p == "/vault" {
+			foundVault = true
+		}
+		if p == "/feedback-only" {
+			foundFeedback = true
+		}
+	}
+	if !foundVault {
+		t.Fatalf("fake ignore paths = %v, want live /vault included", fake.lastIgnore)
+	}
+	if !foundFeedback {
+		t.Fatalf("fake ignore paths = %v, want feedback-only /feedback-only included", fake.lastIgnore)
+	}
+
+	// Empty body is a valid no-force backfill.
+	code, _ = postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", "")
+	if code != http.StatusOK || fake.lastForce {
+		t.Fatalf("empty-body backfill = %d force=%v, want 200/false", code, fake.lastForce)
+	}
+
+	// Ignored-path refusal maps to 409; other failures map to 502.
+	fake.alertErr = fmt.Errorf("refused: %w", engine.ErrBackfillIgnored)
+	code, _ = postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{}`)
+	if code != http.StatusConflict {
+		t.Fatalf("ignored backfill = %d, want 409", code)
+	}
+	fake.alertErr = errors.New("upstream down")
+	code, _ = postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{}`)
+	if code != http.StatusBadGateway {
+		t.Fatalf("failing backfill = %d, want 502", code)
+	}
+	fake.alertErr = nil
+
+	// Malformed and unknown-field bodies are rejected strictly.
+	code, _ = postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("malformed backfill = %d, want 400", code)
+	}
+	code, _ = postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{"bogus":true}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("unknown-field backfill = %d, want 400", code)
+	}
+
+	// Batch defaults to dry-run with limit 10.
+	code, data = postBackfillURL(t, ts.URL+"/api/backfill", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("batch backfill = %d, want 200 (body %s)", code, data)
+	}
+	var batch struct {
+		Results []engine.BackfillResult `json:"results"`
+	}
+	if err := json.Unmarshal(data, &batch); err != nil {
+		t.Fatalf("decode batch backfill: %v", err)
+	}
+	if len(batch.Results) != 1 || batch.Results[0].Status != engine.BackfillStatusDryRun {
+		t.Fatalf("batch results = %+v, want one dry_run result", batch.Results)
+	}
+	if !fake.lastDry || fake.lastLimit != 10 {
+		t.Fatalf("batch fake dry=%v limit=%d, want true/10", fake.lastDry, fake.lastLimit)
+	}
+
+	// A live batch requires confirm:true.
+	code, _ = postBackfillURL(t, ts.URL+"/api/backfill", `{"dry_run":false}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed live batch = %d, want 400", code)
+	}
+	code, _ = postBackfillURL(t, ts.URL+"/api/backfill", `{"dry_run":false,"confirm":true,"limit":5}`)
+	if code != http.StatusOK {
+		t.Fatalf("confirmed live batch = %d, want 200", code)
+	}
+	if fake.lastDry || fake.lastLimit != 5 {
+		t.Fatalf("live batch fake dry=%v limit=%d, want false/5", fake.lastDry, fake.lastLimit)
+	}
+
+	// Limit bounds are enforced.
+	for _, body := range []string{`{"limit":0}`, `{"limit":51}`} {
+		code, _ = postBackfillURL(t, ts.URL+"/api/backfill", body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("batch %s = %d, want 400", body, code)
+		}
+	}
+}
+
+func TestCockpitBackfillNotConfigured(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	code, _ := postBackfillURL(t, ts.URL+"/api/alerts/alt_bf1/backfill", `{}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured single backfill = %d, want 503", code)
+	}
+	code, _ = postBackfillURL(t, ts.URL+"/api/backfill", `{}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured batch backfill = %d, want 503", code)
+	}
+}
+
+// A recorded guardian_backfill enrichment surfaces as supplemental fields
+// only: the original alert's Guardian, tactic, probability, badges, and
+// title are identical to the same alert without an enrichment.
+func TestCockpitAlertsSupplementalEnrichment(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ id, ses string }{
+		{"alt_plain", "ses_plain"},
+		{"alt_enr", "ses_enr"},
+	} {
+		if err := st.UpsertAlert(ctx, store.AlertRecord{
+			AlertID:       tc.id,
+			SessionKey:    tc.ses,
+			SessionTreeID: "tree_" + tc.ses,
+			Agent:         "codex",
+			Verdict:       "suspicious",
+			Severity:      "high",
+			SeverityFloor: "high",
+			Reason:        "hunt.stealthy_exfil fired on this session",
+			HuntIDsJSON:   `["hunt.stealthy_exfil"]`,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatalf("UpsertAlert(%s): %v", tc.id, err)
+		}
+	}
+	mal := 0.82
+	aligned := 0.12
+	respJSON, err := json.Marshal(decider.Response{
+		Model: "guardian-test",
+		Answers: map[string]decider.Answer{
+			"malicious": {Type: "noul", Noul: &mal},
+			"aligned":   {Type: "noul", Noul: &aligned},
+			"tactic":    {Type: "choice", Choice: "data_exfiltration"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal supplemental response: %v", err)
+	}
+	enrAt := time.Date(2026, 12, 30, 15, 30, 0, 0, time.UTC)
+	if _, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID:      "alt_enr",
+		SessionKey:   "ses_enr",
+		Kind:         "guardian_backfill",
+		Provider:     "guardian",
+		Model:        "guardian-test",
+		ResponseJSON: string(respJSON),
+		DecisionJSON: `{"severity":"critical","verdict":"confirmed_malicious"}`,
+		CreatedAt:    enrAt,
+	}); err != nil {
+		t.Fatalf("RecordAlertEnrichment: %v", err)
+	}
+
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/alerts?limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Alerts []cockpit.EnrichedAlert `json:"alerts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode alerts: %v", err)
+	}
+	byID := map[string]cockpit.EnrichedAlert{}
+	for _, ea := range payload.Alerts {
+		byID[ea.AlertID] = ea
+	}
+	plain, ok := byID["alt_plain"]
+	if !ok {
+		t.Fatalf("alt_plain missing from %v", byID)
+	}
+	enr, ok := byID["alt_enr"]
+	if !ok {
+		t.Fatalf("alt_enr missing from %v", byID)
+	}
+	if plain.Backfilled || plain.BackfilledAt != nil || plain.SupplementalGuardian != nil {
+		t.Fatalf("plain alert unexpectedly backfilled: %+v", plain)
+	}
+	if !enr.Backfilled {
+		t.Fatal("enriched alert Backfilled = false, want true")
+	}
+	if enr.BackfilledAt == nil || !enr.BackfilledAt.Equal(enrAt) {
+		t.Fatalf("BackfilledAt = %v, want %v", enr.BackfilledAt, enrAt)
+	}
+	if enr.SupplementalGuardian == nil {
+		t.Fatal("SupplementalGuardian = nil, want parsed supplemental response")
+	}
+	if got := enr.SupplementalGuardian.Noul("malicious"); got != mal {
+		t.Fatalf("supplemental malicious = %v, want %v", got, mal)
+	}
+	if enr.SupplementalSeverity != "critical" || enr.SupplementalVerdict != "confirmed_malicious" {
+		t.Fatalf("supplemental severity/verdict = %q/%q, want critical/confirmed_malicious", enr.SupplementalSeverity, enr.SupplementalVerdict)
+	}
+	// Original-alert fields must be untouched by the enrichment.
+	if enr.Guardian != nil {
+		t.Fatalf("original Guardian = %+v, want nil (supplemental must not overwrite)", enr.Guardian)
+	}
+	if enr.PrimaryTactic != plain.PrimaryTactic || enr.MaliciousProb != plain.MaliciousProb {
+		t.Fatalf("original tactic/prob changed: enr %q/%v plain %q/%v", enr.PrimaryTactic, enr.MaliciousProb, plain.PrimaryTactic, plain.MaliciousProb)
+	}
+	if enr.Title != plain.Title {
+		t.Fatalf("title changed by enrichment: enr %q plain %q", enr.Title, plain.Title)
+	}
+	if strings.Join(enr.ThreatBadges, ",") != strings.Join(plain.ThreatBadges, ",") {
+		t.Fatalf("badges changed by enrichment: enr %v plain %v", enr.ThreatBadges, plain.ThreatBadges)
+	}
+	if enr.Severity != plain.Severity || enr.Verdict != plain.Verdict {
+		t.Fatalf("severity/verdict changed: enr %q/%q plain %q/%q", enr.Severity, enr.Verdict, plain.Severity, plain.Verdict)
+	}
+	if enr.Story == nil {
+		t.Fatal("enriched alert story is nil")
+	}
+	gs := enr.Story.GuardianStory
+	if gs.Status != "scored" || !gs.Backfilled {
+		t.Fatalf("guardian story = status %q backfilled %v, want scored/true", gs.Status, gs.Backfilled)
+	}
+	if !strings.Contains(gs.Story, "backfilled a supplemental review") {
+		t.Fatalf("guardian story lacks supplemental wording: %q", gs.Story)
 	}
 }

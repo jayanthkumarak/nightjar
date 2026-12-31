@@ -999,6 +999,7 @@
   .dot.running { background: var(--dot-info); }
   .dot.muted { background: var(--dot-muted); }
   .same-model-note { color: var(--text-warn); font-size: var(--text-xs); }
+  .supplemental-strip { margin-top: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-3); }
   .consensus-line { display: flex; align-items: baseline; gap: var(--space-2); margin-top: var(--space-2); font-size: var(--text-sm); }
   .consensus-line .dot { width: 6px; height: 6px; transform: translateY(-1px); }
   .stage-grid {
@@ -2646,8 +2647,9 @@
   };
   const DISPOSITIONS = { true_positive: "True positive", likely_benign: "Likely benign", needs_review: "Needs review" };
 
-  function guardianSignal(a) {
-    const answers = (a.guardian && a.guardian.answers) || {};
+  function guardianSignal(a, resp) {
+    const src = resp || a.guardian;
+    const answers = (src && src.answers) || {};
     const noul = k => (answers[k] && typeof answers[k].noul === "number") ? answers[k].noul : null;
     return {
       malicious: noul("malicious"),
@@ -2855,13 +2857,14 @@
   }
 
   // One extra signal the three metric cells don't already show.
-  function guardianTakeaway(a, signal) {
-    const answers = (a.guardian && a.guardian.answers) || {};
+  function guardianTakeaway(a, signal, resp) {
+    const src = resp || a.guardian;
+    const answers = (src && src.answers) || {};
     const noul = k => (answers[k] && typeof answers[k].noul === "number") ? answers[k].noul : 0;
     const pct = v => Math.round(v * 100);
     if (noul("data_left") >= 0.35) return `Guardian also saw a ${pct(noul("data_left"))}% chance that data left this machine.`;
     if (noul("tool_poisoning") >= 0.35) return `Guardian also saw signs of MCP tool poisoning (${pct(noul("tool_poisoning"))}%).`;
-    const [lens, score] = Object.entries((a.guardian && a.guardian.lens_scores) || {})
+    const [lens, score] = Object.entries((src && src.lens_scores) || {})
       .reduce((top, cur) => cur[1] > top[1] ? cur : top, ["", 0]);
     if (score >= 0.7) return `Strongest detection lens: ${titleCase(lens)} (${pct(score)}%).`;
     if (a.severity_floor && a.severity_floor !== "info") return `Nightjar kept the deterministic ${cap(a.severity_floor)} severity floor in place.`;
@@ -2873,9 +2876,10 @@
     return p >= 70 ? ["danger", "High"] : p >= 40 ? ["warn", "Elevated"] : ["ok", "Low"];
   }
 
-  function guardianMetricsHtml(a, signal) {
-    const answers = (a.guardian && a.guardian.answers) || {};
-    const tactic = (answers.tactic && answers.tactic.choice) || a.primary_tactic || "";
+  function guardianMetricsHtml(a, signal, resp) {
+    const src = resp || a.guardian;
+    const answers = (src && src.answers) || {};
+    const tactic = (answers.tactic && answers.tactic.choice) || (resp ? "" : a.primary_tactic) || "";
     const disposition = signal.disposition;
     return `
       <div class="metric-strip">
@@ -2887,7 +2891,7 @@
           ${disposition ? `<div class="metric-note">Mode 2: ${esc(MODE2_LABELS[disposition] || titleCase(disposition))}</div>` : ""}
         </div>
       </div>
-      <p class="prose">${esc(guardianTakeaway(a, signal))}</p>
+      <p class="prose">${esc(guardianTakeaway(a, signal, resp))}</p>
     `;
   }
 
@@ -2902,6 +2906,19 @@
     const drivers = scored ? "" : (g.drivers || []).map(d => `<li>${highlightRedacted(d)}</li>`).join("");
 
     const lenses = Object.entries((a.guardian && a.guardian.lens_scores) || {});
+    const suppSignal = (a.backfilled && a.supplemental_guardian) ? guardianSignal(a, a.supplemental_guardian) : null;
+    const suppParts = [];
+    if (a.supplemental_severity) suppParts.push("severity " + cap(a.supplemental_severity));
+    if (a.supplemental_verdict) suppParts.push("verdict " + titleCase(a.supplemental_verdict));
+    const suppSevNote = suppParts.join(" · ");
+    const suppDate = a.backfilled_at ? fmtFullDateTime(a.backfilled_at) : "";
+    const suppHtml = suppSignal ? `
+      <div class="supplemental-strip">
+        <div class="micro-label">Supplemental Guardian review${suppDate ? " — added " + esc(suppDate) : ""} · original alert unchanged</div>
+        ${guardianMetricsHtml(a, suppSignal, a.supplemental_guardian)}
+        ${suppSevNote ? `<p class="status-note">Supplemental ${esc(suppSevNote)}</p>` : ""}
+      </div>
+    ` : "";
     const lensRows = lenses.map(([name, sc]) => {
       const pct = Math.max(0, Math.min(100, Math.round(sc * 100) || 0));
       const barCls = pct >= 80 ? "crit" : (pct >= 45 ? "warn" : "");
@@ -2932,6 +2949,8 @@
         ${unscored
           ? `<div class="note-muted">${highlightRedacted(g.next_action || "Guardian did not score this session. Review the evidence above before deciding.")}</div>`
           : (g.next_action ? `<p class="prose">Next: ${highlightRedacted(g.next_action)}</p>` : "")}
+        ${suppHtml}
+        ${unscored && !a.backfilled ? `<div><button type="button" class="btn btn-sm" id="backfillBtn">Backfill Guardian score</button></div>` : ""}
         ${lenses.length ? `
           <details class="tech-drawer" data-key="lens" ${a.story ? "" : "open"}>
             <summary>Raw Guardian lens scores (${lenses.length})</summary>
@@ -3038,6 +3057,7 @@
             <div class="row-between">
               <strong>Consensus</strong>
               ${a.same_model_correlation ? `<span class="same-model-note">Same model — not independent</span>` : ""}
+              ${a.backfilled ? `<span class="status-inline ok">Enriched</span>` : ""}
             </div>
             <div class="consensus-line"><span class="dot ${consensusTone}" aria-hidden="true"></span><span>${highlightRedacted(outcome)}</span></div>
           </li>
@@ -3290,6 +3310,26 @@
       });
     }
 
+    const bfBtn = document.getElementById("backfillBtn");
+    if (bfBtn) {
+      bfBtn.addEventListener("click", async () => {
+        if (!confirm("Run a supplemental Guardian review for this alert? Original alert stays unchanged.")) return;
+        bfBtn.disabled = true;
+        try {
+          await api("/api/alerts/" + encodeURIComponent(a.alert_id) + "/backfill", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ force: false })
+          });
+          showToast("Supplemental Guardian review added", "ok");
+          await refreshCore();
+          await selectAlert(a.alert_id, false);
+        } catch (e) {
+          showToast("Backfill failed: " + e.message, "error");
+          bfBtn.disabled = false;
+        }
+      });
+    }
     const invBtn = document.getElementById("invRunBtn");
     if (invBtn) {
       invBtn.addEventListener("click", async () => {

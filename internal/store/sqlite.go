@@ -226,6 +226,23 @@ CREATE TABLE IF NOT EXISTS investigations (
 	created_epoch   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_investigations_alert ON investigations(alert_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS alert_enrichments (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	alert_id       TEXT NOT NULL,
+	session_key    TEXT NOT NULL DEFAULT '',
+	kind           TEXT NOT NULL DEFAULT 'guardian_backfill',
+	provider       TEXT NOT NULL DEFAULT '',
+	model          TEXT NOT NULL DEFAULT '',
+	response_json  TEXT NOT NULL DEFAULT '',
+	decision_json  TEXT NOT NULL DEFAULT '',
+	input_tokens   INTEGER NOT NULL DEFAULT 0,
+	output_tokens  INTEGER NOT NULL DEFAULT 0,
+	cost_usd       REAL NOT NULL DEFAULT 0,
+	created_at     TEXT NOT NULL,
+	created_epoch  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alert_enrichments_alert ON alert_enrichments(alert_id, id DESC);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -388,6 +405,7 @@ func (s *SQLiteStore) PruneOldEvents(ctx context.Context, maxAge time.Duration) 
 	}
 	// Best-effort alongside the events prune: stage and investigation
 	// bookkeeping must not fail retention of the primary event store.
+	// Alert enrichments are retained with their alerts forever.
 	_, _ = s.db.ExecContext(ctx, "DELETE FROM triage_stages WHERE created_epoch > 0 AND ? > created_epoch", cutoff)
 	_, _ = s.db.ExecContext(ctx, "DELETE FROM investigations WHERE created_epoch > 0 AND ? > created_epoch", cutoff)
 	return n, nil
@@ -1139,6 +1157,26 @@ func (s *SQLiteStore) ListAlertFeedback(ctx context.Context, alertID string, lim
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) ListIgnorePathFeedback(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT note FROM alert_feedback
+		WHERE disposition = 'ignore_path' AND note != ''
+		GROUP BY note ORDER BY MIN(id)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var note string
+		if err := rows.Scan(&note); err != nil {
+			return nil, err
+		}
+		out = append(out, note)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) RecordInvestigation(ctx context.Context, rec InvestigationRecord) (int64, error) {
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
@@ -1178,6 +1216,263 @@ func (s *SQLiteStore) ListInvestigations(ctx context.Context, alertID string, li
 		}
 		rec.CreatedAt = parseTS(created)
 		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+const alertEnrichmentCols = `
+	id, alert_id, session_key, kind, provider, model, response_json, decision_json,
+	input_tokens, output_tokens, cost_usd, created_at`
+
+func scanAlertEnrichment(sc scanner) (AlertEnrichment, error) {
+	var e AlertEnrichment
+	var created string
+	if err := sc.Scan(
+		&e.ID, &e.AlertID, &e.SessionKey, &e.Kind, &e.Provider, &e.Model,
+		&e.ResponseJSON, &e.DecisionJSON, &e.InputTokens, &e.OutputTokens,
+		&e.CostUSD, &created,
+	); err != nil {
+		return AlertEnrichment{}, err
+	}
+	e.CreatedAt = parseTS(created)
+	return e, nil
+}
+
+func (s *SQLiteStore) RecordAlertEnrichment(ctx context.Context, e AlertEnrichment) (int64, error) {
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	if e.Kind == "" {
+		e.Kind = "guardian_backfill"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO alert_enrichments (alert_id, session_key, kind, provider, model, response_json, decision_json, input_tokens, output_tokens, cost_usd, created_at, created_epoch)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		e.AlertID, e.SessionKey, e.Kind, e.Provider, e.Model, e.ResponseJSON, e.DecisionJSON,
+		e.InputTokens, e.OutputTokens, e.CostUSD, fmtTS(e.CreatedAt), e.CreatedAt.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("record alert enrichment: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record alert enrichment id: %w", err)
+	}
+	return id, nil
+}
+
+// ClaimAlertEnrichment inserts a placeholder enrichment row for alertID
+// under BEGIN IMMEDIATE so concurrent claimants cannot both win. It
+// refuses when the latest completed guardian_backfill enrichment is at or
+// after the alert's updated_at, or when a placeholder younger than 600s
+// exists; stale placeholders are deleted and replaced.
+func (s *SQLiteStore) ClaimAlertEnrichment(ctx context.Context, alertID, sessionKey string) (int64, bool, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment conn: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment begin: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	var updatedAt string
+	err = conn.QueryRowContext(ctx, `SELECT updated_at FROM alerts WHERE alert_id = ?`, alertID).Scan(&updatedAt)
+	if err == sql.ErrNoRows {
+		return 0, false, fmt.Errorf("claim alert enrichment: alert %q not found", alertID)
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment alert lookup: %w", err)
+	}
+	var alertEpoch int64
+	if t := parseTS(updatedAt); !t.IsZero() {
+		alertEpoch = t.Unix()
+	}
+
+	var completedEpoch int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT created_epoch FROM alert_enrichments
+		WHERE alert_id = ? AND kind = 'guardian_backfill' AND response_json != '{}'
+		ORDER BY id DESC LIMIT 1`, alertID).Scan(&completedEpoch)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, false, fmt.Errorf("claim alert enrichment completed lookup: %w", err)
+	}
+	if err == nil && completedEpoch >= alertEpoch {
+		return 0, false, nil
+	}
+
+	now := time.Now().UTC()
+	cutoff := now.Unix() - 600
+	var fresh int
+	if err := conn.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM alert_enrichments
+		WHERE alert_id = ? AND kind = 'guardian_backfill' AND response_json = '{}' AND created_epoch >= ?`,
+		alertID, cutoff).Scan(&fresh); err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment placeholder lookup: %w", err)
+	}
+	if fresh > 0 {
+		return 0, false, nil
+	}
+	if _, err := conn.ExecContext(ctx, `
+		DELETE FROM alert_enrichments
+		WHERE alert_id = ? AND kind = 'guardian_backfill' AND response_json = '{}' AND NOT (created_epoch >= ?)`,
+		alertID, cutoff); err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment stale cleanup: %w", err)
+	}
+	res, err := conn.ExecContext(ctx, `
+		INSERT INTO alert_enrichments (alert_id, session_key, kind, provider, model, response_json, decision_json, input_tokens, output_tokens, cost_usd, created_at, created_epoch)
+		VALUES (?, ?, 'guardian_backfill', '', '', '{}', '{}', 0, 0, 0, ?, ?)`,
+		alertID, sessionKey, fmtTS(now), now.Unix())
+	if err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment insert: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment id: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return 0, false, fmt.Errorf("claim alert enrichment commit: %w", err)
+	}
+	committed = true
+	return id, true, nil
+}
+
+// CompleteAlertEnrichment overwrites placeholder row id with e. Empty
+// identity fields and a zero CreatedAt preserve the placeholder values.
+func (s *SQLiteStore) CompleteAlertEnrichment(ctx context.Context, id int64, e AlertEnrichment) error {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+alertEnrichmentCols+`
+		FROM alert_enrichments WHERE id = ?`, id)
+	existing, err := scanAlertEnrichment(row)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("complete alert enrichment %d: not found", id)
+	}
+	if err != nil {
+		return fmt.Errorf("complete alert enrichment lookup: %w", err)
+	}
+	if e.AlertID == "" {
+		e.AlertID = existing.AlertID
+	}
+	if e.SessionKey == "" {
+		e.SessionKey = existing.SessionKey
+	}
+	if e.Kind == "" {
+		e.Kind = existing.Kind
+	}
+	if e.Provider == "" {
+		e.Provider = existing.Provider
+	}
+	if e.Model == "" {
+		e.Model = existing.Model
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = existing.CreatedAt
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE alert_enrichments SET alert_id = ?, session_key = ?, kind = ?, provider = ?, model = ?,
+		response_json = ?, decision_json = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?,
+		created_at = ?, created_epoch = ?
+		WHERE id = ?`,
+		e.AlertID, e.SessionKey, e.Kind, e.Provider, e.Model,
+		e.ResponseJSON, e.DecisionJSON, e.InputTokens, e.OutputTokens, e.CostUSD,
+		fmtTS(e.CreatedAt), e.CreatedAt.Unix(), id)
+	if err != nil {
+		return fmt.Errorf("complete alert enrichment update: %w", err)
+	}
+	return nil
+}
+
+// ReleaseAlertEnrichment deletes placeholder row id only; completed rows
+// (response_json != '{}') are never deleted.
+func (s *SQLiteStore) ReleaseAlertEnrichment(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM alert_enrichments WHERE id = ? AND response_json = '{}'`, id)
+	if err != nil {
+		return fmt.Errorf("release alert enrichment: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) LatestAlertEnrichment(ctx context.Context, alertID string) (*AlertEnrichment, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+alertEnrichmentCols+`
+		FROM alert_enrichments WHERE alert_id = ? AND kind = 'guardian_backfill' AND response_json != '{}' ORDER BY id DESC LIMIT 1`, alertID)
+	e, err := scanAlertEnrichment(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("latest alert enrichment: %w", err)
+	}
+	return &e, nil
+}
+
+func (s *SQLiteStore) ListAlertEnrichments(ctx context.Context, alertID string, limit int) ([]AlertEnrichment, error) {
+	if limit > 0 {
+	} else {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+alertEnrichmentCols+`
+		FROM alert_enrichments WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list alert enrichments: %w", err)
+	}
+	defer rows.Close()
+	var out []AlertEnrichment
+	for rows.Next() {
+		e, err := scanAlertEnrichment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan alert enrichment: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// BackfillCandidates returns alerts whose session was left unscored
+// because the Guardian budget was exceeded or the decider errored, and
+// that have no completed guardian_backfill enrichment at or after the
+// alert's updated_at. Placeholder enrichments (response_json='{}') do not
+// exclude an alert. alerts.updated_at is RFC3339Nano TEXT, so it is
+// compared via its epoch seconds.
+func (s *SQLiteStore) BackfillCandidates(ctx context.Context, limit int) ([]AlertRecord, error) {
+	if limit > 0 {
+	} else {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT a.alert_id, a.session_key, a.session_tree_id, a.agent, a.verdict, a.severity, a.severity_floor,
+		       a.reason, a.hunt_ids_json, a.decider_json, a.triage_l2_json, a.triage_l3_json,
+		       a.triage_disagreement, COALESCE(a.disagreement_reason, ''), a.created_at, a.updated_at
+		FROM alerts a
+		JOIN sessions s ON s.session_key = a.session_key
+		WHERE s.unscored_reason IN ('budget_exceeded', 'decider_error')
+		  AND s.unscored_reason NOT LIKE 'tamper:%'
+		  AND a.session_key NOT LIKE 'tamper:%'
+		  AND NOT EXISTS (
+			SELECT 1 FROM alert_enrichments e
+			WHERE e.alert_id = a.alert_id
+			  AND e.kind = 'guardian_backfill'
+			  AND e.response_json != '{}'
+			  AND e.created_epoch >= CAST(strftime('%s', a.updated_at) AS INTEGER))
+		ORDER BY a.updated_at ASC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("backfill candidates: %w", err)
+	}
+	defer rows.Close()
+	var out []AlertRecord
+	for rows.Next() {
+		a, err := scanAlert(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }

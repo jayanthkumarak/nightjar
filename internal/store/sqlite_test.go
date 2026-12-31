@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -853,6 +854,382 @@ func TestInvestigationsRoundTripOrderingAndPrune(t *testing.T) {
 	}
 }
 
+func TestAlertEnrichmentsRecordLatestListAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	oldID, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_enr_1", SessionKey: "dev1:ses_enr", Kind: "guardian_backfill",
+		Provider: "anthropic", Model: "ember-1",
+		ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"high"}`,
+		InputTokens: 10, OutputTokens: 5, CostUSD: 0.01,
+		CreatedAt: now.Add(-100 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("RecordAlertEnrichment old: %v", err)
+	}
+	if oldID == 0 {
+		t.Fatal("RecordAlertEnrichment old returned id 0")
+	}
+	newID, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_enr_1", SessionKey: "dev1:ses_enr",
+		Provider: "anthropic", Model: "ember-2",
+		ResponseJSON: `{"score":2}`, DecisionJSON: `{"severity":"critical"}`,
+		InputTokens: 20, OutputTokens: 7, CostUSD: 0.02,
+		CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("RecordAlertEnrichment new: %v", err)
+	}
+	if newID != oldID+1 {
+		t.Fatalf("ids = %d, %d, want consecutive", oldID, newID)
+	}
+
+	latest, err := st.LatestAlertEnrichment(ctx, "alt_enr_1")
+	if err != nil {
+		t.Fatalf("LatestAlertEnrichment: %v", err)
+	}
+	if latest == nil || latest.ID != newID || latest.AlertID != "alt_enr_1" || latest.SessionKey != "dev1:ses_enr" {
+		t.Fatalf("latest enrichment = %+v, want id %d", latest, newID)
+	}
+	if latest.Kind != "guardian_backfill" || latest.Provider != "anthropic" || latest.Model != "ember-2" {
+		t.Fatalf("latest enrichment provenance = %+v", latest)
+	}
+	if latest.ResponseJSON != `{"score":2}` || latest.DecisionJSON != `{"severity":"critical"}` {
+		t.Fatalf("latest enrichment payloads = %+v", latest)
+	}
+	if latest.InputTokens != 20 || latest.OutputTokens != 7 || latest.CostUSD != 0.02 {
+		t.Fatalf("latest enrichment usage = %+v", latest)
+	}
+	if latest.CreatedAt.IsZero() {
+		t.Fatal("latest enrichment CreatedAt is zero")
+	}
+
+	missing, err := st.LatestAlertEnrichment(ctx, "alt_enr_missing")
+	if err != nil {
+		t.Fatalf("LatestAlertEnrichment missing: %v", err)
+	}
+	if missing != nil {
+		t.Fatalf("LatestAlertEnrichment missing = %+v, want nil", missing)
+	}
+
+	list, err := st.ListAlertEnrichments(ctx, "alt_enr_1", 20)
+	if err != nil {
+		t.Fatalf("ListAlertEnrichments: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != newID || list[1].ID != oldID {
+		t.Fatalf("enrichments out of newest-first order: %+v", list)
+	}
+	one, err := st.ListAlertEnrichments(ctx, "alt_enr_1", 1)
+	if err != nil {
+		t.Fatalf("ListAlertEnrichments limit 1: %v", err)
+	}
+	if len(one) != 1 || one[0].ID != newID {
+		t.Fatalf("enrichments limit 1 = %+v, want only the newest", one)
+	}
+	other, err := st.ListAlertEnrichments(ctx, "alt_enr_other", 20)
+	if err != nil {
+		t.Fatalf("ListAlertEnrichments other: %v", err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("other alert enrichments = %+v, want empty", other)
+	}
+
+	// A zero CreatedAt defaults to now.
+	if _, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_enr_zero", SessionKey: "dev1:ses_enr_zero",
+		ResponseJSON: `{"score":3}`, DecisionJSON: `{"severity":"low"}`,
+	}); err != nil {
+		t.Fatalf("RecordAlertEnrichment zero time: %v", err)
+	}
+	zeroLatest, err := st.LatestAlertEnrichment(ctx, "alt_enr_zero")
+	if err != nil || zeroLatest == nil || zeroLatest.CreatedAt.IsZero() {
+		t.Fatalf("LatestAlertEnrichment zero-time record: %+v err=%v", zeroLatest, err)
+	}
+
+	// A placeholder newer than every completed enrichment is ignored by
+	// LatestAlertEnrichment.
+	placeholderID, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_enr_1", SessionKey: "dev1:ses_enr", Kind: "guardian_backfill",
+		ResponseJSON: `{}`, DecisionJSON: `{}`,
+		CreatedAt: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("RecordAlertEnrichment placeholder: %v", err)
+	}
+	latest, err = st.LatestAlertEnrichment(ctx, "alt_enr_1")
+	if err != nil {
+		t.Fatalf("LatestAlertEnrichment with placeholder: %v", err)
+	}
+	if latest == nil || latest.ID != newID {
+		t.Fatalf("latest with placeholder = %+v, want completed id %d", latest, newID)
+	}
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID: "alt_enr_1", SessionKey: "dev1:ses_enr", Agent: "codex",
+		Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		HuntIDsJSON: "[]", DeciderJSON: `{}`, CreatedAt: now.Add(-100 * 24 * time.Hour),
+		UpdatedAt: now.Add(-100 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("UpsertAlert alt_enr_1: %v", err)
+	}
+
+	if _, err := st.PruneOldEvents(ctx, 90*24*time.Hour); err != nil {
+		t.Fatalf("PruneOldEvents: %v", err)
+	}
+	list, err = st.ListAlertEnrichments(ctx, "alt_enr_1", 20)
+	if err != nil {
+		t.Fatalf("ListAlertEnrichments after prune: %v", err)
+	}
+	if len(list) != 3 || list[0].ID != placeholderID || list[1].ID != newID || list[2].ID != oldID {
+		t.Fatalf("enrichments after prune = %+v, want placeholder, new and old enrichments retained", list)
+	}
+	alert, found, err := st.GetAlertByID(ctx, "alt_enr_1")
+	if err != nil || !found || alert.AlertID != "alt_enr_1" {
+		t.Fatalf("alert after prune = %+v found=%v err=%v, want retained alert", alert, found, err)
+	}
+}
+
+func TestBackfillCandidates(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	mkEvent := func(dedupe, sessionKey, sessionID string) normalize.AgentEvent {
+		return normalize.AgentEvent{
+			DedupeKey: dedupe, DeviceID: "dev1", SessionKey: sessionKey,
+			SessionID: sessionID, TS: base, ReceivedAt: base, EventID: dedupe,
+			Agent: "codex", Kind: "file.read", Actor: "assistant", Target: "/tmp/x",
+		}
+	}
+	batch := normalize.Batch{Events: []normalize.AgentEvent{
+		mkEvent("dev1:event:bf1", "dev1:ses_bf1", "ses_bf1"),
+		mkEvent("dev1:event:bf2", "dev1:ses_bf2", "ses_bf2"),
+		mkEvent("dev1:event:bf3", "dev1:ses_bf3", "ses_bf3"),
+		mkEvent("dev1:event:bf4", "dev1:ses_bf4", "ses_bf4"),
+		mkEvent("dev1:event:bf5", "dev1:ses_bf5", "ses_bf5"),
+		mkEvent("dev1:event:bf6", "dev1:ses_bf6", "ses_bf6"),
+		mkEvent("dev1:event:bf7", "tamper:ses_bf7", "ses_bf7"),
+		mkEvent("dev1:event:bf8", "dev1:ses_bf8", "ses_bf8"),
+		mkEvent("dev1:event:bf9", "dev1:ses_bf9", "ses_bf9"),
+		mkEvent("dev1:event:bf10", "dev1:ses_bf10", "ses_bf10"),
+	}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	reasons := map[string]string{
+		"dev1:ses_bf1": "budget_exceeded", "dev1:ses_bf2": "decider_error",
+		"dev1:ses_bf3": "budget_exceeded", "dev1:ses_bf4": "decider_error",
+		"dev1:ses_bf5": "ignored_path", "dev1:ses_bf6": "tamper:drift",
+		"tamper:ses_bf7": "budget_exceeded", "dev1:ses_bf8": "",
+		"dev1:ses_bf9": "budget_exceeded", "dev1:ses_bf10": "decider_error",
+	}
+	for sessionKey, reason := range reasons {
+		if err := st.UpdateSessionScoring(ctx, sessionKey, "", "", "", reason); err != nil {
+			t.Fatalf("UpdateSessionScoring %s reason %q: %v", sessionKey, reason, err)
+		}
+	}
+
+	mkAlert := func(alertID, sessionKey string, created, updated time.Time) store.AlertRecord {
+		return store.AlertRecord{
+			AlertID: alertID, SessionKey: sessionKey, Agent: "codex",
+			Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+			HuntIDsJSON: "[]", DeciderJSON: `{"scored":true}`,
+			CreatedAt: created, UpdatedAt: updated,
+		}
+	}
+	// Eligible: alt_bf1 (no enrichment), alt_bf2 (enrichment before
+	// updated_at), alt_bf9 (placeholder only), alt_bf10 (other-kind
+	// enrichment). Excluded: alt_bf3 (enrichment at updated_at), alt_bf4
+	// (enrichment after updated_at), alt_bf5 (ignored_path), alt_bf6
+	// (tamper unscored_reason), alt_bf7 (tamper session_key), alt_bf8
+	// (unconfigured, empty reason). Created_at order deliberately differs
+	// from updated_at order so only updated_at ordering passes.
+	for _, a := range []store.AlertRecord{
+		mkAlert("alt_bf1", "dev1:ses_bf1", base.Add(5*time.Hour), base),
+		mkAlert("alt_bf2", "dev1:ses_bf2", base, base.Add(2*time.Hour)),
+		mkAlert("alt_bf3", "dev1:ses_bf3", base.Add(4*time.Hour), base.Add(4*time.Hour)),
+		mkAlert("alt_bf4", "dev1:ses_bf4", base.Add(5*time.Hour), base.Add(5*time.Hour)),
+		mkAlert("alt_bf5", "dev1:ses_bf5", base.Add(6*time.Hour), base.Add(6*time.Hour)),
+		mkAlert("alt_bf6", "dev1:ses_bf6", base.Add(7*time.Hour), base.Add(7*time.Hour)),
+		mkAlert("alt_bf7", "tamper:ses_bf7", base.Add(8*time.Hour), base.Add(8*time.Hour)),
+		mkAlert("alt_bf8", "dev1:ses_bf8", base.Add(9*time.Hour), base.Add(9*time.Hour)),
+		mkAlert("alt_bf9", "dev1:ses_bf9", base.Add(time.Hour), base.Add(3*time.Hour)),
+		mkAlert("alt_bf10", "dev1:ses_bf10", base.Add(2*time.Hour), base.Add(10*time.Hour)),
+	} {
+		if err := st.UpsertAlert(ctx, a); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", a.AlertID, err)
+		}
+	}
+	enrichments := []store.AlertEnrichment{
+		{AlertID: "alt_bf2", SessionKey: "dev1:ses_bf2", Kind: "guardian_backfill",
+			ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"low"}`, CreatedAt: base.Add(time.Hour)},
+		{AlertID: "alt_bf3", SessionKey: "dev1:ses_bf3", Kind: "guardian_backfill",
+			ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"low"}`, CreatedAt: base.Add(4 * time.Hour)},
+		{AlertID: "alt_bf4", SessionKey: "dev1:ses_bf4", Kind: "guardian_backfill",
+			ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"low"}`, CreatedAt: base.Add(6 * time.Hour)},
+		{AlertID: "alt_bf9", SessionKey: "dev1:ses_bf9", Kind: "guardian_backfill",
+			ResponseJSON: `{}`, DecisionJSON: `{}`, CreatedAt: base.Add(4 * time.Hour)},
+		{AlertID: "alt_bf10", SessionKey: "dev1:ses_bf10", Kind: "other_kind",
+			ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"low"}`, CreatedAt: base.Add(11 * time.Hour)},
+	}
+	for _, e := range enrichments {
+		if _, err := st.RecordAlertEnrichment(ctx, e); err != nil {
+			t.Fatalf("RecordAlertEnrichment %s: %v", e.AlertID, err)
+		}
+	}
+
+	wantIDs := []string{"alt_bf1", "alt_bf2", "alt_bf9", "alt_bf10"}
+	assertIDs := func(label string, got []store.AlertRecord, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s = %+v, want ids %v oldest updated_at first", label, got, want)
+		}
+		for i, id := range want {
+			if got[i].AlertID != id {
+				t.Fatalf("%s = %+v, want ids %v oldest updated_at first", label, got, want)
+			}
+		}
+	}
+	candidates, err := st.BackfillCandidates(ctx, 50)
+	if err != nil {
+		t.Fatalf("BackfillCandidates: %v", err)
+	}
+	assertIDs("candidates", candidates, wantIDs)
+
+	defaulted, err := st.BackfillCandidates(ctx, 0)
+	if err != nil {
+		t.Fatalf("BackfillCandidates default limit: %v", err)
+	}
+	assertIDs("candidates default limit", defaulted, wantIDs)
+
+	limited, err := st.BackfillCandidates(ctx, 2)
+	if err != nil {
+		t.Fatalf("BackfillCandidates limit 2: %v", err)
+	}
+	assertIDs("candidates limit 2", limited, wantIDs[:2])
+
+	limited, err = st.BackfillCandidates(ctx, 1)
+	if err != nil {
+		t.Fatalf("BackfillCandidates limit 1: %v", err)
+	}
+	assertIDs("candidates limit 1", limited, wantIDs[:1])
+}
+
+func TestClaimCompleteReleaseAlertEnrichment(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	mkAlert := func(alertID, sessionKey string, updated time.Time) {
+		t.Helper()
+		if err := st.UpsertAlert(ctx, store.AlertRecord{
+			AlertID: alertID, SessionKey: sessionKey, Agent: "codex",
+			Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+			HuntIDsJSON: "[]", DeciderJSON: `{}`, CreatedAt: updated, UpdatedAt: updated,
+		}); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", alertID, err)
+		}
+	}
+	mkAlert("alt_claim1", "dev1:ses_claim1", now.Add(-time.Hour))
+
+	if id, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim_missing", "dev1:ses_claim1"); err == nil || ok || id != 0 {
+		t.Fatalf("claim missing alert = id=%d ok=%v err=%v, want error", id, ok, err)
+	}
+
+	claimID, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim1", "dev1:ses_claim1")
+	if err != nil || !ok || claimID == 0 {
+		t.Fatalf("first claim = id=%d ok=%v err=%v, want claimed id", claimID, ok, err)
+	}
+	if id, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim1", "dev1:ses_claim1"); err != nil || ok || id != 0 {
+		t.Fatalf("second claim while placeholder fresh = id=%d ok=%v err=%v, want (0,false,nil)", id, ok, err)
+	}
+	latest, err := st.LatestAlertEnrichment(ctx, "alt_claim1")
+	if err != nil || latest != nil {
+		t.Fatalf("latest while placeholder fresh = %+v err=%v, want nil", latest, err)
+	}
+
+	if err := st.ReleaseAlertEnrichment(ctx, claimID); err != nil {
+		t.Fatalf("ReleaseAlertEnrichment placeholder: %v", err)
+	}
+	claimID, ok, err = st.ClaimAlertEnrichment(ctx, "alt_claim1", "dev1:ses_claim1")
+	if err != nil || !ok || claimID == 0 {
+		t.Fatalf("claim after release = id=%d ok=%v err=%v, want claimed id", claimID, ok, err)
+	}
+
+	if err := st.CompleteAlertEnrichment(ctx, claimID, store.AlertEnrichment{
+		AlertID: "alt_claim1", Kind: "guardian_backfill",
+		Provider: "anthropic", Model: "ember-1",
+		ResponseJSON: `{"score":9}`, DecisionJSON: `{"severity":"high"}`,
+		InputTokens: 11, OutputTokens: 3, CostUSD: 0.03,
+	}); err != nil {
+		t.Fatalf("CompleteAlertEnrichment: %v", err)
+	}
+	latest, err = st.LatestAlertEnrichment(ctx, "alt_claim1")
+	if err != nil || latest == nil {
+		t.Fatalf("latest after complete = %+v err=%v, want completed enrichment", latest, err)
+	}
+	if latest.ID != claimID || latest.SessionKey != "dev1:ses_claim1" || latest.ResponseJSON != `{"score":9}` ||
+		latest.DecisionJSON != `{"severity":"high"}` || latest.InputTokens != 11 || latest.OutputTokens != 3 || latest.CostUSD != 0.03 {
+		t.Fatalf("completed enrichment = %+v, want completed fields with placeholder session preserved", latest)
+	}
+	if latest.CreatedAt.IsZero() {
+		t.Fatalf("completed enrichment CreatedAt is zero, want placeholder epoch preserved: %+v", latest)
+	}
+	if id, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim1", "dev1:ses_claim1"); err != nil || ok || id != 0 {
+		t.Fatalf("claim after complete = id=%d ok=%v err=%v, want (0,false,nil)", id, ok, err)
+	}
+	if err := st.ReleaseAlertEnrichment(ctx, claimID); err != nil {
+		t.Fatalf("ReleaseAlertEnrichment completed: %v", err)
+	}
+	latest, err = st.LatestAlertEnrichment(ctx, "alt_claim1")
+	if err != nil || latest == nil || latest.ID != claimID {
+		t.Fatalf("latest after releasing completed row = %+v err=%v, want completed row retained", latest, err)
+	}
+
+	// A stale placeholder (aged past 600s) is reclaimable and replaced.
+	mkAlert("alt_claim2", "dev1:ses_claim2", now.Add(-time.Hour))
+	staleID, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_claim2", SessionKey: "dev1:ses_claim2", Kind: "guardian_backfill",
+		ResponseJSON: `{}`, DecisionJSON: `{}`, CreatedAt: now.Add(-601 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("RecordAlertEnrichment stale placeholder: %v", err)
+	}
+	staleClaimID, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim2", "dev1:ses_claim2")
+	if err != nil || !ok || staleClaimID == 0 || staleClaimID == staleID {
+		t.Fatalf("claim with stale placeholder = id=%d ok=%v err=%v, want new claimed id", staleClaimID, ok, err)
+	}
+	list, err := st.ListAlertEnrichments(ctx, "alt_claim2", 20)
+	if err != nil || len(list) != 1 || list[0].ID != staleClaimID {
+		t.Fatalf("enrichments after stale reclaim = %+v err=%v, want only the new placeholder", list, err)
+	}
+
+	// A completed enrichment predating updated_at does not block a claim.
+	mkAlert("alt_claim3", "dev1:ses_claim3", now)
+	if _, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+		AlertID: "alt_claim3", SessionKey: "dev1:ses_claim3", Kind: "guardian_backfill",
+		ResponseJSON: `{"score":1}`, DecisionJSON: `{"severity":"low"}`, CreatedAt: now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("RecordAlertEnrichment before updated_at: %v", err)
+	}
+	if id, ok, err := st.ClaimAlertEnrichment(ctx, "alt_claim3", "dev1:ses_claim3"); err != nil || !ok || id == 0 {
+		t.Fatalf("claim with enrichment before updated_at = id=%d ok=%v err=%v, want claimed id", id, ok, err)
+	}
+}
+
 func TestQuerySessions(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")
@@ -1095,5 +1472,75 @@ func TestGetSessionPromptPreviews(t *testing.T) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("nil keys previews = %v, want empty", empty)
+	}
+}
+
+func TestListIgnorePathFeedbackReturnsAllUniquePathsBeyondLegacyCaps(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	if got, err := st.ListIgnorePathFeedback(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty store: got=%v err=%v, want no paths", got, err)
+	}
+
+	const unique = 120
+	want := make([]string, 0, unique)
+	seeded := 0
+	record := func(disposition, note string) {
+		t.Helper()
+		seeded++
+		fb := store.AlertFeedback{
+			AlertID:     fmt.Sprintf("alert_seed_%d", seeded),
+			Disposition: disposition,
+			Note:        note,
+			Actor:       "owner",
+			CreatedAt:   time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+		}
+		if err := st.RecordAlertFeedback(ctx, fb); err != nil {
+			t.Fatalf("RecordAlertFeedback(%q, %q): %v", disposition, note, err)
+		}
+	}
+
+	// First-seen order is the expected result order.
+	for i := range unique {
+		p := fmt.Sprintf("/vault/ignore-%03d", i)
+		want = append(want, p)
+		record("ignore_path", p)
+	}
+	for i := range unique {
+		record("ignore_path", fmt.Sprintf("/vault/ignore-%03d", i))
+	}
+	for i := range unique {
+		record("ignore_path", fmt.Sprintf("/vault/ignore-%03d", unique-1-i))
+	}
+	for i := range 40 {
+		record("false_positive", fmt.Sprintf("/trap/false-positive-%03d", i))
+		record("confirmed_tp", fmt.Sprintf("/trap/confirmed-%03d", i))
+		record("escalate_l3", fmt.Sprintf("/trap/escalate-%03d", i))
+		record("ignore_path", "")
+	}
+	if seeded != 520 {
+		t.Fatalf("seeded = %d rows, want 520 (above the legacy 200/300 caps)", seeded)
+	}
+	got, err := st.ListIgnorePathFeedback(ctx)
+	if err != nil {
+		t.Fatalf("ListIgnorePathFeedback: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(got) = %d, want %d unique paths; got=%v", len(got), len(want), got)
+	}
+	for i, p := range want {
+		if got[i] != p {
+			t.Fatalf("got[%d] = %q, want %q (first-seen order); got=%v", i, got[i], p, got)
+		}
+	}
+	for _, p := range got {
+		if p == "" || strings.HasPrefix(p, "/trap/") {
+			t.Fatalf("unexpected path %q in %v", p, got)
+		}
 	}
 }

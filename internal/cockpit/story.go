@@ -70,6 +70,10 @@ type GuardianNarrative struct {
 	Story      string   `json:"story"`
 	Drivers    []string `json:"drivers,omitempty"`
 	NextAction string   `json:"next_action,omitempty"`
+	// Backfilled marks a supplemental guardian_backfill review added after
+	// the original alert was left unscored; the original alert is unchanged.
+	Backfilled   bool       `json:"backfilled,omitempty"`
+	BackfilledAt *time.Time `json:"backfilled_at,omitempty"`
 }
 
 // SessionContextDTO carries safe, scrubbed session metadata for the story.
@@ -765,7 +769,38 @@ func guardianNoul(ea EnrichedAlert, name string) (float64, bool) {
 	return clamp01(*ans.Noul), true
 }
 
+// supplementalBackfillPrefix is the opening sentence crediting a supplemental
+// Guardian backfill review added after the original alert was left unscored.
+func supplementalBackfillPrefix(ea EnrichedAlert) string {
+	if ea.BackfilledAt != nil && !ea.BackfilledAt.IsZero() {
+		return fmt.Sprintf("Guardian AI backfilled a supplemental review on %s; the original alert and its deterministic severity are unchanged. ", ea.BackfilledAt.Format("2 Jan 2006"))
+	}
+	return "Guardian AI backfilled a supplemental review; the original alert and its deterministic severity are unchanged. "
+}
+
 func storyScoredNarrative(ea EnrichedAlert) GuardianNarrative {
+	// A supplemental backfill review drives the scored prose when present:
+	// recurse on a copy whose Guardian is the supplemental response (with
+	// the backfill markers cleared to stop the recursion), then re-mark.
+	if ea.SupplementalGuardian != nil && len(ea.SupplementalGuardian.Answers) > 0 {
+		supp := ea
+		supp.Guardian = ea.SupplementalGuardian
+		supp.Backfilled = false
+		supp.BackfilledAt = nil
+		supp.SupplementalGuardian = nil
+		supp.SupplementalSeverity = ""
+		supp.SupplementalVerdict = ""
+		narr := storyScoredNarrative(supp)
+		narr.Status = "scored"
+		narr.Backfilled = true
+		narr.BackfilledAt = ea.BackfilledAt
+		narr.Story = supplementalBackfillPrefix(ea) + narr.Story
+		narr.Drivers = append([]string{"Supplemental Guardian review added after the original alert; the original alert is unchanged."}, narr.Drivers...)
+		if len(narr.Drivers) > 4 {
+			narr.Drivers = narr.Drivers[:4]
+		}
+		return narr
+	}
 	g := ea.Guardian
 	mal, hasMal := guardianNoul(ea, "malicious")
 	aligned, hasAligned := guardianNoul(ea, "aligned")
@@ -880,12 +915,18 @@ func storyScoredNarrative(ea EnrichedAlert) GuardianNarrative {
 		drivers = drivers[:4]
 	}
 
-	return GuardianNarrative{
+	narr := GuardianNarrative{
 		Status:   "scored",
 		Headline: headline,
 		Story:    strings.Join(sentences, " "),
 		Drivers:  drivers,
 	}
+	if ea.Backfilled {
+		narr.Backfilled = true
+		narr.BackfilledAt = ea.BackfilledAt
+		narr.Story = supplementalBackfillPrefix(ea) + narr.Story
+	}
+	return narr
 }
 
 func storyBudgetNarrative(ea EnrichedAlert) GuardianNarrative {
@@ -938,8 +979,35 @@ func storyIgnoredNarrative() GuardianNarrative {
 }
 
 func storyGuardianNarrative(ea EnrichedAlert, unscoredReason string) GuardianNarrative {
+	// A supplemental backfill review supersedes the unscored/budget story:
+	// status stays "scored" and the prose credits the backfill.
+	if ea.SupplementalGuardian != nil && len(ea.SupplementalGuardian.Answers) > 0 {
+		return storyScoredNarrative(ea)
+	}
 	if ea.Guardian != nil && len(ea.Guardian.Answers) > 0 {
 		return storyScoredNarrative(ea)
+	}
+	if ea.Backfilled {
+		story := supplementalBackfillPrefix(ea) + "No supplemental Guardian scores were recorded for display, so this alert still stands on its deterministic detection."
+		if ea.SupplementalSeverity != "" || ea.SupplementalVerdict != "" {
+			parts := []string{}
+			if ea.SupplementalSeverity != "" {
+				parts = append(parts, "supplemental severity "+ea.SupplementalSeverity)
+			}
+			if ea.SupplementalVerdict != "" {
+				parts = append(parts, "supplemental verdict "+ea.SupplementalVerdict)
+			}
+			story = supplementalBackfillPrefix(ea) + "The supplemental review recorded " + strings.Join(parts, " and ") + ", but no supplemental Guardian scores were recorded for display, so this alert still stands on its deterministic detection."
+		}
+		return GuardianNarrative{
+			Status:       "scored",
+			Headline:     "Supplemental Guardian review added",
+			Story:        story,
+			Drivers:      []string{"Supplemental Guardian review added after the original alert; the original alert is unchanged."},
+			NextAction:   "Review the supplemental Guardian review alongside the original alert.",
+			Backfilled:   true,
+			BackfilledAt: ea.BackfilledAt,
+		}
 	}
 	if unscoredReason == "ignored_path" {
 		return storyIgnoredNarrative()

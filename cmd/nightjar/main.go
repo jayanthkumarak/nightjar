@@ -182,6 +182,8 @@ func main() {
 		err = cmdWatch(args)
 	case "scan":
 		err = cmdScan(args)
+	case "backfill":
+		err = cmdBackfill(args)
 	case "gate":
 		err = cmdGate(args)
 	case "audit":
@@ -228,6 +230,7 @@ Usage:
   nightjar update  [flags]               Check or install SHA-256-verified Numbat & Gleaner updates
   nightjar watch   [flags]               Tail ~/.numbat/records.ndjson with liberal all-session Guardian scoring
   nightjar scan    [flags] <path>        Scan a Numbat NDJSON file or directory
+  nightjar backfill [flags]              Supplemental Guardian backfill for unscored alerts (batch dry-run by default; --execute to run live)
   nightjar gate    [flags]               Guardian Mode 1 synchronous pre-read / pre-action hook gate
   nightjar audit   [flags]               Guardian Mode 3 pre-redacted overnight batch audit via Gleaner
   nightjar tune    [flags]               Guardian Mode 4 detector comparison & canary PR replay via Gleaner
@@ -977,6 +980,12 @@ func cmdWatch(args []string) error {
 		return err
 	}
 
+	// The Cockpit server was built before the pipeline (its AlertSink is
+	// one of the pipeline sinks), so wire the pipeline in now that it
+	// exists; cmdUp reaches this same path via cmdWatch.
+	if ckServer != nil {
+		ckServer.SetBackfiller(pipe)
+	}
 	fmt.Printf("nightjar watching %s (db=%s, decider=%v, score_all=%v, tamper_files=%d, triage=%s, auto_update=%s)\n",
 		*filePath, *dbPath, dec != nil, !*flaggedOnly, len(cfgs), *triageMode, parsedUpdMode)
 	err = pipe.Watch(ctx, time.Duration(*pollMS)*time.Millisecond, func(rs engine.RunStats, pollErr error) {
@@ -1141,6 +1150,126 @@ func cmdScan(args []string) error {
 		fmt.Printf("  [%s] %s (%s) — %s\n", strings.ToUpper(a.Severity), a.SessionKey, a.Agent, a.Reason)
 	}
 	return nil
+}
+
+// cmdBackfill runs supplemental Guardian backfills for alerts left unscored
+// (budget_exceeded / decider_error). Batch mode is a dry run by default and
+// needs --execute to call Guardian live; with --alert-id a single alert is
+// backfilled live (the explicit ID is the confirmation). Results print as
+// JSON. The original alert rows are never mutated.
+func cmdBackfill(args []string) error {
+	_, defDB, _ := defaultPaths()
+	userCfg, err := loadDefaultUserConfig()
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("backfill", flag.ContinueOnError)
+	dbPath := fs.String("db", defDB, "SQLite database path")
+	deciderURL := fs.String("decider-url", os.Getenv("NIGHTJAR_DECIDER_URL"), "Guardian /v1/decisions base URL")
+	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
+	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain lenses")
+	ignoreCSV := fs.String("ignore-paths", ignorePathsDefaultFromConfig(userCfg, os.Getenv("NIGHTJAR_IGNORE_PATHS")), "Comma-separated directories never sent to external APIs")
+	alertID := fs.String("alert-id", "", "Backfill one alert by ID (runs live; explicitness is the confirmation)")
+	limit := fs.Int("limit", 10, "Max alerts to backfill in batch mode (1-50)")
+	dryRunFlag := fs.Bool("dry-run", false, "Batch mode: only estimate token cost, do not call Guardian (the batch default)")
+	execute := fs.Bool("execute", false, "Batch mode: run live backfills instead of a dry run")
+	force := fs.Bool("force", false, "Single-alert mode: re-backfill even when a supplemental review already exists")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	alertIDStr := strings.TrimSpace(*alertID)
+	if *execute && *dryRunFlag {
+		return fmt.Errorf("backfill: --dry-run and --execute are mutually exclusive")
+	}
+	if alertIDStr != "" && *dryRunFlag {
+		return fmt.Errorf("backfill: --dry-run cannot be combined with --alert-id (single-alert backfill is live); omit --dry-run or use batch dry-run")
+	}
+	dryRun := *dryRunFlag
+	if alertIDStr == "" && !dryRun {
+		dryRun = !*execute
+	}
+	if alertIDStr == "" {
+		if *limit >= 1 {
+			if *limit > 50 {
+				return fmt.Errorf("backfill: --limit must be between 1 and 50")
+			}
+		} else {
+			return fmt.Errorf("backfill: --limit must be between 1 and 50")
+		}
+		if *force {
+			return fmt.Errorf("backfill: --force requires --alert-id (batch backfill has no force mode)")
+		}
+	}
+
+	st, err := store.OpenSQLite(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ignorePaths := splitCSV(*ignoreCSV)
+	// Merge ignore paths recorded through Cockpit feedback when present.
+	if fps, ferr := st.ListIgnorePathFeedback(ctx); ferr == nil {
+		for _, p := range fps {
+			p = strings.TrimSpace(p)
+			if p == "" || p == "." || p == "/" {
+				continue
+			}
+			seen := false
+			for _, e := range ignorePaths {
+				if e == p {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				ignorePaths = append(ignorePaths, p)
+			}
+		}
+	}
+
+	// Only a live backfill (batch --execute or single-alert mode) needs a
+	// Guardian decider; a batch dry run only lists candidates and estimates
+	// cost, so it must succeed with no key/URL configured.
+	live := alertIDStr != "" || !dryRun
+	var decClient decider.Client
+	if live {
+		apiKey := agentapi.ResolveAPIKey()
+		url := *deciderURL
+		if url == "" && apiKey != "" {
+			url = decider.DefaultBaseURL
+		}
+		dec := buildDeciderClient(st, url, apiKey, *deciderModel, *webGround, 500, 5000, 10.0)
+		if dec == nil {
+			return fmt.Errorf("backfill requires a configured Guardian decider (set PERPLEXITY_API_KEY or --decider-url)")
+		}
+		decClient = dec
+	}
+	pipe, err := engine.New(engine.Config{
+		Store:       st,
+		Decider:     decClient,
+		IgnorePaths: ignorePaths,
+	})
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	if alertIDStr != "" {
+		res, err := pipe.BackfillAlert(ctx, alertIDStr, ignorePaths, *force)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(res)
+	}
+	results, err := pipe.BackfillBatch(ctx, ignorePaths, *limit, dryRun)
+	if err != nil {
+		return err
+	}
+	if results == nil {
+		results = []engine.BackfillResult{}
+	}
+	return enc.Encode(map[string]any{"results": results})
 }
 
 func cmdGate(args []string) error {
@@ -1685,13 +1814,17 @@ func cmdCockpit(args []string) error {
 	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
 	apiKey := agentapi.ResolveAPIKey()
 	var gateCli cockpit.GateEvaluator
+	var decClient decider.Client
 	if apiKey != "" || os.Getenv("NIGHTJAR_DECIDER_URL") != "" {
 		url := os.Getenv("NIGHTJAR_DECIDER_URL")
 		if url == "" {
 			url = decider.DefaultBaseURL
 		}
 		defBudget := decider.DefaultBudgetPolicy()
-		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, defBudget.MaxCallsPerHour, defBudget.MaxCallsPerDay, defBudget.MaxUSDPerDay)
+		if httpDec := buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, defBudget.MaxCallsPerHour, defBudget.MaxCallsPerDay, defBudget.MaxUSDPerDay); httpDec != nil {
+			gateCli = httpDec
+			decClient = httpDec
+		}
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	offline := zdrMode || *triageOffline
@@ -1707,11 +1840,24 @@ func cmdCockpit(args []string) error {
 		Store:    st,
 	})
 
+	// engine.New only requires a Store (a nil Source/Decider is tolerated),
+	// so a backfill-only pipeline is safe to wire here. On error the
+	// Cockpit backfill routes are left unconfigured and answer 503.
+	var backfiller cockpit.BackfillService
+	if pipe, perr := engine.New(engine.Config{
+		Store:       st,
+		Decider:     decClient,
+		IgnorePaths: splitCSV(*ignoreCSV),
+	}); perr == nil {
+		backfiller = pipe
+	}
+
 	ck, err := cockpit.New(cockpit.Config{
 		Store:            st,
 		Gate:             gateCli,
 		AgentAPI:         agentCli,
 		Triage:           tri,
+		Backfiller:       backfiller,
 		Updater:          updMgr,
 		Budget:           decider.DefaultBudgetPolicy(),
 		IgnorePaths:      splitCSV(*ignoreCSV),

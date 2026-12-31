@@ -158,6 +158,24 @@ type InvestigationRecord struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+// AlertEnrichment is a supplemental Guardian backfill scoring for an alert.
+// The original alert row is never mutated; the latest enrichment wins for
+// display as a separately labeled supplemental result.
+type AlertEnrichment struct {
+	ID           int64     `json:"id"`
+	AlertID      string    `json:"alert_id"`
+	SessionKey   string    `json:"session_key"`
+	Kind         string    `json:"kind"` // guardian_backfill
+	Provider     string    `json:"provider"`
+	Model        string    `json:"model"`
+	ResponseJSON string    `json:"response_json"`
+	DecisionJSON string    `json:"decision_json"`
+	InputTokens  int       `json:"input_tokens"`
+	OutputTokens int       `json:"output_tokens"`
+	CostUSD      float64   `json:"cost_usd"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 // GateEvent records one Guardian Mode 1 synchronous pre-read / pre-action check.
 type GateEvent struct {
 	ID            int64     `json:"id"`
@@ -268,7 +286,8 @@ type Store interface {
 	UpdateSessionScoring(ctx context.Context, sessionKey, scoredHash, verdict, severity, unscoredReason string) error
 
 	// PruneOldEvents deletes events older than maxAge and orphaned
-	// signals/sessions left with no events. Alerts are retained.
+	// signals/sessions left with no events. Alerts and their
+	// enrichments are retained.
 	PruneOldEvents(ctx context.Context, maxAge time.Duration) (int64, error)
 
 	GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error)
@@ -288,9 +307,40 @@ type Store interface {
 
 	RecordAlertFeedback(ctx context.Context, fb AlertFeedback) error
 	ListAlertFeedback(ctx context.Context, alertID string, limit int) ([]AlertFeedback, error)
+	// ListIgnorePathFeedback returns every ignore_path feedback path (the
+	// note column, where the path is stored), deduped in first-seen order
+	// with no limit.
+	ListIgnorePathFeedback(ctx context.Context) ([]string, error)
 
 	RecordInvestigation(ctx context.Context, rec InvestigationRecord) (int64, error)
 	ListInvestigations(ctx context.Context, alertID string, limit int) ([]InvestigationRecord, error)
+
+	RecordAlertEnrichment(ctx context.Context, e AlertEnrichment) (int64, error)
+	// ClaimAlertEnrichment atomically claims alertID for supplemental
+	// backfill by inserting a placeholder enrichment (response_json='{}').
+	// It returns (0, false, nil) when a completed guardian_backfill
+	// enrichment at or after the alert's updated_at already exists, or a
+	// fresh placeholder (within 600s) exists. Stale placeholders are
+	// reclaimable. An error is returned when the alert does not exist.
+	ClaimAlertEnrichment(ctx context.Context, alertID, sessionKey string) (int64, bool, error)
+	// CompleteAlertEnrichment overwrites the placeholder row id with the
+	// completed enrichment fields from e. Empty identity fields and a zero
+	// CreatedAt preserve the placeholder's values.
+	CompleteAlertEnrichment(ctx context.Context, id int64, e AlertEnrichment) error
+	// ReleaseAlertEnrichment deletes the placeholder row id so the alert
+	// can be claimed again. Completed rows are never deleted.
+	ReleaseAlertEnrichment(ctx context.Context, id int64) error
+	// LatestAlertEnrichment returns the newest completed guardian_backfill
+	// enrichment for alertID (placeholders ignored), or (nil, nil) when
+	// none exists.
+	LatestAlertEnrichment(ctx context.Context, alertID string) (*AlertEnrichment, error)
+	ListAlertEnrichments(ctx context.Context, alertID string, limit int) ([]AlertEnrichment, error)
+	// BackfillCandidates lists alerts whose session was left unscored with
+	// unscored_reason 'budget_exceeded' or 'decider_error' (never
+	// ignored_path, unconfigured, or tamper-flagged sessions) and that have
+	// no completed guardian_backfill enrichment at or after the alert's
+	// updated_at, oldest updated first.
+	BackfillCandidates(ctx context.Context, limit int) ([]AlertRecord, error)
 
 	RecordGateEvent(ctx context.Context, ev GateEvent) error
 	ListGateEvents(ctx context.Context, limit int) ([]GateEvent, error)

@@ -4,6 +4,7 @@
 package cockpit
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,7 +12,9 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -27,6 +30,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/agents"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/engine"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/purple"
@@ -46,6 +50,14 @@ type GateEvaluator interface {
 	EvaluateGate(ctx context.Context, req decider.GateRequest) decider.GateDecision
 }
 
+// BackfillService runs supplemental Guardian backfills for alerts that were
+// left unscored (engine.Pipeline satisfies it). The original alert row is
+// never mutated by a backfill; results land as guardian_backfill enrichments.
+type BackfillService interface {
+	BackfillAlert(ctx context.Context, alertID string, ignorePaths []string, force bool) (engine.BackfillResult, error)
+	BackfillBatch(ctx context.Context, ignorePaths []string, limit int, dryRun bool) ([]engine.BackfillResult, error)
+}
+
 // DemoScenarioInfo describes an interactive live scenario available during
 // `nightjar demo`.
 type DemoScenarioInfo struct {
@@ -62,6 +74,7 @@ type Config struct {
 	AgentAPI         *agentapi.Client
 	AgentAPIMode     string        // "live" | "demo-emulator" | "unconfigured"
 	Triage           triage.Runner // Optional Muse L2/L3 runner for on-demand Wonder deep case investigations
+	Backfiller       BackfillService
 	Updater          *updater.Manager
 	Budget           decider.BudgetPolicy
 	IgnorePaths      []string
@@ -168,6 +181,58 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.registerRoutes()
 	return s, nil
+}
+
+// SetBackfiller installs (or clears, with nil) the supplemental Guardian
+// backfill service after construction. cmdWatch builds the engine pipeline
+// after the Cockpit server (the pipeline's sink includes the Cockpit
+// AlertSink), so the pipeline is wired in here once it exists.
+func (s *Server) SetBackfiller(b BackfillService) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Backfiller = b
+}
+
+func (s *Server) backfiller() BackfillService {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.Backfiller
+}
+
+// liveIgnorePaths returns the server's current ignore-path list (startup
+// config plus any ignore_path feedback added at runtime in this process)
+// merged with every ignore_path feedback path persisted in the store.
+// Feedback changes are rare and backfill calls are user-triggered, so the
+// store is queried per call with no caching. Store errors are best-effort:
+// the in-memory list alone is returned.
+func (s *Server) liveIgnorePaths(ctx context.Context) []string {
+	s.mu.RLock()
+	out := append([]string(nil), s.ignore...)
+	s.mu.RUnlock()
+	if s.cfg.Store == nil {
+		return out
+	}
+	paths, err := s.cfg.Store.ListIgnorePathFeedback(ctx)
+	if err != nil {
+		return out
+	}
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." || p == "/" {
+			continue
+		}
+		seen := false
+		for _, e := range out {
+			if e == p {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (s *Server) invalidateSessionSurface(sessionKey, sessionTreeID string) {
@@ -347,6 +412,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
 	s.mux.HandleFunc("GET /api/alerts", s.handleAlerts)
 	s.mux.HandleFunc("POST /api/alerts/{id}/feedback", s.handleAlertFeedback)
+	s.mux.HandleFunc("POST /api/alerts/{id}/backfill", s.handleAlertBackfill)
+	s.mux.HandleFunc("POST /api/backfill", s.handleBackfillBatch)
 	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
 	s.mux.HandleFunc("GET /api/alerts/{id}/investigations", s.handleAlertInvestigations)
 	s.mux.HandleFunc("POST /api/alerts/{id}/deep-triage", s.handleAlertDeepTriage)
@@ -673,8 +740,16 @@ type EnrichedAlert struct {
 	TriageStages   []store.TriageStage   `json:"triage_stages"`
 	// SameModelCorrelation is true when the latest completed L2 and L3
 	// stages ran on the same model (any provider wrapper; not independent).
-	SameModelCorrelation bool           `json:"same_model_correlation,omitempty"`
-	Story                *IncidentStory `json:"story,omitempty"`
+	SameModelCorrelation bool `json:"same_model_correlation,omitempty"`
+	// Supplemental guardian_backfill enrichment: displayed separately and
+	// never merged into Guardian/PrimaryTactic/MaliciousProb above, which
+	// always reflect the original alert's own Guardian score.
+	Backfilled           bool              `json:"backfilled"`
+	BackfilledAt         *time.Time        `json:"backfilled_at,omitempty"`
+	SupplementalGuardian *decider.Response `json:"supplemental_guardian,omitempty"`
+	SupplementalSeverity string            `json:"supplemental_severity,omitempty"`
+	SupplementalVerdict  string            `json:"supplemental_verdict,omitempty"`
+	Story                *IncidentStory    `json:"story,omitempty"`
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -900,6 +975,39 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 		ea.ThreatBadges = append(ea.ThreatBadges, "L1/L2 Disagreement")
 	}
 	ea.Title, ea.TitleSource = ResolveAlertTitle(ea)
+	// Supplemental Guardian backfill enrichment (latest completed
+	// guardian_backfill row). Best-effort and display-only: it must not
+	// touch ea.Guardian, PrimaryTactic, MaliciousProb, ThreatBadges, or
+	// Title computed above from the original alert. Loaded before the
+	// story is built so the narrative can credit the supplemental review.
+	if enr, err := s.cfg.Store.LatestAlertEnrichment(ctx, a.AlertID); err == nil && enr != nil &&
+		enr.ResponseJSON != "" && enr.ResponseJSON != "{}" {
+		ea.Backfilled = true
+		if !enr.CreatedAt.IsZero() {
+			t := enr.CreatedAt
+			ea.BackfilledAt = &t
+		}
+		var sr decider.Response
+		if err := json.Unmarshal([]byte(enr.ResponseJSON), &sr); err == nil && len(sr.Answers) > 0 {
+			ea.SupplementalGuardian = &sr
+		}
+		var dec struct {
+			Severity             string `json:"severity"`
+			Verdict              string `json:"verdict"`
+			SupplementalSeverity string `json:"supplemental_severity"`
+			SupplementalVerdict  string `json:"supplemental_verdict"`
+		}
+		if err := json.Unmarshal([]byte(enr.DecisionJSON), &dec); err == nil {
+			ea.SupplementalSeverity = dec.Severity
+			if ea.SupplementalSeverity == "" {
+				ea.SupplementalSeverity = dec.SupplementalSeverity
+			}
+			ea.SupplementalVerdict = dec.Verdict
+			if ea.SupplementalVerdict == "" {
+				ea.SupplementalVerdict = dec.SupplementalVerdict
+			}
+		}
+	}
 	ea.Story = buildIncidentStory(ea, surf)
 	// Best-effort stage history: a lookup failure must not fail the alert list.
 	if a.SessionKey != "" {
@@ -1018,6 +1126,116 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"feedback": fb,
 	})
+}
+
+// decodeStrictJSONBody decodes an optional JSON request body strictly
+// (unknown fields and trailing data are rejected). An empty body leaves v
+// untouched and reports success, so callers can treat every field as
+// optional. On failure it writes a 400 and returns false.
+func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16*1024))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return false
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return true
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return false
+	}
+	return true
+}
+
+// handleAlertBackfill runs one supplemental Guardian backfill for an alert
+// that was left unscored. The original alert row is never mutated.
+func (s *Server) handleAlertBackfill(w http.ResponseWriter, r *http.Request) {
+	alertID := strings.TrimSpace(r.PathValue("id"))
+	if alertID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	var body struct {
+		Force *bool `json:"force"`
+	}
+	if !decodeStrictJSONBody(w, r, &body) {
+		return
+	}
+	bf := s.backfiller()
+	if bf == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "guardian backfill not configured")
+		return
+	}
+	force := body.Force != nil && *body.Force
+	res, err := bf.BackfillAlert(r.Context(), alertID, s.liveIgnorePaths(r.Context()), force)
+	if errors.Is(err, engine.ErrBackfillIgnored) {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleBackfillBatch runs supplemental Guardian backfills for the oldest
+// still-unscored alerts. Dry-run (the default) only estimates cost; a live
+// run requires explicit confirm:true.
+func (s *Server) handleBackfillBatch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DryRun  *bool `json:"dry_run"`
+		Confirm *bool `json:"confirm"`
+		Limit   *int  `json:"limit"`
+		Force   *bool `json:"force"` // accepted for API symmetry; batch force is not supported by the engine
+	}
+	if !decodeStrictJSONBody(w, r, &body) {
+		return
+	}
+	dryRun := true
+	if body.DryRun != nil {
+		dryRun = *body.DryRun
+	}
+	confirm := body.Confirm != nil && *body.Confirm
+	if !dryRun && !confirm {
+		writeJSONError(w, http.StatusBadRequest, "confirm:true is required to run a live backfill batch")
+		return
+	}
+	limit := 10
+	if body.Limit != nil {
+		limit = *body.Limit
+	}
+	if limit >= 1 {
+		if limit > 50 {
+			writeJSONError(w, http.StatusBadRequest, "limit must be between 1 and 50")
+			return
+		}
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "limit must be between 1 and 50")
+		return
+	}
+	bf := s.backfiller()
+	if bf == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "guardian backfill not configured")
+		return
+	}
+	results, err := bf.BackfillBatch(r.Context(), s.liveIgnorePaths(r.Context()), limit, dryRun)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if results == nil {
+		results = []engine.BackfillResult{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
 // RedactedTimelineEvent is one strictly scrubbed event safe for cockpit rendering.
