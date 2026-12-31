@@ -1468,8 +1468,19 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 	if deepKey == "" {
 		deepKey = alertID
 	}
-	release, acquired := s.deepTriageGuard.Acquire(r.Context(), deepKey, time.Now())
+	release, acquired := s.deepTriageGuard.Acquire(r.Context(), deepKey, s.now())
 	if !acquired {
+		if rec.SessionKey != "" {
+			now := s.now()
+			_, _ = s.cfg.Store.RecordTriageStage(r.Context(), store.TriageStage{
+				SessionKey:  rec.SessionKey,
+				Tier:        "L3",
+				Provider:    triage.ProviderName(s.cfg.Triage, "L3"),
+				Status:      store.TriageStageStatusSkippedCooldown,
+				StartedAt:   now,
+				CompletedAt: now,
+			})
+		}
 		writeJSONError(w, http.StatusTooManyRequests, "deep triage cooling down for this session")
 		return
 	}
@@ -1489,9 +1500,9 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "session excluded by operator ignore paths")
 		return
 	}
-	// Packet has no ignore-paths field (defined in triage.go), so deep-triage
-	// drops ignored-path events here: indicators and the staged L3 case
-	// workspace (built from Packet.FullEvents) then never see them.
+	// Packet.IgnorePaths (set below from ign) lets L3 staging re-filter, and
+	// dropping ignored-path events here keeps indicators and the staged L3
+	// case workspace (built from Packet.FullEvents) from ever seeing them.
 	{
 		scrubber := redact.NewScrubber(ign)
 		filtered := make([]normalize.AgentEvent, 0, len(events))
@@ -1544,6 +1555,9 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Scrub operator-ignored paths from the prefetched web brief before it
+	// enters the L3 packet (engine parity): the model must never see them.
+	webIntel = replaceIgnoredPaths(webIntel, ign)
 
 	pkt := triage.Packet{
 		SessionKey:    rec.SessionKey,
@@ -1554,17 +1568,94 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		EvidenceSlice: slice,
 		FullEvents:    events,
 		WebIntel:      webIntel,
+		IgnorePaths:   ign,
 	}
+	recordStage := func(status string, started time.Time, report *triage.Report, runErr error) {
+		if rec.SessionKey == "" {
+			return
+		}
+		stage := store.TriageStage{
+			SessionKey:  rec.SessionKey,
+			Tier:        "L3",
+			Provider:    triage.ProviderName(s.cfg.Triage, "L3"),
+			Status:      status,
+			StartedAt:   started,
+			CompletedAt: s.now(),
+		}
+		if report != nil {
+			stage.Model = report.Model
+			stage.Disposition = report.TriageDisposition
+			stage.Severity = report.Severity
+			stage.Headline = report.Headline
+			stage.Summary = report.Summary
+			conf := report.Confidence
+			stage.Confidence = &conf
+		}
+		if runErr != nil {
+			stage.ErrorClass = triage.ErrorClass(runErr)
+		}
+		_, _ = s.cfg.Store.RecordTriageStage(ctx, stage)
+	}
+	l3Start := s.now()
 	l3, err := s.cfg.Triage.RunL3(ctx, pkt, l2Ptr, "On-demand deep forensic case investigation requested by owner in Cockpit")
 	if err != nil {
+		recordStage(store.TriageStageStatusFailed, l3Start, nil, err)
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	l3 = triage.SanitizeReport(l3)
-	if b, err := json.Marshal(l3); err == nil {
-		rec.TriageL3JSON = string(b)
-		rec.UpdatedAt = s.now()
-		_ = s.cfg.Store.UpsertAlert(ctx, rec)
+	recordStage(store.TriageStageStatusCompleted, l3Start, &l3, nil)
+	// No ReconciledDecision is in scope here: reconstruct the alert's current
+	// one from its stored fields (verdict/severity/floor/reason/disagreement),
+	// retaining the Guardian lens fields freshly derived in base from the
+	// stored DeciderJSON so ReconcileL3's GuardianStronglyBenign and
+	// high-confidence branches match the engine path. ReconcileL3 then keeps
+	// severity at or above the floor exactly as the engine does.
+	reconciled := verdict.ReconciledDecision{
+		Decision:           base,
+		TriageDisagreement: rec.TriageDisagreement,
+		DisagreementReason: rec.DisagreementReason,
+	}
+	if rec.Verdict != "" {
+		reconciled.Verdict = rec.Verdict
+	}
+	if rec.Severity != "" {
+		reconciled.Severity = rec.Severity
+	}
+	// Severity floor is the max of the stored alert floor and the freshly
+	// evaluated base floor (by rank), so ReconcileL3 can never undercut
+	// either source (engine parity).
+	if verdict.SeverityRank(rec.SeverityFloor) > verdict.SeverityRank(base.SeverityFloor) {
+		reconciled.SeverityFloor = rec.SeverityFloor
+	} else {
+		reconciled.SeverityFloor = base.SeverityFloor
+	}
+	if rec.Reason != "" {
+		reconciled.Reason = rec.Reason
+	}
+	reconciled = verdict.ReconcileL3(reconciled, verdict.TriageSummary{
+		Disposition:   l3.TriageDisposition,
+		Severity:      l3.Severity,
+		Summary:       l3.Summary,
+		Confidence:    l3.Confidence,
+		HasConfidence: true,
+	})
+	b, err := json.Marshal(l3)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rec.TriageL3JSON = string(b)
+	rec.Severity = reconciled.Severity
+	rec.Reason = reconciled.Reason
+	rec.TriageDisagreement = reconciled.TriageDisagreement
+	rec.DisagreementReason = reconciled.DisagreementReason
+	rec.UpdatedAt = s.now()
+	if err := s.cfg.Store.UpsertAlert(ctx, rec); err != nil {
+		// The completed stage is already recorded; never claim success
+		// with a stale DB row.
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	s.invalidateSessionSurface(rec.SessionKey, rec.SessionTreeID)
 	fbs, _ := s.cfg.Store.ListAlertFeedback(ctx, alertID, 50)
@@ -1579,6 +1670,65 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		"l3":       l3,
 		"alert":    enriched,
 	})
+}
+
+// replaceIgnoredPaths replaces every occurrence of each raw ignore path and
+// its home-expanded form (case-sensitive, then case-insensitive) with
+// [IGNORED_PATH], mirroring engine.replaceIgnoredPaths so prefetched web
+// intel handed to L3 never leaks operator-ignored paths. Longest variants
+// run first so prefixes do not shadow longer paths.
+func replaceIgnoredPaths(s string, ignores []string) string {
+	if s == "" || len(ignores) == 0 {
+		return s
+	}
+	seen := make(map[string]struct{})
+	var variants []string
+	for _, ig := range ignores {
+		for _, v := range []string{ig, expandIgnorePathVariant(ig)} {
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; !dup {
+				seen[v] = struct{}{}
+				variants = append(variants, v)
+			}
+		}
+	}
+	sort.Slice(variants, func(i, j int) bool { return len(variants[i]) > len(variants[j]) })
+	for _, v := range variants {
+		s = strings.ReplaceAll(s, v, "[IGNORED_PATH]")
+		// Case-insensitive pass: locate v in the lowercased string and
+		// splice the replacement into the original-cased string.
+		lowerV := strings.ToLower(v)
+		for {
+			idx := strings.Index(strings.ToLower(s), lowerV)
+			if idx == -1 {
+				break
+			}
+			s = s[:idx] + "[IGNORED_PATH]" + s[idx+len(v):]
+		}
+	}
+	return s
+}
+
+// expandIgnorePathVariant returns the home-expanded form of an ignore path
+// (tilde, $HOME, and ${HOME} prefixes), or p unchanged when not expandable.
+func expandIgnorePathVariant(p string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	switch {
+	case p == "~" || p == "$HOME" || p == "${HOME}":
+		return home
+	case strings.HasPrefix(p, "~/"):
+		return filepath.Join(home, p[2:])
+	case strings.HasPrefix(p, "$HOME/"):
+		return filepath.Join(home, p[len("$HOME/"):])
+	case strings.HasPrefix(p, "${HOME}/"):
+		return filepath.Join(home, p[len("${HOME}/"):])
+	}
+	return p
 }
 
 func (s *Server) handleInvestigate(w http.ResponseWriter, r *http.Request) {

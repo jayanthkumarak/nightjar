@@ -98,6 +98,8 @@ nightjar cockpit [flags]
 | `--addr` | `127.0.0.1:7744` | Loopback bind address |
 | `--repo` | `.` | Repository root |
 | `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Comma-separated IgnorePaths |
+| `--triage` | `auto` | Triage runner: `muse`, `omp`, `perplexity-agent`/`agent-api`, `openai-compat`, `auto`, or `off` |
+| `--triage-offline` | `$NIGHTJAR_TRIAGE_OFFLINE` | Force openai-compat triage loopback-only/offline (also forced by `NIGHTJAR_ZDR`) |
 | `--no-open` | `false` | Do not open browser automatically |
 | `--auto-update` | `$NIGHTJAR_AUTO_UPDATE`, else `check` | Toolchain auto-update policy: `check`, `auto`, or `off` |
 | `--update-interval` | `24h` | Background Numbat+Gleaner update check interval |
@@ -236,7 +238,8 @@ nightjar watch [flags]
 | `--decider-model` | `guardian-1-decider` | Guardian model ID |
 | `--web-grounding` | `false` | Enable live `mode=web_grounding` on supply-chain / novel-domain Guardian lenses |
 | `--flagged-only` | `false` | Only call Guardian when local hunts/Numbat rules fire. Default `false` = liberal all-session scoring (`ScoreAllSessions = !flaggedOnly`) |
-| `--triage` | `muse` | Triage runner: `muse`, `omp`, `perplexity-agent`/`agent-api`, `off`, or `auto` in code paths that pass `auto` |
+| `--triage` | `auto` | Triage runner per tier: `auto` (muse if installed, else Agent API if configured, else off), `muse`, `omp`, `perplexity-agent`/`agent-api`, `openai-compat`, or `off` |
+| `--triage-offline` | `$NIGHTJAR_TRIAGE_OFFLINE` | Force openai-compat triage loopback-only/offline (also forced by `NIGHTJAR_ZDR`) |
 | `--l2-model` | `muse-ember-1.1` | L2 triage model ID |
 | `--l3-model` | `muse-wonder-1.0` | L3 escalation model ID |
 | `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Comma-separated directories never sent to external APIs |
@@ -261,6 +264,10 @@ JSONL + macOS notify (+ Cockpit SSE when enabled); sets a per-session
 triage cooldown of `2m`; periodically rebuilds nil API clients (engine
 throttles to once/60s) so a key added after startup is picked up without a
 restart; a fatal Cockpit startup error cancels the run and exits non-zero.
+`NIGHTJAR_ZDR` (or `--triage-offline` / `NIGHTJAR_TRIAGE_OFFLINE`) forces
+openai-compat triage offline — loopback allowed, remote rejected — but
+does not enforce retention on external CLI providers `muse`/`omp` (their
+own subprocesses).
 
 ```bash
 nightjar watch
@@ -286,6 +293,7 @@ The positional path is required (error: `usage: nightjar scan [flags]
 | `--web-grounding` | `false` | Enable live `mode=web_grounding` on supply-chain lenses |
 | `--score-all` | `true` | Score all sessions liberally with Guardian when a Decider is configured |
 | `--triage` | `off` | Triage during scan: `off`, `muse`, `omp`, or `perplexity-agent` |
+| `--triage-offline` | `$NIGHTJAR_TRIAGE_OFFLINE` | Force openai-compat triage loopback-only/offline (also forced by `NIGHTJAR_ZDR`) |
 | `--l2-model` | `muse-ember-1.1` | L2 triage model ID (e.g. `muse-spark-1.3`) |
 | `--l3-model` | `muse-wonder-1.0` | L3 escalation model ID |
 | `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Comma-separated directories never sent to external APIs |
@@ -528,7 +536,8 @@ trimming, except where noted.
 | `NIGHTJAR_DECIDER_URL` | `watch`, `scan`, `gate`, `demo`, `cockpit`; default value of `--decider-url` | Guardian base URL override (e.g. `http://127.0.0.1:8080` for local Decider for Mac). When set, a Decider client is built even without an API key. Unset + key set → `https://api.perplexity.ai`. |
 | `NIGHTJAR_AGENT_API_URL` | `buildAgentAPIClient` (`cmd/nightjar/main.go`) | Agent API base URL override passed to `agentapi.Config.BaseURL`. Unset → client default `https://api.perplexity.ai`. |
 | `NIGHTJAR_IGNORE_PATHS` | Default for `--ignore-paths` in `watch`, `scan`, `audit`, `cockpit` | Comma-separated directories never sent to external APIs / excluded before export. |
-| `NIGHTJAR_ZDR` | `watch`, `scan`, `cockpit`, `investigate`, `audit`, `tune` | Enables the default ZDR behavior; audit and tune refuse their Gleaner runs when enabled. |
+| `NIGHTJAR_ZDR` | `watch`, `scan`, `cockpit`, `investigate`, `audit`, `tune` | When `1`/`true`, enables ZDR mode: forces openai-compat triage offline in `watch`/`scan`/`cockpit` (loopback allowed, remote rejected), and audit/tune refuse their Gleaner runs. ZDR does **not** enforce retention on external CLI providers `muse`/`omp` (their own subprocesses). |
+| `NIGHTJAR_TRIAGE_OFFLINE` | Default for `--triage-offline` in `watch`, `scan`, `cockpit` | When `1`/`true`, forces openai-compat triage offline (loopback only), like `NIGHTJAR_ZDR` for triage; does not affect `muse`/`omp` retention. |
 | `NIGHTJAR_AUTO_UPDATE` | `defaultAutoUpdateMode()` (default for `--auto-update` in `watch`/`cockpit`) | Trimmed value used as the default mode when non-empty; otherwise `check`. Parsed/validated by `updater.ParseMode`. |
 | `SSL_CERT_FILE` | `agentapi` and `decider` HTTP transports | Custom CA bundle path honored on macOS (trimmed; used when non-empty). |
 | `GITHUB_TOKEN` | `updater.doGitHubGET`/`downloadBytes` path | When set (trimmed, non-empty) and the URL is **not** loopback, sent as a GitHub `Authorization` header for API/release requests. Never sent to loopback test URLs. |

@@ -400,7 +400,7 @@ func TestVersionCommand(t *testing.T) {
 // tiers off (overriding the muse default) the tiered builder yields no
 // runner at all, without constructing (or running) any muse binary.
 func TestBuildTieredTriageRunnerBothTiersOff(t *testing.T) {
-	runner, err := buildTieredTriageRunner("muse", "off", "off", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{})
+	runner, err := buildTieredTriageRunner("muse", "off", "off", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{}, false)
 	if err != nil {
 		t.Fatalf("buildTieredTriageRunner: %v", err)
 	}
@@ -412,7 +412,7 @@ func TestBuildTieredTriageRunnerBothTiersOff(t *testing.T) {
 // A perplexity-agent tier with no configured Agent API client resolves to
 // a nil tier; with the other tier off the overall runner is nil.
 func TestBuildTieredTriageRunnerPerplexityAgentWithoutClientIsNil(t *testing.T) {
-	runner, err := buildTieredTriageRunner("muse", "off", "perplexity-agent", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{})
+	runner, err := buildTieredTriageRunner("muse", "off", "perplexity-agent", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{}, false)
 	if err != nil {
 		t.Fatalf("buildTieredTriageRunner: %v", err)
 	}
@@ -427,11 +427,108 @@ func TestBuildTieredTriageRunnerOpenAICompatBadConfigErrors(t *testing.T) {
 	runner, err := buildTieredTriageRunner("off", "openai-compat", "off", "l2-model", "l3-model", nil, triage.OpenAICompatConfig{
 		BaseURL: "http://example.com",
 		ModelL2: "compat-model",
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("buildTieredTriageRunner with http non-loopback openai-compat BaseURL: expected error, got nil")
 	}
 	if runner != nil {
 		t.Fatalf("runner = %T, want nil on openai-compat build error", runner)
+	}
+}
+
+// With triage=auto, no muse binary on PATH, and no Agent API client, the
+// builder yields no runner at all. Construction only: no runner is run.
+func TestBuildTieredTriageRunnerAutoWithoutMuseOrAgentAPIIsNil(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	runner, err := buildTieredTriageRunner("auto", "", "", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{}, false)
+	if err != nil {
+		t.Fatalf("buildTieredTriageRunner(auto): %v", err)
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil when auto resolves to no muse and no Agent API client", runner)
+	}
+}
+
+// Under offline (ZDR or --triage-offline) the openai-compat builder
+// forces Offline, so construction rejects a non-loopback endpoint;
+// without offline the same https endpoint constructs.
+// resolveTriageHTTPConfig likewise maps offline onto Offline.
+func TestBuildTieredTriageRunnerOpenAICompatOfflineForcesOffline(t *testing.T) {
+	if got := resolveTriageHTTPConfig("https://example.com", "", "l2-model", "l3-model", true); !got.Offline {
+		t.Fatal("resolveTriageHTTPConfig with offline=true: Offline = false, want true")
+	}
+	if got := resolveTriageHTTPConfig("https://example.com", "", "l2-model", "l3-model", false); got.Offline {
+		t.Fatal("resolveTriageHTTPConfig with offline=false: Offline = true, want false")
+	}
+
+	cfg := triage.OpenAICompatConfig{
+		BaseURL: "https://example.com",
+		ModelL2: "compat-model",
+		ModelL3: "compat-model",
+	}
+	runner, err := buildTieredTriageRunner("openai-compat", "", "", "l2-model", "l3-model", nil, cfg, true)
+	if err == nil {
+		t.Fatal("buildTieredTriageRunner with offline=true and non-loopback https BaseURL: expected construction error, got nil")
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil on openai-compat offline build error", runner)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "offline") || !strings.Contains(msg, "loopback") {
+		t.Fatalf("offline construction error = %q, want offline/loopback substring", msg)
+	}
+
+	runner, err = buildTieredTriageRunner("openai-compat", "", "", "l2-model", "l3-model", nil, cfg, false)
+	if err != nil {
+		t.Fatalf("buildTieredTriageRunner without offline: %v", err)
+	}
+	if runner == nil {
+		t.Fatal("runner = nil, want openai-compat runner without offline")
+	}
+}
+
+// "auto" (the watch --triage default) must not by itself expect the
+// Agent API: only the explicit perplexity-agent / agent-api modes do.
+func TestWatchDefaultTriageAutoDoesNotExpectAgentAPI(t *testing.T) {
+	if triageModeExpectsAgentAPI("auto") {
+		t.Fatal(`triageModeExpectsAgentAPI("auto") = true, want false`)
+	}
+	if !triageModeExpectsAgentAPI("perplexity-agent") {
+		t.Fatal(`triageModeExpectsAgentAPI("perplexity-agent") = false, want true`)
+	}
+	if !triageModeExpectsAgentAPI("agent-api") {
+		t.Fatal(`triageModeExpectsAgentAPI("agent-api") = false, want true`)
+	}
+	if triageModeExpectsAgentAPI("muse") {
+		t.Fatal(`triageModeExpectsAgentAPI("muse") = true, want false`)
+	}
+}
+
+// Offline/ZDR blocks a remote openai-compat endpoint but allows a
+// loopback one. Construction only: no runner is run.
+func TestZDRBlocksRemoteOpenAICompatAllowsLoopback(t *testing.T) {
+	remote := triage.OpenAICompatConfig{
+		BaseURL: "https://api.openai.com/v1",
+		ModelL2: "compat-model",
+		ModelL3: "compat-model",
+	}
+	runner, err := buildTieredTriageRunner("openai-compat", "", "", "l2-model", "l3-model", nil, remote, true)
+	if err == nil {
+		t.Fatal("buildTieredTriageRunner with offline=true and https://api.openai.com/v1 BaseURL: expected construction error, got nil")
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil on remote openai-compat offline build error", runner)
+	}
+
+	loopback := triage.OpenAICompatConfig{
+		BaseURL: "http://127.0.0.1:11434/v1",
+		ModelL2: "compat-model",
+		ModelL3: "compat-model",
+	}
+	runner, err = buildTieredTriageRunner("openai-compat", "", "", "l2-model", "l3-model", nil, loopback, true)
+	if err != nil {
+		t.Fatalf("buildTieredTriageRunner with offline=true and loopback BaseURL: %v", err)
+	}
+	if runner == nil {
+		t.Fatal("runner = nil, want openai-compat runner for loopback endpoint")
 	}
 }

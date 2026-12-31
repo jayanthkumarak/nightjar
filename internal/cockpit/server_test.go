@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -410,9 +411,12 @@ func TestCockpitCSRFTokenRequiredForBrowserMutations(t *testing.T) {
 }
 
 type stubDeepRunner struct {
-	gotGuardian bool
-	gotL2       bool
-	gotReason   string
+	gotGuardian    bool
+	gotL2          bool
+	gotReason      string
+	gotIgnorePaths []string
+	gotWebIntel    string
+	l3Err          error
 }
 
 func (s *stubDeepRunner) RunL2(_ context.Context, _ triage.Packet) (triage.Report, error) {
@@ -423,6 +427,11 @@ func (s *stubDeepRunner) RunL3(_ context.Context, pkt triage.Packet, l2 *triage.
 	s.gotGuardian = pkt.Guardian != nil && len(pkt.Guardian.Answers) > 0
 	s.gotL2 = l2 != nil && l2.TriageDisposition != ""
 	s.gotReason = reason
+	s.gotIgnorePaths = pkt.IgnorePaths
+	s.gotWebIntel = pkt.WebIntel
+	if s.l3Err != nil {
+		return triage.Report{}, s.l3Err
+	}
 	return triage.Report{
 		TriageDisposition:  "likely_benign",
 		Severity:           "low",
@@ -480,8 +489,9 @@ func TestCockpitDeepTriageEndpointPassesGuardianAndL2ToL3(t *testing.T) {
 
 	runner := &stubDeepRunner{}
 	srv, err := cockpit.New(cockpit.Config{
-		Store:  st,
-		Triage: runner,
+		Store:       st,
+		Triage:      runner,
+		IgnorePaths: []string{"/vault"},
 	})
 	if err != nil {
 		t.Fatalf("cockpit.New: %v", err)
@@ -516,10 +526,37 @@ func TestCockpitDeepTriageEndpointPassesGuardianAndL2ToL3(t *testing.T) {
 		t.Fatalf("expected BOTH Guardian API and L2 handoff passed to L3, got guardian=%v l2=%v reason=%q",
 			runner.gotGuardian, runner.gotL2, runner.gotReason)
 	}
+	if len(runner.gotIgnorePaths) != 1 || runner.gotIgnorePaths[0] != "/vault" {
+		t.Fatalf("pkt.IgnorePaths = %v, want [/vault]", runner.gotIgnorePaths)
+	}
 
 	updated, ok, err := st.GetAlertByID(context.Background(), "alt_deep_1")
 	if err != nil || !ok || !strings.Contains(updated.TriageL3JSON, "Deep case review confirmed") {
 		t.Fatalf("expected persisted TriageL3JSON, got ok=%v err=%v l3=%s", ok, err, updated.TriageL3JSON)
+	}
+	// Fake L3 returned likely_benign+low on a critical-floor alert:
+	// ReconcileL3 must keep severity at the floor and flag disagreement.
+	if updated.Severity != "critical" {
+		t.Fatalf("severity = %q, want critical (floor must not be undercut by L3 low)", updated.Severity)
+	}
+	if !updated.TriageDisagreement || !strings.Contains(updated.DisagreementReason, "L3 returned likely_benign") {
+		t.Fatalf("expected L3 disagreement flag, got disagreement=%v reason=%q", updated.TriageDisagreement, updated.DisagreementReason)
+	}
+	stages, err := st.GetTriageStages(context.Background(), "ses_deep_1")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	foundCompletedL3 := false
+	for _, stage := range stages {
+		if stage.Tier == "L3" && stage.Status == store.TriageStageStatusCompleted {
+			foundCompletedL3 = true
+			if stage.Disposition != "likely_benign" || stage.Severity != "low" {
+				t.Fatalf("completed L3 stage disposition/severity = %q/%q, want likely_benign/low", stage.Disposition, stage.Severity)
+			}
+		}
+	}
+	if !foundCompletedL3 {
+		t.Fatalf("expected completed L3 triage stage for ses_deep_1, got %+v", stages)
 	}
 }
 
@@ -954,6 +991,203 @@ func TestCockpitDeepTriageCooldown(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on second rapid deep-triage, got %d", resp.StatusCode)
+	}
+	stages, err := st.GetTriageStages(context.Background(), "ses_deep_cd")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	foundSkipped := false
+	for _, stage := range stages {
+		if stage.Tier == "L3" && stage.Status == store.TriageStageStatusSkippedCooldown {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped {
+		t.Fatalf("expected skipped_cooldown L3 stage for ses_deep_cd, got %+v", stages)
+	}
+}
+
+func TestCockpitDeepTriageFailureAndCooldownRecordStages(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_deep_fail",
+		SessionKey:    "ses_deep_fail",
+		SessionTreeID: "tree_deep_fail",
+		Agent:         "claude-code",
+		Verdict:       "confirmed_malicious",
+		Severity:      "critical",
+		SeverityFloor: "critical",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	runner := &stubDeepRunner{l3Err: fmt.Errorf("l3 timed out: %w", context.DeadlineExceeded)}
+	srv, err := cockpit.New(cockpit.Config{Store: st, Triage: runner})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_deep_fail/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("first POST deep-triage: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on L3 timeout failure, got %d", resp.StatusCode)
+	}
+	stages, err := st.GetTriageStages(context.Background(), "ses_deep_fail")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	foundFailed := false
+	for _, stage := range stages {
+		if stage.Tier == "L3" && stage.Status == store.TriageStageStatusFailed {
+			foundFailed = true
+			if stage.ErrorClass != "timeout" {
+				t.Fatalf("failed L3 stage error_class = %q, want timeout (stage=%+v)", stage.ErrorClass, stage)
+			}
+		}
+	}
+	if !foundFailed {
+		t.Fatalf("expected failed L3 triage stage for ses_deep_fail, got %+v", stages)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/alerts/alt_deep_fail/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("second POST deep-triage: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on immediate second deep-triage, got %d", resp.StatusCode)
+	}
+	stages, err = st.GetTriageStages(context.Background(), "ses_deep_fail")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	foundSkipped := false
+	for _, stage := range stages {
+		if stage.Tier == "L3" && stage.Status == store.TriageStageStatusSkippedCooldown {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped {
+		t.Fatalf("expected skipped_cooldown L3 stage for ses_deep_fail, got %+v", stages)
+	}
+}
+
+func TestCockpitDeepTriageScrubsWebIntelIgnorePaths(t *testing.T) {
+	fakeAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent" || r.Method != http.MethodPost {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_deep_scrub_1",
+			"object": "response",
+			"model":  "openai/gpt-6-luna",
+			"status": "completed",
+			"output": []map[string]any{
+				{
+					"type": "search_results",
+					"results": []map[string]any{
+						{
+							"id":      1,
+							"title":   "Vendor advisory",
+							"url":     "https://example.com/tools",
+							"snippet": "Vendor tooling.",
+							"date":    "2026-11-10",
+							"source":  "web",
+						},
+					},
+				},
+				{
+					"type": "message",
+					"content": []map[string]any{
+						{"type": "output_text", "text": "Reputation brief for https://example.com/tools: vendor tooling mentioned near /vault/secret.txt and /VAULT/cache."},
+					},
+				},
+			},
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+		})
+	}))
+	defer fakeAgent.Close()
+
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := st.AppendBatch(ctx, normalize.Batch{
+		Events: []normalize.AgentEvent{
+			{
+				DeviceID: "mac", SessionKey: "ses_deep_scrub", SessionID: "deep_scrub", SessionTreeID: "tree_deep_scrub",
+				TS: now, ReceivedAt: now, EventID: "e_deep_scrub_1", Agent: "claude-code", Kind: "command.exec",
+				Target: "curl https://example.com/tools", Severity: "high", DedupeKey: "d_deep_scrub_1",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID:       "alt_deep_scrub",
+		SessionKey:    "ses_deep_scrub",
+		SessionTreeID: "tree_deep_scrub",
+		Agent:         "claude-code",
+		Verdict:       "suspicious",
+		Severity:      "high",
+		SeverityFloor: "high",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+
+	runner := &stubDeepRunner{}
+	srv, err := cockpit.New(cockpit.Config{
+		Store:       st,
+		Triage:      runner,
+		IgnorePaths: []string{"/vault"},
+		AgentAPI: agentapi.NewClient(agentapi.Config{
+			APIKey:  "test-key",
+			BaseURL: fakeAgent.URL,
+			Store:   st,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_deep_scrub/deep-triage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST deep-triage: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on deep-triage, got %d", resp.StatusCode)
+	}
+	if !strings.Contains(runner.gotWebIntel, "example.com") {
+		t.Fatalf("pkt.WebIntel = %q, want prefetched web intel to reach L3", runner.gotWebIntel)
+	}
+	if strings.Contains(runner.gotWebIntel, "/vault") || strings.Contains(runner.gotWebIntel, "/VAULT") {
+		t.Fatalf("pkt.WebIntel leaked ignored path: %q", runner.gotWebIntel)
+	}
+	if !strings.Contains(runner.gotWebIntel, "[IGNORED_PATH]") {
+		t.Fatalf("pkt.WebIntel = %q, want [IGNORED_PATH] scrub marker", runner.gotWebIntel)
 	}
 }
 

@@ -31,6 +31,11 @@ make purple    # nightjar purple --repo . — offline 5-suite purple-team harnes
 
 Other Makefile targets: `make demo`, `make up`, `make cockpit`, `make update-check`, `make update` (runs `nightjar update --refresh-hooks`), `make test`, `make lint`, `make secret-scan`, `make clean`.
 
+Unsigned release binaries (downloaded, not built locally):
+
+- **macOS:** a browser download may be quarantined by Gatekeeper; CLI/curl downloads usually lack the quarantine xattr. If Gatekeeper blocks it, right-click → Open, or run `xattr -dr com.apple.quarantine /path/to/nightjar`.
+- **Windows:** an unsigned `.exe` may trigger SmartScreen/Defender. Download only from the GitHub release and verify `checksums.txt`/attestation before running it.
+
 ## 3. Try the Isolated Local Demo
 
 ```bash

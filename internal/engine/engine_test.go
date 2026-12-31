@@ -347,31 +347,31 @@ func TestEvaluateSessionRecordsSkippedCooldownStage(t *testing.T) {
 
 func TestProviderNameAndErrorClassHelpers(t *testing.T) {
 	tiered := triage.NewTieredRunner(&triage.MuseRunner{}, &triage.AgentAPIRunner{})
-	if got := providerName(tiered, "L2"); got != "muse" {
-		t.Fatalf("providerName(tiered, L2) = %q, want muse", got)
+	if got := triage.ProviderName(tiered, "L2"); got != "muse" {
+		t.Fatalf("triage.ProviderName(tiered, L2) = %q, want muse", got)
 	}
-	if got := providerName(tiered, "L3"); got != "perplexity-agent" {
-		t.Fatalf("providerName(tiered, L3) = %q, want perplexity-agent", got)
+	if got := triage.ProviderName(tiered, "L3"); got != "perplexity-agent" {
+		t.Fatalf("triage.ProviderName(tiered, L3) = %q, want perplexity-agent", got)
 	}
-	if got := providerName(&triage.OMPRunner{}, "L2"); got != "omp" {
-		t.Fatalf("providerName(omp) = %q, want omp", got)
+	if got := triage.ProviderName(&triage.OMPRunner{}, "L2"); got != "omp" {
+		t.Fatalf("triage.ProviderName(omp) = %q, want omp", got)
 	}
-	if got := providerName(&triage.OpenAICompatRunner{}, "L3"); got != "openai-compat" {
-		t.Fatalf("providerName(openai) = %q, want openai-compat", got)
+	if got := triage.ProviderName(&triage.OpenAICompatRunner{}, "L3"); got != "openai-compat" {
+		t.Fatalf("triage.ProviderName(openai) = %q, want openai-compat", got)
 	}
-	if got := providerName(&fakeTriageRunner{}, "L2"); got != "unknown" {
-		t.Fatalf("providerName(fake) = %q, want unknown", got)
+	if got := triage.ProviderName(&fakeTriageRunner{}, "L2"); got != "unknown" {
+		t.Fatalf("triage.ProviderName(fake) = %q, want unknown", got)
 	}
-	if got := providerName(nil, "L2"); got != "unknown" {
-		t.Fatalf("providerName(nil) = %q, want unknown", got)
+	if got := triage.ProviderName(nil, "L2"); got != "unknown" {
+		t.Fatalf("triage.ProviderName(nil) = %q, want unknown", got)
 	}
-	if got := errorClass(fmt.Errorf("down: %w", triage.ErrTriageUnavailable)); got != "unavailable" {
-		t.Fatalf("errorClass(unavailable) = %q", got)
+	if got := triage.ErrorClass(fmt.Errorf("down: %w", triage.ErrTriageUnavailable)); got != "unavailable" {
+		t.Fatalf("triage.ErrorClass(unavailable) = %q", got)
 	}
-	if got := errorClass(fmt.Errorf("slow: %w", context.DeadlineExceeded)); got != "timeout" {
-		t.Fatalf("errorClass(timeout) = %q", got)
+	if got := triage.ErrorClass(fmt.Errorf("slow: %w", context.DeadlineExceeded)); got != "timeout" {
+		t.Fatalf("triage.ErrorClass(timeout) = %q", got)
 	}
-	if got := errorClass(errors.New("boom")); got != "error" {
-		t.Fatalf("errorClass(other) = %q, want error", got)
+	if got := triage.ErrorClass(errors.New("boom")); got != "error" {
+		t.Fatalf("triage.ErrorClass(other) = %q, want error", got)
 	}
 }

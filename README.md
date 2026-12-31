@@ -70,7 +70,7 @@ Prints a compact status line plus the Cockpit URL for OMP, Muse, Claude Code, Co
 ## Key capabilities
 
 - **12 built-in agent profiles:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents — with automatic config discovery (`nightjar agents`) and four custom Numbat CEL rules in [`policy/rules/`](policy/rules/).
-- **Privacy controls:** Secret-pattern and base64 inspection, `IgnorePaths`, and ZDR-aware processing. The local database may contain sensitive source fields; redaction is not exhaustive.
+- **Privacy controls:** Secret-pattern and base64 inspection, `IgnorePaths`, and ZDR-aware processing (ZDR/`--triage-offline` forces openai-compat triage loopback-only; it does not enforce retention on the `muse`/`omp` subprocesses). The local database may contain sensitive source fields; redaction is not exhaustive.
 - **4-mode Guardian + web-grounded Agent API:** Fast L1 scoring at `$0.02 / 1M` input tokens (`guardian-1-decider`) paired with live citation-backed CVE/IOC investigation (`nightjar investigate` and inline Cockpit drawer via `POST /v1/agent`).
 - **Hardened triage & process controls:** Non-overridable severity floors, 128-bit nonce framing, strict JSON schema + URL stripping, Muse runner caps (`2` concurrent / `200` per day), and an exclusive single-instance `flock` (`~/.nightjar/nightjar.lock`).
 - **Toolchain updater:** Numbat release archives are checksum-verified; Gleaner is built with Cargo from a pinned commit. Each tool uses its supported smoke-test interface. Hook refresh is optional.
@@ -86,7 +86,7 @@ All 17 subcommands (`./bin/nightjar <command>`):
 | **Run** | `demo` | Isolated end-to-end sandbox demo with built-in emulators and live Cockpit |
 | **Run** | `up` | Live local protection: Numbat watcher, tamper guard, triage, and Cockpit |
 | **Run** | `cockpit` | Serve the loopback Cockpit UI and JSON/SSE API over an existing SQLite DB |
-| **Run** | `watch` | Tail `~/.numbat/records.ndjson` with liberal all-session Guardian scoring |
+| **Run** | `watch` | Tail `~/.numbat/records.ndjson` with liberal all-session Guardian scoring; `--triage` defaults to `auto`, `--triage-offline` forces openai-compat loopback-only |
 | **Run** | `scan` | One-shot scan of a Numbat NDJSON file or directory |
 | **Inspect** | `doctor` | Audit Numbat, custom YAML rules, API key / Keychain, local Decider, tools, and 12 agents |
 | **Inspect** | `show` | Print a ~20-token posture brief + Cockpit URL for AI agents and Tern |

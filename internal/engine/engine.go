@@ -303,42 +303,6 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 	}
 }
 
-func providerName(runner triage.Runner, tier string) string {
-	if runner == nil {
-		return "unknown"
-	}
-	switch runner.(type) {
-	case *triage.MuseRunner:
-		return "muse"
-	case *triage.OMPRunner:
-		return "omp"
-	case *triage.AgentAPIRunner:
-		return "perplexity-agent"
-	case *triage.OpenAICompatRunner:
-		return "openai-compat"
-	}
-	if tiered, ok := runner.(interface {
-		Tiers() (triage.Runner, triage.Runner)
-	}); ok {
-		l2, l3 := tiered.Tiers()
-		if strings.EqualFold(tier, "L3") {
-			return providerName(l3, tier)
-		}
-		return providerName(l2, tier)
-	}
-	return "unknown"
-}
-
-func errorClass(err error) string {
-	if errors.Is(err, triage.ErrTriageUnavailable) {
-		return "unavailable"
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "timeout"
-	}
-	return "error"
-}
-
 // EvaluateSession executes the full local threat-hunt -> redact -> Guardian L1
 // -> verdict floor -> Muse L2/L3 triage -> AlertSink chain for sessionKey.
 func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (SessionOutcome, error) {
@@ -479,7 +443,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 			stage := store.TriageStage{
 				SessionKey:  sessionKey,
 				Tier:        tier,
-				Provider:    providerName(p.cfg.Triage, tier),
+				Provider:    triage.ProviderName(p.cfg.Triage, tier),
 				Status:      status,
 				StartedAt:   started,
 				CompletedAt: completed,
@@ -494,7 +458,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				stage.Confidence = &conf
 			}
 			if runErr != nil {
-				stage.ErrorClass = errorClass(runErr)
+				stage.ErrorClass = triage.ErrorClass(runErr)
 			}
 			// Best-effort: alert emission must not fail on stage
 			// bookkeeping; the scoring update below surfaces real

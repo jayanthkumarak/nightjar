@@ -32,14 +32,28 @@ const (
 // runner. APIKey is sent only as an Authorization: Bearer header and is
 // never logged or included in errors.
 type OpenAICompatConfig struct {
-	BaseURL      string
-	APIKey       string
-	ModelL2      string
-	ModelL3      string
-	Timeout      time.Duration
-	AllowPrivate bool
-	Offline      bool
-	Client       *http.Client
+	BaseURL string
+	APIKey  string
+	ModelL2 string
+	ModelL3 string
+	Timeout time.Duration
+	// MaxConcurrentExecs bounds simultaneous HTTP execs from one runner;
+	// it is the total slot count shared by L2 and L3. Zero means
+	// DefaultMaxConcurrentExecs (2). When the cap is >= 2, L2 may hold at
+	// most cap-1 slots so at least one slot always remains available for
+	// an L3 escalation; when the cap is 1, L2 may use the only slot.
+	MaxConcurrentExecs int
+	// MaxExecsPerDay bounds HTTP execs started per local calendar day
+	// (resets at local midnight). The count is charged only after a
+	// successful (2xx) HTTP response, so failed requests never consume
+	// quota. When an ExecCounterStore is set via SetExecStore the count
+	// is persisted, shared with MuseRunner, and survives runner
+	// recreation; otherwise it is not persisted. Zero means
+	// DefaultMaxExecsPerDay (200).
+	MaxExecsPerDay int
+	AllowPrivate   bool
+	Offline        bool
+	Client         *http.Client
 }
 
 // L2Model returns the effective L2 model: ModelL2, falling back to ModelL3.
@@ -71,6 +85,8 @@ type OpenAICompatRunner struct {
 
 	mu        sync.Mutex
 	execStore ExecCounterStore
+	inFlight  int // in-flight execs across L2+L3 (total)
+	activeL2  int // in-flight L2 execs (subset of inFlight)
 }
 
 // SetExecStore installs the persistent daily-exec counter (nil clears it),
@@ -94,32 +110,90 @@ func (r *OpenAICompatRunner) execStoreSnapshot() ExecCounterStore {
 	return r.execStore
 }
 
-// checkDailyExecCap fails fast with ErrTriageUnavailable when the shared
-// daily exec count (seeded from the store's getter, as in MuseRunner's
-// acquireExec) has reached the effective cap for this packet. A missing
-// getter or a store error is non-fatal: the call proceeds, mirroring
-// acquireExec.
-func (r *OpenAICompatRunner) checkDailyExecCap(tier string, pkt Packet) error {
-	store := r.execStoreSnapshot()
-	if store == nil {
-		return nil
+// execCaps returns the effective concurrency and daily caps: zero config
+// fields mean the package defaults (the constructor also normalizes zero
+// to the defaults and rejects negatives; the defensive defaulting here
+// covers zero-value runners).
+func (r *OpenAICompatRunner) execCaps() (maxConcurrent, maxPerDay int) {
+	maxConcurrent = DefaultMaxConcurrentExecs
+	maxPerDay = DefaultMaxExecsPerDay
+	if r != nil {
+		if r.cfg.MaxConcurrentExecs > 0 {
+			maxConcurrent = r.cfg.MaxConcurrentExecs
+		}
+		if r.cfg.MaxExecsPerDay > 0 {
+			maxPerDay = r.cfg.MaxExecsPerDay
+		}
 	}
-	getter, ok := store.(execCounterGetter)
-	if !ok {
-		return nil
+	return maxConcurrent, maxPerDay
+}
+
+// acquireExec non-blockingly takes a concurrency slot for tier ("L2" or
+// "L3") if the stored daily charged count plus in-flight execs is below
+// the daily cap, mirroring MuseRunner.acquireExec. The daily cap is NOT
+// charged here; it is charged by chargeExec only after a successful HTTP
+// response, so failed requests never consume quota. Counting in-flight
+// execs against the cap prevents concurrent calls from overshooting the
+// daily limit before any of them charges. A missing store/getter or a
+// store error is non-fatal (stored counts as 0). Excess calls fail fast
+// with ErrTriageUnavailable (no queueing). The returned release func
+// must be called when the exec finishes; it releases the slot exactly
+// once on every exit path.
+//
+// Admission matrix (cap = MaxConcurrentExecs): L3 admits iff
+// inFlight is below cap. L2 admits iff inFlight is below cap AND
+// activeL2 is below l2Limit, where l2Limit is cap-1 when cap is at
+// least 2 (reserving one slot for L3; in pure L2 traffic inFlight
+// equals activeL2, so L2 admits only while inFlight is below cap-1)
+// and 1 when cap is 1 (L2 may use the only slot).
+func (r *OpenAICompatRunner) acquireExec(tier string, pkt Packet) (func(), error) {
+	if r == nil {
+		return nil, ErrTriageUnavailable
 	}
-	day := time.Now().Format("2006-01-02")
-	n, err := getter.GetTriageExecs(day)
-	if err != nil {
-		return nil
-	}
+	maxConcurrent, maxPerDay := r.execCaps()
 	critical := isCriticalFloor(pkt)
-	limit := dailyCapLimit(DefaultMaxExecsPerDay, critical)
-	if n >= limit {
-		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d cap=%d limit=%d critical=%v", tier, day, n, DefaultMaxExecsPerDay, limit, critical)
-		return fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
+	isL3 := strings.EqualFold(tier, "L3")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	day := time.Now().Format("2006-01-02")
+	stored := 0
+	if r.execStore != nil {
+		if getter, ok := r.execStore.(execCounterGetter); ok {
+			if n, err := getter.GetTriageExecs(day); err == nil {
+				stored = n
+			}
+		}
 	}
-	return nil
+	limit := dailyCapLimit(maxPerDay, critical)
+	if stored+r.inFlight >= limit {
+		reason := fmt.Sprintf("reason=cap tier=%s day=%s execs_today=%d in_flight=%d cap=%d limit=%d critical=%v", tier, day, stored, r.inFlight, maxPerDay, limit, critical)
+		return nil, fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
+	}
+	l2Limit := maxConcurrent - 1
+	if l2Limit == 0 {
+		l2Limit = 1
+	}
+	if r.inFlight >= maxConcurrent || (!isL3 && r.activeL2 >= l2Limit) {
+		reason := fmt.Sprintf("reason=slot tier=%s in_flight=%d active_l2=%d cap=%d", tier, r.inFlight, r.activeL2, maxConcurrent)
+		return nil, fmt.Errorf("%w: %s", ErrTriageUnavailable, reason)
+	}
+	r.inFlight++
+	if !isL3 {
+		r.activeL2++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.inFlight > 0 {
+				r.inFlight--
+			}
+			if !isL3 && r.activeL2 > 0 {
+				r.activeL2--
+			}
+		})
+	}, nil
 }
 
 // chargeExec charges one HTTP exec against the shared daily cap. Best
@@ -138,6 +212,18 @@ func (r *OpenAICompatRunner) chargeExec() {
 // allowed only for exact loopback hosts; all other endpoints must use
 // https. When Offline is set the BaseURL must be loopback.
 func NewOpenAICompatRunner(cfg OpenAICompatConfig) (*OpenAICompatRunner, error) {
+	if 0 > cfg.MaxConcurrentExecs {
+		return nil, fmt.Errorf("openai-compat triage: MaxConcurrentExecs must not be negative")
+	}
+	if 0 > cfg.MaxExecsPerDay {
+		return nil, fmt.Errorf("openai-compat triage: MaxExecsPerDay must not be negative")
+	}
+	if cfg.MaxConcurrentExecs == 0 {
+		cfg.MaxConcurrentExecs = DefaultMaxConcurrentExecs
+	}
+	if cfg.MaxExecsPerDay == 0 {
+		cfg.MaxExecsPerDay = DefaultMaxExecsPerDay
+	}
 	rawBase := strings.TrimSpace(cfg.BaseURL)
 	if rawBase == "" {
 		return nil, fmt.Errorf("openai-compat triage: BaseURL is required")
@@ -362,9 +448,11 @@ func (r *OpenAICompatRunner) RunL2(ctx context.Context, pkt Packet) (Report, err
 	if model == "" {
 		return Report{}, fmt.Errorf("%w: no L2 model configured", ErrTriageUnavailable)
 	}
-	if err := r.checkDailyExecCap("L2", pkt); err != nil {
+	release, err := r.acquireExec("L2", pkt)
+	if err != nil {
 		return Report{}, err
 	}
+	defer release()
 	prompt, _, err := BuildPrompt(pkt, "L2", nil, "")
 	if err != nil {
 		return Report{}, err
@@ -380,9 +468,11 @@ func (r *OpenAICompatRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, 
 	if model == "" {
 		return Report{}, fmt.Errorf("%w: no L3 model configured", ErrTriageUnavailable)
 	}
-	if err := r.checkDailyExecCap("L3", pkt); err != nil {
+	release, err := r.acquireExec("L3", pkt)
+	if err != nil {
 		return Report{}, err
 	}
+	defer release()
 
 	tmpDir, err := os.MkdirTemp("", "nightjar-case-*")
 	if err != nil {

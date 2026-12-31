@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -192,6 +193,49 @@ func (r *tieredRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagr
 		return Report{}, ErrTriageUnavailable
 	}
 	return r.l3.RunL3(ctx, pkt, l2, disagreementReason)
+}
+
+// ProviderName returns the canonical provider label for a runner:
+// "muse", "omp", "perplexity-agent", "openai-compat", or "unknown".
+// Tiered runners recurse into the runner for the requested tier ("L3"
+// selects the L3 runner; anything else selects the L2 runner).
+func ProviderName(r Runner, tier string) string {
+	if r == nil {
+		return "unknown"
+	}
+	switch r.(type) {
+	case *MuseRunner:
+		return "muse"
+	case *OMPRunner:
+		return "omp"
+	case *AgentAPIRunner:
+		return "perplexity-agent"
+	case *OpenAICompatRunner:
+		return "openai-compat"
+	}
+	if tiered, ok := r.(interface {
+		Tiers() (Runner, Runner)
+	}); ok {
+		l2, l3 := tiered.Tiers()
+		if strings.EqualFold(tier, "L3") {
+			return ProviderName(l3, tier)
+		}
+		return ProviderName(l2, tier)
+	}
+	return "unknown"
+}
+
+// ErrorClass maps a triage run error to its stage error_class label:
+// "unavailable" for ErrTriageUnavailable, "timeout" for a (possibly
+// wrapped) context.DeadlineExceeded, and "error" otherwise.
+func ErrorClass(err error) string {
+	if errors.Is(err, ErrTriageUnavailable) {
+		return "unavailable"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "error"
 }
 
 func newNonce() (string, error) {

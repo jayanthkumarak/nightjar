@@ -115,10 +115,11 @@ type ExecCounterStore interface {
 	IncrTriageExecs(day string) (int, error)
 }
 
-// execCounterGetter is an optional ExecCounterStore extension used to seed
-// the in-memory count for a day before any charge in this runner. Stores
-// implementing only IncrTriageExecs are seeded by adopting the count
-// returned by their first IncrTriageExecs of the day.
+// execCounterGetter is an optional ExecCounterStore extension used to
+// refresh the in-memory count from the store on every acquireExec, so
+// charges made by another runner/process sharing the store are seen
+// immediately. Stores implementing only IncrTriageExecs are seeded by
+// adopting the count returned by their first IncrTriageExecs of the day.
 type execCounterGetter interface {
 	GetTriageExecs(day string) (int, error)
 }
@@ -198,9 +199,12 @@ func (m *MuseRunner) acquireExec(tier string, critical bool) (func(), error) {
 		m.execsToday = 0
 		m.execStoreSeededDay = ""
 	}
-	// Seed the last known count from the store on first use per day so a
-	// recreated runner still enforces a persisted count.
-	if m.execStore != nil && m.execStoreSeededDay != day {
+	// Refresh the count from the store on every acquire (cheap 1-row PK
+	// lookup) so charges made by another runner/process sharing the same
+	// store are reflected immediately instead of trusting the count cached
+	// on first use for the day. On getter error (or for a store without a
+	// getter) keep the cached count, which chargeExec keeps updated.
+	if m.execStore != nil {
 		if g, ok := m.execStore.(execCounterGetter); ok {
 			if n, err := g.GetTriageExecs(day); err == nil {
 				m.execsToday = n

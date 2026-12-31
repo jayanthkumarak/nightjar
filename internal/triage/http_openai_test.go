@@ -234,6 +234,14 @@ func TestOpenAICompatConstructorRejects(t *testing.T) {
 			name: "offline non-loopback",
 			cfg:  OpenAICompatConfig{BaseURL: "https://example.com", ModelL2: "m", Offline: true},
 		},
+		{
+			name: "negative MaxConcurrentExecs",
+			cfg:  OpenAICompatConfig{BaseURL: "https://example.com", ModelL2: "m", MaxConcurrentExecs: -1},
+		},
+		{
+			name: "negative MaxExecsPerDay",
+			cfg:  OpenAICompatConfig{BaseURL: "https://example.com", ModelL2: "m", MaxExecsPerDay: -1},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -424,5 +432,170 @@ func TestOpenAICompatRunnerExecCapReachedBlocksRunL3(t *testing.T) {
 	}
 	if hits := capture.hitCount(); hits != 0 {
 		t.Fatalf("server hits = %d, want 0 (cap must block before HTTP)", hits)
+	}
+}
+
+func TestOpenAICompatConcurrencyAndInFlightCap(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	concurrent := 0
+	maxConcurrentSeen := 0
+	released := false
+	results := make([]error, 0, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		concurrent++
+		if concurrent > maxConcurrentSeen {
+			maxConcurrentSeen = concurrent
+		}
+		mu.Unlock()
+		for {
+			mu.Lock()
+			done := released
+			mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		mu.Lock()
+		concurrent--
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": openAITestReportContent()}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	store := newFakeOpenAIExecStore()
+	runner, err := NewOpenAICompatRunner(OpenAICompatConfig{
+		BaseURL:            srv.URL,
+		ModelL2:            "compat-l2",
+		ModelL3:            "compat-l3",
+		MaxConcurrentExecs: 2,
+		MaxExecsPerDay:     2,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatRunner: %v", err)
+	}
+	runner.SetExecStore(store)
+
+	for i := 0; i != 4; i++ {
+		go func() {
+			_, runErr := runner.RunL2(context.Background(), openAITestPacket())
+			mu.Lock()
+			results = append(results, runErr)
+			mu.Unlock()
+		}()
+	}
+
+	waitFor := func(what string, cond func() bool) {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			mu.Lock()
+			ok := cond()
+			mu.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitFor("first HTTP exec to reach the server", func() bool { return hits == 1 })
+	// With MaxConcurrentExecs=2 the L2 reservation admits only one L2 at a
+	// time (pure-L2 traffic: inFlight equals activeL2, so admission needs
+	// inFlight below cap-1, i.e. 1), so the other three calls must fail
+	// fast with ErrTriageUnavailable while the first exec is blocked.
+	waitFor("three concurrent RunL2 calls to fail fast", func() bool { return len(results) == 3 })
+	mu.Lock()
+	gotHits, gotMax := hits, maxConcurrentSeen
+	early := append([]error(nil), results...)
+	mu.Unlock()
+	if gotHits != 1 {
+		t.Fatalf("server hits while first exec blocked = %d, want 1", gotHits)
+	}
+	if gotMax != 1 {
+		t.Fatalf("max concurrent HTTP execs = %d, want 1 (L2 reservation at cap 2)", gotMax)
+	}
+	for _, rerr := range early {
+		if !errors.Is(rerr, ErrTriageUnavailable) {
+			t.Fatalf("concurrent RunL2 err = %v, want ErrTriageUnavailable", rerr)
+		}
+	}
+
+	mu.Lock()
+	released = true
+	mu.Unlock()
+	waitFor("admitted RunL2 to finish", func() bool { return len(results) == 4 })
+	mu.Lock()
+	finalHits, finalMax := hits, maxConcurrentSeen
+	finalResults := append([]error(nil), results...)
+	mu.Unlock()
+	if finalHits > 2 {
+		t.Fatalf("total HTTP hits = %d, want at most 2 (daily cap)", finalHits)
+	}
+	if finalMax != 1 {
+		t.Fatalf("max concurrent HTTP execs = %d, want 1", finalMax)
+	}
+	succeeded, unavailable := 0, 0
+	for _, rerr := range finalResults {
+		switch {
+		case rerr == nil:
+			succeeded++
+		case errors.Is(rerr, ErrTriageUnavailable):
+			unavailable++
+		default:
+			t.Fatalf("RunL2 err = %v, want nil or ErrTriageUnavailable", rerr)
+		}
+	}
+	if succeeded != 1 || unavailable != 3 {
+		t.Fatalf("RunL2 outcomes = %d succeeded / %d unavailable, want 1 / 3", succeeded, unavailable)
+	}
+	if got := store.count(openAITestToday()); got != 1 {
+		t.Fatalf("exec count = %d, want 1 (only the admitted exec charged)", got)
+	}
+}
+
+func TestOpenAICompatSharedCapWithMuse(t *testing.T) {
+	capture := &openAITestCapture{}
+	srv := httptest.NewServer(capture.handler())
+	defer srv.Close()
+
+	store := newFakeOpenAIExecStore()
+	runner, err := NewOpenAICompatRunner(OpenAICompatConfig{
+		BaseURL:            srv.URL,
+		ModelL2:            "compat-l2",
+		ModelL3:            "compat-l3",
+		MaxConcurrentExecs: 2,
+		MaxExecsPerDay:     2,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatRunner: %v", err)
+	}
+	runner.SetExecStore(store)
+	for i := 0; i != 2; i++ {
+		if _, err := runner.RunL2(context.Background(), openAITestPacket()); err != nil {
+			t.Fatalf("HTTP RunL2 %d: %v", i, err)
+		}
+	}
+	if got := store.count(openAITestToday()); got != 2 {
+		t.Fatalf("exec count after HTTP runs = %d, want 2", got)
+	}
+
+	museRunner := NewMuseRunner(MuseConfig{MaxConcurrentExecs: 2, MaxExecsPerDay: 2})
+	museRunner.SetExecStore(store)
+	release, err := museRunner.acquireExec("L2", false)
+	if !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("Muse acquireExec at shared cap err = %v, want ErrTriageUnavailable", err)
+	}
+	if release != nil {
+		t.Fatal("Muse acquireExec at shared cap returned a release func, want nil")
 	}
 }

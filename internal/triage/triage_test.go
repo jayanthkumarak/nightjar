@@ -549,3 +549,33 @@ func TestTieredRunnerDelegatesPerTierAndMissingTierUnavailable(t *testing.T) {
 		t.Fatalf("Tiers() = (%T, %T), want (fake, nil)", l2Tier, l3Tier)
 	}
 }
+
+func TestMuseAcquireExecRefreshesExternalStoreCount(t *testing.T) {
+	// Shared same-package fake store implementing the getter extension.
+	store := newFakeOpenAIExecStore()
+	day := openAITestToday()
+	const capPerDay = 2
+	runner := NewMuseRunner(MuseConfig{MaxExecsPerDay: capPerDay, MaxConcurrentExecs: 2})
+	runner.SetExecStore(store)
+
+	// First acquire seeds the runner's cached count from the store (0).
+	release, err := runner.acquireExec("L2", false)
+	if err != nil {
+		t.Fatalf("first acquireExec: %v", err)
+	}
+	release()
+
+	// Another runner/process sharing the store charges it to the cap
+	// externally, after this runner cached its seed.
+	store.seed(day, capPerDay)
+
+	// The next acquire must refresh from the store on every call and fail
+	// fast instead of trusting the stale cached count.
+	if _, err := runner.acquireExec("L2", false); !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("acquireExec after external seed to cap err = %v, want ErrTriageUnavailable", err)
+	}
+	// Critical packets may use the full cap, but not exceed it.
+	if _, err := runner.acquireExec("L2", true); !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("critical acquireExec at cap err = %v, want ErrTriageUnavailable", err)
+	}
+}

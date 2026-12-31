@@ -389,8 +389,11 @@ func TestUpsertAlertDisagreementReasonPreservedAndReplaced(t *testing.T) {
 		t.Fatalf("empty upsert cleared disagreement reason: %+v", got)
 	}
 
-	// Upsert with a new reason: replaced.
+	// Upsert with a new reason: replaced. Carries triage JSON so the
+	// disagreement fields update; a non-triage upsert without triage
+	// JSONs (v2 above) preserves the stored flag and reason instead.
 	v3 := v2
+	v3.TriageL3JSON = `{"tier":"L3"}`
 	v3.DisagreementReason = "L3 escalated: confirmed TP"
 	v3.UpdatedAt = now.Add(2 * time.Minute)
 	if err := st.UpsertAlert(ctx, v3); err != nil {
@@ -406,6 +409,144 @@ func TestUpsertAlertDisagreementReasonPreservedAndReplaced(t *testing.T) {
 	list, err := st.ListAlerts(ctx, 10)
 	if err != nil || len(list) != 1 || list[0].DisagreementReason != "L3 escalated: confirmed TP" {
 		t.Fatalf("ListAlerts disagreement reason: list=%+v err=%v", list, err)
+	}
+}
+
+func TestUpsertAlertClearsDisagreementReasonWhenFlagCleared(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	v1 := store.AlertRecord{
+		AlertID: "alert-dr-clear", SessionKey: "dev1:ses_disagree_clear", SessionTreeID: "tree1",
+		Agent: "codex", Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		Reason: "v1", HuntIDsJSON: "[]", DeciderJSON: "{}", TriageDisagreement: true,
+		DisagreementReason: "L2 said benign",
+		CreatedAt:          now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, v1); err != nil {
+		t.Fatalf("UpsertAlert v1: %v", err)
+	}
+
+	// Benign-consensus upsert clears the flag with an empty reason: the
+	// stale reason must be cleared too, not preserved beside flag=false.
+	// It carries triage JSON so the disagreement fields update; a
+	// non-triage re-eval without triage JSONs would preserve them.
+	v2 := v1
+	v2.TriageL2JSON = `{"tier":"L2","triage_disposition":"likely_benign"}`
+	v2.TriageDisagreement = false
+	v2.DisagreementReason = ""
+	v2.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertAlert(ctx, v2); err != nil {
+		t.Fatalf("UpsertAlert v2: %v", err)
+	}
+	got, ok, err := st.GetAlertBySession(ctx, "dev1:ses_disagree_clear")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession after clear: ok=%v err=%v", ok, err)
+	}
+	if got.TriageDisagreement {
+		t.Fatalf("expected disagreement flag cleared: %+v", got)
+	}
+	if got.DisagreementReason != "" {
+		t.Fatalf("disagreement reason not cleared with flag: %+v", got)
+	}
+
+	// A fresh disagreement (flag=1) with a reason stores that reason ...
+	v3 := v2
+	v3.TriageDisagreement = true
+	v3.DisagreementReason = "L3 escalated: confirmed TP"
+	v3.UpdatedAt = now.Add(2 * time.Minute)
+	if err := st.UpsertAlert(ctx, v3); err != nil {
+		t.Fatalf("UpsertAlert v3: %v", err)
+	}
+	got, ok, err = st.GetAlertBySession(ctx, "dev1:ses_disagree_clear")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession after re-disagreement: ok=%v err=%v", ok, err)
+	}
+	if !got.TriageDisagreement || got.DisagreementReason != "L3 escalated: confirmed TP" {
+		t.Fatalf("disagreement reason not stored on re-disagreement: %+v", got)
+	}
+
+	// ... and a flag=1 non-triage upsert (no triage JSONs) with an empty
+	// reason preserves it.
+	v4 := v3
+	v4.TriageL2JSON = ""
+	v4.TriageL3JSON = ""
+	v4.DisagreementReason = ""
+	v4.UpdatedAt = now.Add(3 * time.Minute)
+	if err := st.UpsertAlert(ctx, v4); err != nil {
+		t.Fatalf("UpsertAlert v4: %v", err)
+	}
+	got, ok, err = st.GetAlertBySession(ctx, "dev1:ses_disagree_clear")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession after empty-reason upsert: ok=%v err=%v", ok, err)
+	}
+	if !got.TriageDisagreement || got.DisagreementReason != "L3 escalated: confirmed TP" {
+		t.Fatalf("empty reason with flag=1 should preserve old reason: %+v", got)
+	}
+}
+
+func TestUpsertAlertDisagreementPreservedOnNonTriageReevalAndClearedOnL3(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	v1 := store.AlertRecord{
+		AlertID: "alert-dr-reeval", SessionKey: "dev1:ses_disagree_reeval", SessionTreeID: "tree1",
+		Agent: "codex", Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		Reason: "v1", HuntIDsJSON: "[]", DeciderJSON: "{}",
+		TriageL2JSON:       `{"tier":"L2"}`,
+		TriageDisagreement: true, DisagreementReason: "L2 said benign",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, v1); err != nil {
+		t.Fatalf("UpsertAlert v1: %v", err)
+	}
+
+	// Non-triage re-eval: no triage JSONs and a cleared flag must not
+	// overwrite the disagreement recorded by the earlier L2 triage.
+	v2 := v1
+	v2.TriageL2JSON = ""
+	v2.TriageL3JSON = ""
+	v2.TriageDisagreement = false
+	v2.DisagreementReason = ""
+	v2.Reason = "v2 re-eval"
+	v2.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertAlert(ctx, v2); err != nil {
+		t.Fatalf("UpsertAlert v2: %v", err)
+	}
+	got, ok, err := st.GetAlertBySession(ctx, "dev1:ses_disagree_reeval")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession after re-eval: ok=%v err=%v", ok, err)
+	}
+	if !got.TriageDisagreement || got.DisagreementReason != "L2 said benign" {
+		t.Fatalf("non-triage re-eval overwrote disagreement: %+v", got)
+	}
+
+	// L3 triage with no disagreement clears both the flag and the reason.
+	v3 := v2
+	v3.TriageL3JSON = `{"tier":"L3"}`
+	v3.TriageDisagreement = false
+	v3.DisagreementReason = ""
+	v3.Reason = "v3 L3"
+	v3.UpdatedAt = now.Add(2 * time.Minute)
+	if err := st.UpsertAlert(ctx, v3); err != nil {
+		t.Fatalf("UpsertAlert v3: %v", err)
+	}
+	got, ok, err = st.GetAlertBySession(ctx, "dev1:ses_disagree_reeval")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession after L3: ok=%v err=%v", ok, err)
+	}
+	if got.TriageDisagreement || got.DisagreementReason != "" {
+		t.Fatalf("L3 upsert did not clear disagreement: %+v", got)
 	}
 }
 

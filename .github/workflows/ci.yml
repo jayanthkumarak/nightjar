@@ -92,6 +92,115 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Scoped tests on Windows (lock/fileid/platform paths)
+      # gleaner excluded (sh fixtures), demo excluded (shell-script fakes) until ported.
+      - name: Tests on Windows (all packages except gleaner/demo)
+        shell: pwsh
+        run: go test $(go list ./... | Where-Object { $_ -notmatch '/internal/gleaner$' -and $_ -notmatch '/internal/demo$' }) -count=1
+      - name: Smoke install.ps1 help and bad version (no download)
+        shell: pwsh
+        run: |
+          & .\scripts\install.ps1 -Help
+          $exitCode = 0
+          try {
+              pwsh -NoProfile -NonInteractive -File .\scripts\install.ps1 -Version "bad/tag"
+              $exitCode = $LASTEXITCODE
+          } catch {
+              $exitCode = 1
+              Write-Host "install.ps1 bad version failed as expected: $($_.Exception.Message)"
+          }
+          if ($exitCode -eq 0) {
+              throw "install.ps1 -Version 'bad/tag' unexpectedly succeeded; expected failure"
+          }
+          $installedBin = Join-Path $env:LOCALAPPDATA 'Nightjar\bin\nightjar.exe'
+          if (Test-Path -LiteralPath $installedBin) {
+              throw "install.ps1 -Version 'bad/tag' unexpectedly installed: $installedBin"
+          }
+          Write-Host "install.ps1 smoke passed: -Help ok, bad version rejected (exit $exitCode) without installing."
+
+  installer-smoke:
+    name: installer-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build linux/amd64 fixture tarball and checksums
         shell: bash
-        run: go test ./internal/hunt/ ./cmd/nightjar/ -count=1
+        run: |
+          set -euo pipefail
+          ASSET="nightjar_0.0.0-test_linux_amd64.tar.gz"
+          mkdir -p dist staging
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o staging/nightjar ./cmd/nightjar
+          tar -czf "dist/${ASSET}" -C staging nightjar
+          (cd dist && sha256sum "${ASSET}" > checksums.txt)
+          ls -l dist
+          cat dist/checksums.txt
+      - name: Smoke install.sh (install, tamper, upgrade, uninstall)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="nightjar_0.0.0-test_linux_amd64.tar.gz"
+          SMOKE_TMP="$(mktemp -d)"
+          export HOME="${SMOKE_TMP}/home"
+          mkdir -p "${HOME}/.nightjar" "${SMOKE_TMP}/bin"
+          {
+              printf '%s\n' '#!/bin/bash'
+              printf '%s\n' 'args=()'
+              printf '%s\n' 'for a in "$@"; do'
+              printf '%s\n' '    case "$a" in'
+              printf '%s\n' '        https://github.com/jayanthkumarak/nightjar/releases/download/v0.0.0-test/*)'
+              printf '%s\n' '            a="http://127.0.0.1:18080/${a#https://github.com/jayanthkumarak/nightjar/releases/download/v0.0.0-test/}"'
+              printf '%s\n' '            ;;'
+              printf '%s\n' '    esac'
+              printf '%s\n' '    args+=("$a")'
+              printf '%s\n' 'done'
+              printf '%s\n' 'exec /usr/bin/curl "${args[@]}"'
+          } > "${SMOKE_TMP}/bin/curl"
+          chmod +x "${SMOKE_TMP}/bin/curl"
+          export PATH="${HOME}/.nightjar/bin:${SMOKE_TMP}/bin:${PATH}"
+          test "$(command -v curl)" = "${SMOKE_TMP}/bin/curl"
+          nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory dist > "${SMOKE_TMP}/http.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true; wait "${SERVER_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+              if /usr/bin/curl -fsS "http://127.0.0.1:18080/checksums.txt" > /dev/null 2>&1; then
+                  break
+              fi
+              sleep 0.2
+          done
+          /usr/bin/curl -fsS "http://127.0.0.1:18080/checksums.txt" > /dev/null
+          # (a) Install pinned test version and run it.
+          sh scripts/install.sh --version v0.0.0-test
+          test -x "${HOME}/.nightjar/bin/nightjar"
+          nightjar version
+          # (b) Tampered checksum must abort with no binary installed.
+          # install.sh takes the first checksums.txt match for the asset,
+          # so replace its entry with a bogus hash (appending after the
+          # real hash would be ignored) on a fresh install dir.
+          rm -rf "${HOME}/.nightjar/bin"
+          cp dist/checksums.txt "${SMOKE_TMP}/checksums.good"
+          printf '%s  %s\n' "0000000000000000000000000000000000000000000000000000000000000000" "${ASSET}" > dist/checksums.txt
+          if sh scripts/install.sh --version v0.0.0-test > "${SMOKE_TMP}/tamper.log" 2>&1; then
+              cat "${SMOKE_TMP}/tamper.log"
+              echo "::error::install.sh unexpectedly succeeded with a tampered checksums.txt"
+              exit 1
+          fi
+          cat "${SMOKE_TMP}/tamper.log"
+          test ! -e "${HOME}/.nightjar/bin/nightjar"
+          cp "${SMOKE_TMP}/checksums.good" dist/checksums.txt
+          # (c) Reinstall, then re-run install: previous binary kept as .prev.
+          sh scripts/install.sh --version v0.0.0-test
+          sh scripts/install.sh --version v0.0.0-test
+          test -x "${HOME}/.nightjar/bin/nightjar"
+          test -x "${HOME}/.nightjar/bin/nightjar.prev"
+          # (d) Uninstall removes only binaries; data sentinel survives.
+          printf 'sentinel-keep-me\n' > "${HOME}/.nightjar/nightjar.db"
+          sh scripts/install.sh --uninstall
+          test ! -e "${HOME}/.nightjar/bin/nightjar"
+          test ! -e "${HOME}/.nightjar/bin/nightjar.prev"
+          test "$(cat "${HOME}/.nightjar/nightjar.db")" = "sentinel-keep-me"
+          echo "installer-smoke: all install.sh cases passed"
