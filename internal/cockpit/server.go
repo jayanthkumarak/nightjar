@@ -331,6 +331,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/alerts", s.handleAlerts)
 	s.mux.HandleFunc("POST /api/alerts/{id}/feedback", s.handleAlertFeedback)
 	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
+	s.mux.HandleFunc("GET /api/alerts/{id}/investigations", s.handleAlertInvestigations)
 	s.mux.HandleFunc("POST /api/alerts/{id}/deep-triage", s.handleAlertDeepTriage)
 	s.mux.HandleFunc("POST /api/investigate", s.handleInvestigate)
 	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
@@ -1394,6 +1395,22 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	// Best-effort: the web-grounded answer is already produced, so a
+	// persistence failure must not fail the response — the operator
+	// still gets the investigation, it just won't survive a refresh.
+	citations := ans.Citations
+	if citations == nil {
+		citations = []agentapi.Citation{}
+	}
+	citationsJSON, _ := json.Marshal(citations)
+	_, _ = s.cfg.Store.RecordInvestigation(r.Context(), store.InvestigationRecord{
+		AlertID:       alertID,
+		SessionKey:    rec.SessionKey,
+		Query:         question,
+		Answer:        ans.Answer,
+		CitationsJSON: string(citationsJSON),
+		CreatedAt:     s.now(),
+	})
 	s.hub.Broadcast("investigation", map[string]any{
 		"alert_id":    alertID,
 		"response_id": ans.ResponseID,
@@ -1404,6 +1421,25 @@ func (s *Server) handleAlertInvestigate(w http.ResponseWriter, r *http.Request) 
 		"alert_id": alertID,
 		"mode":     s.agentAPIMode(),
 		"result":   ans,
+	})
+}
+
+func (s *Server) handleAlertInvestigations(w http.ResponseWriter, r *http.Request) {
+	alertID := strings.TrimSpace(r.PathValue("id"))
+	if alertID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	invs, err := s.cfg.Store.ListInvestigations(r.Context(), alertID, 20)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if invs == nil {
+		invs = []store.InvestigationRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"investigations": invs,
 	})
 }
 

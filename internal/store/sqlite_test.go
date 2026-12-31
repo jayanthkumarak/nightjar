@@ -529,3 +529,81 @@ func TestTriageStagesRoundTripOrderingAndPrune(t *testing.T) {
 		t.Fatalf("stages after prune = %+v, want only the new stage", stages)
 	}
 }
+
+func TestInvestigationsRoundTripOrderingAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	oldID, err := st.RecordInvestigation(ctx, store.InvestigationRecord{
+		AlertID:       "alt_inv_1",
+		SessionKey:    "dev1:ses_inv",
+		Query:         "old question",
+		Answer:        "old answer",
+		CitationsJSON: `[{"title":"NVD","url":"https://example.com/old"}]`,
+		CreatedAt:     now.Add(-100 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("RecordInvestigation old: %v", err)
+	}
+	if oldID == 0 {
+		t.Fatal("RecordInvestigation old returned id 0")
+	}
+	newID, err := st.RecordInvestigation(ctx, store.InvestigationRecord{
+		AlertID:       "alt_inv_1",
+		SessionKey:    "dev1:ses_inv",
+		Query:         "new question",
+		Answer:        "new answer",
+		CitationsJSON: `[]`,
+		CreatedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("RecordInvestigation new: %v", err)
+	}
+	if newID != oldID+1 {
+		t.Fatalf("ids = %d, %d, want consecutive", oldID, newID)
+	}
+
+	list, err := st.ListInvestigations(ctx, "alt_inv_1", 20)
+	if err != nil {
+		t.Fatalf("ListInvestigations: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("investigations = %+v, want 2", list)
+	}
+	if list[0].ID != newID || list[1].ID != oldID {
+		t.Fatalf("investigations out of newest-first order: %+v", list)
+	}
+	if list[0].Query != "new question" || list[0].Answer != "new answer" || list[0].SessionKey != "dev1:ses_inv" || list[0].AlertID != "alt_inv_1" {
+		t.Fatalf("newest investigation = %+v", list[0])
+	}
+	if list[1].CitationsJSON != `[{"title":"NVD","url":"https://example.com/old"}]` {
+		t.Fatalf("old citations_json = %q", list[1].CitationsJSON)
+	}
+	if list[0].CreatedAt.IsZero() {
+		t.Fatal("newest investigation CreatedAt is zero")
+	}
+
+	other, err := st.ListInvestigations(ctx, "alt_other", 20)
+	if err != nil {
+		t.Fatalf("ListInvestigations other: %v", err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("other alert investigations = %+v, want empty", other)
+	}
+
+	if _, err := st.PruneOldEvents(ctx, 90*24*time.Hour); err != nil {
+		t.Fatalf("PruneOldEvents: %v", err)
+	}
+	list, err = st.ListInvestigations(ctx, "alt_inv_1", 20)
+	if err != nil {
+		t.Fatalf("ListInvestigations after prune: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != newID {
+		t.Fatalf("investigations after prune = %+v, want only the new investigation", list)
+	}
+}

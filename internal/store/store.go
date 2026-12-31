@@ -106,6 +106,18 @@ type AlertFeedback struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// InvestigationRecord persists one web-grounded investigation result for an
+// alert so it survives Cockpit refreshes and restarts.
+type InvestigationRecord struct {
+	ID            int64     `json:"id"`
+	AlertID       string    `json:"alert_id"`
+	SessionKey    string    `json:"session_key"`
+	Query         string    `json:"query"`
+	Answer        string    `json:"answer"`
+	CitationsJSON string    `json:"citations_json"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 // GateEvent records one Guardian Mode 1 synchronous pre-read / pre-action check.
 type GateEvent struct {
 	ID            int64     `json:"id"`
@@ -232,6 +244,9 @@ type Store interface {
 
 	RecordAlertFeedback(ctx context.Context, fb AlertFeedback) error
 	ListAlertFeedback(ctx context.Context, alertID string, limit int) ([]AlertFeedback, error)
+
+	RecordInvestigation(ctx context.Context, rec InvestigationRecord) (int64, error)
+	ListInvestigations(ctx context.Context, alertID string, limit int) ([]InvestigationRecord, error)
 
 	RecordGateEvent(ctx context.Context, ev GateEvent) error
 	ListGateEvents(ctx context.Context, limit int) ([]GateEvent, error)

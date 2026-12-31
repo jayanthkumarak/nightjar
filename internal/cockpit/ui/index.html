@@ -1354,6 +1354,7 @@
     updates: null,
     purple: null,
     investigations: {},
+    investigationHistory: {},
     activeTab: "triage",
     sse: null,
     sseRetries: 0,
@@ -1751,6 +1752,21 @@
     });
   }
 
+  async function loadPersistedInvestigations(alertId) {
+    try {
+      const data = await api("/api/alerts/" + encodeURIComponent(alertId) + "/investigations");
+      const list = (data && data.investigations) || [];
+      state.investigationHistory[alertId] = list;
+      if (list.length && !state.investigations[alertId]) {
+        let cites = [];
+        try { cites = JSON.parse(list[0].citations_json || "[]"); } catch (_) {}
+        state.investigations[alertId] = { answer: list[0].answer, citations: Array.isArray(cites) ? cites : [] };
+      }
+    } catch (_) {
+      // Fall back silently to the in-memory investigation cache.
+    }
+  }
+
   async function selectAlert(alertId, fromUserClick) {
     state.selectedAlertId = alertId;
     renderAlertList();
@@ -1764,6 +1780,7 @@
     if (alert.session_key && !alert.session_key.startsWith("tamper:")) {
       try { sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key)); } catch (_) {}
     }
+    await loadPersistedInvestigations(alertId);
     renderInspector(alert, sessionData);
     if (fromUserClick) openMobileDrawer();
   }
@@ -1940,24 +1957,35 @@
     const apiMode = (state.overview && state.overview.agent_api_mode) || "unconfigured";
     const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u)) ? u : "";
 
-    const invResultHtml = inv ? `
-      <div class="intel-box">
-        <div class="meta-line mono num">
-          <span>${esc(inv.model || "perplexity-agent")}</span>
-          <span>·</span>
-          <span>effort: ${esc(inv.effort || "low")}</span>
-          <span>·</span>
-          <span>${inv.input_tokens || 0} in / ${inv.output_tokens || 0} out tok</span>
-          ${inv.total_cost_usd ? `<span>· $${Number(inv.total_cost_usd).toFixed(5)}</span>` : ""}
-        </div>
-        <div class="intel-answer">${esc(inv.answer || "")}</div>
-        ${(inv.citations && inv.citations.length) ? `
-          <div class="row-3">
-            ${inv.citations.filter(c => safeUrl(c.url)).map(c => `<a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" class="source-link">${esc(c.title || c.url)} ↗</a>`).join("")}
-          </div>
-        ` : ""}
-      </div>
-    ` : "";
+    const invHistory = state.investigationHistory[a.alert_id] || [];
+    const invInHistory = !!(inv && invHistory.some(rec => rec.answer === inv.answer));
+    const persistedInvHtml = invHistory.map(rec => {
+      let cites = [];
+      try { cites = JSON.parse(rec.citations_json || "[]"); } catch (_) {}
+      if (!Array.isArray(cites)) cites = [];
+      const citesHtml = cites.filter(c => safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("");
+      const queryHtml = rec.query ? '\x3cspan>·\x3c/span>\x3cspan>' + esc(rec.query) + '\x3c/span>' : '';
+      return '\x3cdiv class="intel-box">' +
+        '\x3cdiv class="meta-line mono num">' +
+          '\x3cspan title="' + esc(fmtFullDateTime(rec.created_at)) + '">' + esc(fmtTime(rec.created_at, true)) + '\x3c/span>' + queryHtml +
+        '\x3c/div>' +
+        '\x3cdiv class="intel-answer">' + esc(rec.answer || "") + '\x3c/div>' +
+        (citesHtml ? '\x3cdiv class="row-3">' + citesHtml + '\x3c/div>' : '') +
+        '\x3c/div>';
+    }).join("");
+
+    const invResultHtml = (inv && !invInHistory) ? '\x3cdiv class="intel-box">' +
+      '\x3cdiv class="meta-line mono num">' +
+        '\x3cspan>' + esc(inv.model || "perplexity-agent") + '\x3c/span>' +
+        '\x3cspan>·\x3c/span>' +
+        '\x3cspan>effort: ' + esc(inv.effort || "low") + '\x3c/span>' +
+        '\x3cspan>·\x3c/span>' +
+        '\x3cspan>' + (inv.input_tokens || 0) + ' in / ' + (inv.output_tokens || 0) + ' out tok\x3c/span>' +
+        (inv.total_cost_usd ? '\x3cspan>· $' + Number(inv.total_cost_usd).toFixed(5) + '\x3c/span>' : '') +
+      '\x3c/div>' +
+      '\x3cdiv class="intel-answer">' + esc(inv.answer || "") + '\x3c/div>' +
+      ((inv.citations && inv.citations.length) ? '\x3cdiv class="row-3">' + inv.citations.filter(c => safeUrl(c.url)).map(c => '\x3ca href="' + esc(safeUrl(c.url)) + '" target="_blank" rel="noopener noreferrer" class="source-link">' + esc(c.title || c.url) + ' ↗\x3c/a>').join("") + '\x3c/div>' : '') +
+      '\x3c/div>' : "";
 
     const invSection = `
       <hr class="divider">
@@ -1978,6 +2006,7 @@
           </div>
           <div id="invStatus" class="status-note" role="status" aria-live="polite"></div>
           ${invResultHtml}
+          ${persistedInvHtml}
         ` : `<p class="subtitle">Save your key in macOS Keychain (<code class="mono">nightjar.perplexity.api_key</code>) or export <code class="mono">PERPLEXITY_API_KEY</code> and restart Nightjar to query live web search over pre-redacted alert context.</p>`}
       </div>
     `;
@@ -2091,6 +2120,7 @@
             })
           });
           state.investigations[a.alert_id] = res.result;
+          await loadPersistedInvestigations(a.alert_id);
           renderInspector(a, sess);
         } catch (e) {
           stEl.className = "status-note error";

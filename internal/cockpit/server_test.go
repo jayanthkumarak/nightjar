@@ -697,6 +697,140 @@ func TestCockpitInvestigateRejectsMalformedJSON(t *testing.T) {
 	}
 }
 
+func TestCockpitInvestigatePersistsAndListsInvestigations(t *testing.T) {
+	fakeAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent" || r.Method != http.MethodPost {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_inv_persist_1",
+			"object": "response",
+			"model":  "openai/gpt-6-luna",
+			"status": "completed",
+			"output": []map[string]any{
+				{
+					"type": "search_results",
+					"results": []map[string]any{
+						{
+							"id":      1,
+							"title":   "NVD Advisory",
+							"url":     "https://nvd.nist.gov/vuln/detail/CVE-2026-0001",
+							"snippet": "Confirmed campaign.",
+							"date":    "2026-11-10",
+							"source":  "web",
+						},
+					},
+				},
+				{
+					"type": "message",
+					"content": []map[string]any{
+						{"type": "output_text", "text": "Verified active supply-chain campaign."},
+					},
+				},
+			},
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+		})
+	}))
+	defer fakeAgent.Close()
+
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID:       "alt_inv_persist",
+		SessionKey:    "ses_inv_persist",
+		SessionTreeID: "tree_inv_persist",
+		Agent:         "claude-code",
+		Verdict:       "suspicious",
+		Severity:      "high",
+		SeverityFloor: "high",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{
+		Store: st,
+		AgentAPI: agentapi.NewClient(agentapi.Config{
+			APIKey:  "test-key",
+			BaseURL: fakeAgent.URL,
+			Store:   st,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/alerts/alt_inv_persist/investigate", "application/json", strings.NewReader(`{"question":"Is this CVE active?","effort":"low"}`))
+	if err != nil {
+		t.Fatalf("POST investigate: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on investigate, got %d", resp.StatusCode)
+	}
+
+	gresp, err := http.Get(ts.URL + "/api/alerts/alt_inv_persist/investigations")
+	if err != nil {
+		t.Fatalf("GET investigations: %v", err)
+	}
+	defer gresp.Body.Close()
+	if gresp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(gresp.Body)
+		t.Fatalf("expected 200 on GET investigations, got %d: %s", gresp.StatusCode, raw)
+	}
+	var decoded struct {
+		Investigations []store.InvestigationRecord `json:"investigations"`
+	}
+	if err := json.NewDecoder(gresp.Body).Decode(&decoded); err != nil {
+		t.Fatalf("decode investigations: %v", err)
+	}
+	if len(decoded.Investigations) != 1 {
+		t.Fatalf("investigations = %+v, want 1 persisted record", decoded.Investigations)
+	}
+	rec := decoded.Investigations[0]
+	if rec.AlertID != "alt_inv_persist" || rec.SessionKey != "ses_inv_persist" {
+		t.Fatalf("persisted record alert/session = %+v", rec)
+	}
+	if rec.Query != "Is this CVE active?" {
+		t.Fatalf("persisted query = %q", rec.Query)
+	}
+	if !strings.Contains(rec.Answer, "Verified active supply-chain campaign.") {
+		t.Fatalf("persisted answer = %q", rec.Answer)
+	}
+	if !strings.Contains(rec.CitationsJSON, "https://nvd.nist.gov/vuln/detail/CVE-2026-0001") {
+		t.Fatalf("persisted citations_json = %q", rec.CitationsJSON)
+	}
+
+	uresp, err := http.Get(ts.URL + "/api/alerts/alt_does_not_exist/investigations")
+	if err != nil {
+		t.Fatalf("GET investigations unknown alert: %v", err)
+	}
+	defer uresp.Body.Close()
+	if uresp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(uresp.Body)
+		t.Fatalf("expected 200 empty list for unknown alert, got %d: %s", uresp.StatusCode, raw)
+	}
+	var udecoded struct {
+		Investigations []store.InvestigationRecord `json:"investigations"`
+	}
+	if err := json.NewDecoder(uresp.Body).Decode(&udecoded); err != nil {
+		t.Fatalf("decode unknown investigations: %v", err)
+	}
+	if udecoded.Investigations == nil || len(udecoded.Investigations) != 0 {
+		t.Fatalf("unknown alert investigations = %+v, want non-nil empty list", udecoded.Investigations)
+	}
+}
+
 // NJ-RT-19: "." as an ignore_path must be rejected (it would otherwise
 // substring-match and blank everything); a specific path is accepted.
 func TestCockpitFeedbackRejectsDotIgnorePath(t *testing.T) {

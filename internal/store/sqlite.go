@@ -212,6 +212,18 @@ CREATE TABLE IF NOT EXISTS triage_stages (
 	created_epoch INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_triage_stages_session ON triage_stages(session_key, id);
+
+CREATE TABLE IF NOT EXISTS investigations (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	alert_id        TEXT NOT NULL,
+	session_key     TEXT NOT NULL DEFAULT '',
+	query           TEXT NOT NULL DEFAULT '',
+	answer          TEXT NOT NULL DEFAULT '',
+	citations_json  TEXT NOT NULL DEFAULT '[]',
+	created_at      TEXT NOT NULL,
+	created_epoch   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_investigations_alert ON investigations(alert_id, id DESC);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -352,9 +364,10 @@ func (s *SQLiteStore) PruneOldEvents(ctx context.Context, maxAge time.Duration) 
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.session_key = sessions.session_key)`); err != nil {
 		return n, fmt.Errorf("prune orphaned sessions: %w", err)
 	}
-	// Best-effort alongside the events prune: stage bookkeeping must not
-	// fail retention of the primary event store.
+	// Best-effort alongside the events prune: stage and investigation
+	// bookkeeping must not fail retention of the primary event store.
 	_, _ = s.db.ExecContext(ctx, "DELETE FROM triage_stages WHERE created_epoch > 0 AND ? > created_epoch", cutoff)
+	_, _ = s.db.ExecContext(ctx, "DELETE FROM investigations WHERE created_epoch > 0 AND ? > created_epoch", cutoff)
 	return n, nil
 }
 
@@ -917,6 +930,49 @@ func (s *SQLiteStore) ListAlertFeedback(ctx context.Context, alertID string, lim
 		}
 		fb.CreatedAt = parseTS(created)
 		out = append(out, fb)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RecordInvestigation(ctx context.Context, rec InvestigationRecord) (int64, error) {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO investigations (alert_id, session_key, query, answer, citations_json, created_at, created_epoch)
+		VALUES (?,?,?,?,?,?,?)`,
+		rec.AlertID, rec.SessionKey, rec.Query, rec.Answer, rec.CitationsJSON, fmtTS(rec.CreatedAt), rec.CreatedAt.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("record investigation: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record investigation id: %w", err)
+	}
+	return id, nil
+}
+
+func (s *SQLiteStore) ListInvestigations(ctx context.Context, alertID string, limit int) ([]InvestigationRecord, error) {
+	if limit > 0 {
+	} else {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, alert_id, session_key, query, answer, citations_json, created_at
+		FROM investigations WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list investigations: %w", err)
+	}
+	defer rows.Close()
+	var out []InvestigationRecord
+	for rows.Next() {
+		var rec InvestigationRecord
+		var created string
+		if err := rows.Scan(&rec.ID, &rec.AlertID, &rec.SessionKey, &rec.Query, &rec.Answer, &rec.CitationsJSON, &created); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt = parseTS(created)
+		out = append(out, rec)
 	}
 	return out, rows.Err()
 }
