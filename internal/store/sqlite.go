@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 	triage_l2_json      TEXT NOT NULL DEFAULT '',
 	triage_l3_json      TEXT NOT NULL DEFAULT '',
 	triage_disagreement INTEGER NOT NULL DEFAULT 0,
+	disagreement_reason TEXT,
 	created_at          TEXT NOT NULL,
 	updated_at          TEXT NOT NULL
 );
@@ -287,6 +288,10 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
 		}
+	}
+	if _, err := db.Exec("ALTER TABLE alerts ADD COLUMN disagreement_reason TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite alerts migrate: %w", err)
 	}
 	if _, err := db.Exec("ALTER TABLE events ADD COLUMN ts_epoch INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		_ = db.Close()
@@ -772,8 +777,8 @@ func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 		INSERT INTO alerts (
 			alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 			reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-			triage_disagreement, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			triage_disagreement, disagreement_reason, created_at, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_key) DO UPDATE SET
 			alert_id            = COALESCE(NULLIF(excluded.alert_id, ''), alerts.alert_id),
 			session_tree_id     = COALESCE(NULLIF(excluded.session_tree_id, ''), alerts.session_tree_id),
@@ -787,10 +792,11 @@ func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 			triage_l2_json      = CASE WHEN excluded.triage_l2_json != '' THEN excluded.triage_l2_json ELSE alerts.triage_l2_json END,
 			triage_l3_json      = CASE WHEN excluded.triage_l3_json != '' THEN excluded.triage_l3_json ELSE alerts.triage_l3_json END,
 			triage_disagreement = excluded.triage_disagreement,
+			disagreement_reason = CASE WHEN excluded.disagreement_reason != '' THEN excluded.disagreement_reason ELSE alerts.disagreement_reason END,
 			updated_at          = excluded.updated_at`,
 		a.AlertID, a.SessionKey, a.SessionTreeID, a.Agent, a.Verdict, a.Severity, a.SeverityFloor,
 		a.Reason, a.HuntIDsJSON, a.DeciderJSON, a.TriageL2JSON, a.TriageL3JSON,
-		disagree, fmtTS(a.CreatedAt), fmtTS(a.UpdatedAt))
+		disagree, a.DisagreementReason, fmtTS(a.CreatedAt), fmtTS(a.UpdatedAt))
 	return err
 }
 
@@ -801,7 +807,7 @@ func scanAlert(sc scanner) (AlertRecord, error) {
 	if err := sc.Scan(
 		&a.AlertID, &a.SessionKey, &a.SessionTreeID, &a.Agent, &a.Verdict, &a.Severity, &a.SeverityFloor,
 		&a.Reason, &a.HuntIDsJSON, &a.DeciderJSON, &a.TriageL2JSON, &a.TriageL3JSON,
-		&disagree, &created, &updated,
+		&disagree, &a.DisagreementReason, &created, &updated,
 	); err != nil {
 		return AlertRecord{}, err
 	}
@@ -818,7 +824,7 @@ func (s *SQLiteStore) ListAlerts(ctx context.Context, limit int) ([]AlertRecord,
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
 		FROM alerts ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -839,7 +845,7 @@ func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) 
 	row := s.db.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
 		FROM alerts WHERE session_key = ?`, sessionKey)
 	a, err := scanAlert(row)
 	if err == sql.ErrNoRows {
@@ -855,7 +861,7 @@ func (s *SQLiteStore) GetAlertByID(ctx context.Context, alertID string) (AlertRe
 	row := s.db.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
 		FROM alerts WHERE alert_id = ?`, alertID)
 	a, err := scanAlert(row)
 	if err == sql.ErrNoRows {

@@ -579,6 +579,7 @@ type EnrichedAlert struct {
 	TrustedIntent  string                `json:"trusted_intent,omitempty"`
 	Feedback       []store.AlertFeedback `json:"feedback,omitempty"`
 	LatestFeedback string                `json:"latest_feedback,omitempty"`
+	TriageStages   []store.TriageStage   `json:"triage_stages"`
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -784,6 +785,12 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 		ea.ThreatBadges = append(ea.ThreatBadges, "L1/L2 Disagreement")
 	}
 	ea.Title, ea.TitleSource = ResolveAlertTitle(ea)
+	// Best-effort stage history: a lookup failure must not fail the alert list.
+	if a.SessionKey != "" {
+		if stages, err := s.cfg.Store.GetTriageStages(ctx, a.SessionKey); err == nil {
+			ea.TriageStages = stages
+		}
+	}
 	return ea
 }
 
@@ -976,9 +983,16 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 		enrichedAlert = &ea
 	}
 
+	// Best-effort stage history by session key; always serialize as an array.
+	triageStages := []store.TriageStage{}
+	if stages, err := s.cfg.Store.GetTriageStages(ctx, sessionKey); err == nil && stages != nil {
+		triageStages = stages
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session":          sess,
 		"alert":            enrichedAlert,
+		"triage_stages":    triageStages,
 		"signals":          sigs,
 		"trusted_intent":   slice.Signals.TrustedIntent,
 		"threat_signals":   slice.Signals,

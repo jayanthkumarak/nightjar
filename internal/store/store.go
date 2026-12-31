@@ -42,6 +42,7 @@ type AlertRecord struct {
 	TriageL2JSON       string    `json:"triage_l2_json"`
 	TriageL3JSON       string    `json:"triage_l3_json"`
 	TriageDisagreement bool      `json:"triage_disagreement"`
+	DisagreementReason string    `json:"disagreement_reason,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
 }

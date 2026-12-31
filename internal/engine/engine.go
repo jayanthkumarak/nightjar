@@ -660,6 +660,7 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 		TriageL2JSON:       l2JSON,
 		TriageL3JSON:       l3JSON,
 		TriageDisagreement: rec.TriageDisagreement,
+		DisagreementReason: rec.DisagreementReason,
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}

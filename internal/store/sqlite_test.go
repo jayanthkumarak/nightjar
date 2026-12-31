@@ -347,6 +347,68 @@ func TestUpsertAlertMergesAlertID(t *testing.T) {
 	}
 }
 
+func TestUpsertAlertDisagreementReasonPreservedAndReplaced(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	v1 := store.AlertRecord{
+		AlertID: "alert-dr-1", SessionKey: "dev1:ses_disagree", SessionTreeID: "tree1",
+		Agent: "codex", Verdict: "malicious", Severity: "high", SeverityFloor: "high",
+		Reason: "v1", HuntIDsJSON: "[]", DeciderJSON: "{}", TriageDisagreement: true,
+		DisagreementReason: "L2 said benign",
+		CreatedAt:          now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, v1); err != nil {
+		t.Fatalf("UpsertAlert v1: %v", err)
+	}
+	got, ok, err := st.GetAlertByID(ctx, "alert-dr-1")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID: ok=%v err=%v", ok, err)
+	}
+	if got.DisagreementReason != "L2 said benign" || !got.TriageDisagreement {
+		t.Fatalf("disagreement reason not round-tripped: %+v", got)
+	}
+
+	// Re-upsert same session with an empty reason: preserved, not cleared.
+	v2 := v1
+	v2.DisagreementReason = ""
+	v2.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertAlert(ctx, v2); err != nil {
+		t.Fatalf("UpsertAlert v2: %v", err)
+	}
+	got, ok, err = st.GetAlertBySession(ctx, "dev1:ses_disagree")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertBySession: ok=%v err=%v", ok, err)
+	}
+	if got.DisagreementReason != "L2 said benign" {
+		t.Fatalf("empty upsert cleared disagreement reason: %+v", got)
+	}
+
+	// Upsert with a new reason: replaced.
+	v3 := v2
+	v3.DisagreementReason = "L3 escalated: confirmed TP"
+	v3.UpdatedAt = now.Add(2 * time.Minute)
+	if err := st.UpsertAlert(ctx, v3); err != nil {
+		t.Fatalf("UpsertAlert v3: %v", err)
+	}
+	got, ok, err = st.GetAlertByID(ctx, "alert-dr-1")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID after replacement: ok=%v err=%v", ok, err)
+	}
+	if got.DisagreementReason != "L3 escalated: confirmed TP" {
+		t.Fatalf("disagreement reason not replaced: %+v", got)
+	}
+	list, err := st.ListAlerts(ctx, 10)
+	if err != nil || len(list) != 1 || list[0].DisagreementReason != "L3 escalated: confirmed TP" {
+		t.Fatalf("ListAlerts disagreement reason: list=%+v err=%v", list, err)
+	}
+}
+
 func TestPruneOldEvents(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")

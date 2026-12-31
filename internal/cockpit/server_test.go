@@ -822,3 +822,112 @@ func TestCockpitDeepTriageCooldown(t *testing.T) {
 		t.Fatalf("expected 429 on second rapid deep-triage, got %d", resp.StatusCode)
 	}
 }
+
+func TestCockpitAlertsIncludeTriageStages(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID:       "alt_stage_1",
+		SessionKey:    "ses_stage_1",
+		SessionTreeID: "tree_stage_1",
+		Agent:         "pi",
+		Verdict:       "confirmed_malicious",
+		Severity:      "critical",
+		SeverityFloor: "critical",
+		Reason:        "test",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	conf := 0.91
+	if _, err := st.RecordTriageStage(ctx, store.TriageStage{
+		SessionKey:  "ses_stage_1",
+		Tier:        "L2",
+		Provider:    "muse",
+		Model:       "ember",
+		Status:      store.TriageStageStatusCompleted,
+		Disposition: "true_positive",
+		Severity:    "critical",
+		Confidence:  &conf,
+		Headline:    "credential exfiltration attempted",
+		StartedAt:   now,
+		CompletedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordTriageStage L2: %v", err)
+	}
+	if _, err := st.RecordTriageStage(ctx, store.TriageStage{
+		SessionKey:  "ses_stage_1",
+		Tier:        "L3",
+		Provider:    "muse",
+		Model:       "wonder",
+		Status:      store.TriageStageStatusSkippedCooldown,
+		StartedAt:   now.Add(2 * time.Minute),
+		CompletedAt: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordTriageStage L3: %v", err)
+	}
+
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/alerts")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Alerts []cockpit.EnrichedAlert `json:"alerts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /api/alerts: %v", err)
+	}
+	if len(body.Alerts) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(body.Alerts))
+	}
+	stages := body.Alerts[0].TriageStages
+	if len(stages) != 2 {
+		t.Fatalf("alert triage_stages = %+v, want 2 entries", stages)
+	}
+	if stages[0].Tier != "L2" || stages[0].Status != store.TriageStageStatusCompleted || stages[0].Disposition != "true_positive" {
+		t.Fatalf("first stage = %+v, want completed L2 true_positive", stages[0])
+	}
+	if stages[0].Confidence == nil || *stages[0].Confidence != conf {
+		t.Fatalf("first stage confidence = %v, want %v", stages[0].Confidence, conf)
+	}
+	if stages[1].Tier != "L3" || stages[1].Status != store.TriageStageStatusSkippedCooldown {
+		t.Fatalf("second stage = %+v, want skipped_cooldown L3", stages[1])
+	}
+
+	resp2, err := http.Get(ts.URL + "/api/sessions/ses_stage_1")
+	if err != nil {
+		t.Fatalf("GET /api/sessions/ses_stage_1: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("GET session detail status = %d, want 200", resp2.StatusCode)
+	}
+	var detail struct {
+		TriageStages []store.TriageStage    `json:"triage_stages"`
+		Alert        *cockpit.EnrichedAlert `json:"alert"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode session detail: %v", err)
+	}
+	if len(detail.TriageStages) != 2 || detail.TriageStages[0].Tier != "L2" || detail.TriageStages[1].Tier != "L3" {
+		t.Fatalf("session detail triage_stages = %+v, want L2 then L3", detail.TriageStages)
+	}
+	if detail.Alert == nil || len(detail.Alert.TriageStages) != 2 {
+		t.Fatalf("session detail alert triage_stages = %+v, want 2 entries", detail.Alert)
+	}
+}

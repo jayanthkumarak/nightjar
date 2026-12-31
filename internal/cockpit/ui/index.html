@@ -913,6 +913,8 @@
   .status-note { font-size: var(--text-xs); color: var(--text-tertiary); min-height: 16px; }
   .status-note.error { color: var(--text-danger); }
   .status-note.ok { color: var(--text-ok); }
+  .decision-timeline { margin: 0; padding-left: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+  .decision-node p { margin: var(--space-2) 0; }
 
   .intel-box {
     padding: var(--space-4);
@@ -1816,6 +1818,79 @@
       </div>
     ` : "";
 
+    const triageStages = (Array.isArray(a.triage_stages) && a.triage_stages.length)
+      ? a.triage_stages
+      : ((sess && Array.isArray(sess.triage_stages)) ? sess.triage_stages : (a.triage_stages || []));
+    const legacyStagesNote = (!triageStages.length && (a.l2_triage || a.l3_triage))
+      ? `<div class="status-note">Analyst stage history unavailable for alerts recorded before stage persistence.</div>` : "";
+    const stageTone = (status) => status === "completed" ? "ok" : (status === "failed" ? "danger" : "warn");
+    const stageNodes = triageStages.map((st) => {
+      const heading = [st.tier, st.provider, st.model].filter(Boolean).join(" · ") || "Analyst stage";
+      const status = st.status || "unknown";
+      const meta = [];
+      if (st.disposition) meta.push(st.disposition);
+      if (st.severity) meta.push(st.severity);
+      if (st.confidence !== null && st.confidence !== undefined) meta.push(Math.round(Number(st.confidence) * 100) + "% confidence");
+      const windowParts = [];
+      if (st.started_at) windowParts.push(fmtFullDateTime(st.started_at));
+      if (st.completed_at) windowParts.push(fmtFullDateTime(st.completed_at));
+      return `<li class="decision-node">
+          <div class="row-between">
+            <strong>${esc(heading)}</strong>
+            <span class="status-inline ${stageTone(status)}" aria-label="Stage status: ${esc(status)}"><span class="dot ${stageTone(status)}" aria-hidden="true"></span>${esc(status)}</span>
+          </div>
+          ${meta.length ? `<div class="meta-line">${esc(meta.join(" · "))}</div>` : ""}
+          ${st.headline ? `<p>${esc(st.headline)}</p>` : ""}
+          ${status === "failed" && st.error_class ? `<div class="meta-line">Error: ${esc(st.error_class)}</div>` : ""}
+          ${windowParts.length ? `<div class="status-note num">${esc(windowParts.join(" → "))}</div>` : ""}
+        </li>`;
+    }).join("");
+    const disagreementReason = (typeof a.disagreement_reason === "string" && a.disagreement_reason.trim()) ? a.disagreement_reason : "";
+    const consensusDisagreement = a.triage_disagreement
+      ? (disagreementReason || `L1/L2 disagreement blocked — L2 attempted to dismiss a high-confidence detection. Locked floor (${(a.severity_floor || "").toUpperCase()}) preserved and escalated to L3 Wonder.`)
+      : "No L1/L2 disagreement recorded.";
+    const verdictMeta = [a.verdict, a.severity].filter(Boolean).join(" · ");
+    const fbEntries = (a.feedback || []).map((f) => {
+      const parts = [f.disposition, f.actor, f.note].filter(Boolean);
+      const when = f.created_at ? fmtFullDateTime(f.created_at) : "";
+      return `<li>${esc(parts.join(" · "))}${when ? ` <span class="num">(${esc(when)})</span>` : ""}</li>`;
+    }).join("");
+    const timelineSection = `
+      <hr class="divider">
+      <div class="stack-3">
+        <h3 class="eyebrow">Decision Timeline</h3>
+        <ol class="decision-timeline" aria-label="Decision timeline">
+          <li class="decision-node">
+            <div class="row-between">
+              <strong>Detected (L1 Guardian)</strong>
+              <span class="status-inline ${tone}" aria-label="Detection severity: ${esc(a.severity || "unknown")}"><span class="dot ${tone}" aria-hidden="true"></span>${esc(a.severity || "unknown")}</span>
+            </div>
+            <div class="meta-line">${esc([verdictMeta, fmtFullDateTime(a.occurred_at || a.created_at)].filter(Boolean).join(" · "))}</div>
+            ${guardianBannerHtml}
+          </li>
+          ${stageNodes}
+          <li class="decision-node">
+            <div class="row-between">
+              <strong>Consensus</strong>
+              <span class="status-inline ${a.triage_disagreement ? "danger" : "ok"}" aria-label="Disagreement state: ${a.triage_disagreement ? "disagreement" : "no disagreement"}"><span class="dot ${a.triage_disagreement ? "danger" : "ok"}" aria-hidden="true"></span>${a.triage_disagreement ? "Disagreement" : "No disagreement"}</span>
+            </div>
+            ${verdictMeta ? `<div class="meta-line">${esc(verdictMeta)}</div>` : ""}
+            <p>${esc(consensusDisagreement)}</p>
+          </li>
+          <li class="decision-node">
+            <strong>Human review</strong>
+            <div class="control-bar">
+              <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Tuning note or path to ignore...">
+              <button type="button" class="btn btn-sm btn-danger-text" data-disp="confirmed_tp">Confirm TP</button>
+              <button type="button" class="btn btn-sm" data-disp="false_positive">Dismiss FP</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-disp="ignore_path">Ignore Path</button>
+              <button type="button" class="btn btn-sm" data-disp="escalate_l3" data-feedback="escalate_l3">Escalate to L3</button>
+            </div>
+            ${fbEntries ? `<ul>${fbEntries}</ul>` : ""}
+          </li>
+        </ol>
+      </div>
+    `;
     const intentText = (sess && sess.trusted_intent) || a.trusted_intent;
     const intentHtml = intentText ? `
       <div class="intent-quote">
@@ -1856,6 +1931,7 @@
             ${renderTriage("L3 Deep Investigation", a.l3_triage)}
           </div>
         ` : `<div class="status-note">No Muse triage recorded yet for this alert. Click Deep Investigate (Wonder) to stage an isolated read-only forensic case workspace.</div>`}
+        ${legacyStagesNote}
       </div>
     ` : "";
 
@@ -1929,8 +2005,6 @@
       </details>
     ` : "";
 
-    const fbHistory = (a.feedback || []).map(f => `${f.disposition}${f.note ? ` (${f.note})` : ""}`).join(" · ");
-
     el.innerHTML = `
       ${disagreeBanner}
       <div class="stack-2">
@@ -1964,15 +2038,7 @@
         <div class="lens-list">${lensHtml}</div>
       </div>
 
-      <div class="stack-2">
-        <div class="control-bar">
-          <input id="fbNote" class="input grow" aria-label="Tuning note or path to ignore" placeholder="Tuning note or path to ignore...">
-          <button type="button" class="btn btn-sm btn-danger-text" data-disp="confirmed_tp">Confirm TP</button>
-          <button type="button" class="btn btn-sm" data-disp="false_positive">Dismiss FP</button>
-          <button type="button" class="btn btn-sm btn-ghost" data-disp="ignore_path">Ignore Path</button>
-        </div>
-        ${fbHistory ? `<div class="eyebrow">Dispositions: ${esc(fbHistory)}</div>` : ""}
-      </div>
+      ${timelineSection}
 
       ${triageSection}
       ${invSection}
