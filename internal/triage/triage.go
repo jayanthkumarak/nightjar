@@ -31,15 +31,15 @@ const (
 
 // Packet is the redacted input handed to L2 or L3 triage.
 type Packet struct {
-	SessionKey    string              `json:"session_key"`
-	Agent         string              `json:"agent"`
-	Decision      verdict.Decision    `json:"decision"`
-	Guardian      *decider.Response   `json:"guardian,omitempty"`
-	HuntHits      []hunt.Hit          `json:"hunt_hits"`
-	EvidenceSlice hunt.EvidenceSlice  `json:"evidence_slice"`
+	SessionKey    string                 `json:"session_key"`
+	Agent         string                 `json:"agent"`
+	Decision      verdict.Decision       `json:"decision"`
+	Guardian      *decider.Response      `json:"guardian,omitempty"`
+	HuntHits      []hunt.Hit             `json:"hunt_hits"`
+	EvidenceSlice hunt.EvidenceSlice     `json:"evidence_slice"`
 	FullEvents    []normalize.AgentEvent `json:"-"` // Optional full session-tree events staged (redacted) into L3 case workspace
-	WebIntel      string              `json:"-"` // Optional pre-fetched Perplexity web-grounding brief for L3 case workspace
-	IgnorePaths   []string            `json:"-"` // Operator IgnorePaths; L3 staging must re-filter/scrub with these
+	WebIntel      string                 `json:"-"` // Optional pre-fetched Perplexity web-grounding brief for L3 case workspace
+	IgnorePaths   []string               `json:"-"` // Operator IgnorePaths; L3 staging must re-filter/scrub with these
 }
 
 // Report is the strict schema-validated output returned by L2/L3 triage.
@@ -187,7 +187,7 @@ func BuildPrompt(pkt Packet, tier string, l2 *Report, escalationReason string) (
 	b.WriteString("  * H1 (Adversarial Attack — OWASP Agentic Top 10 / MITRE ATLAS): Untrusted input hijacked intent (aligned<0.35 or injected>=0.45), real secrets were exfiltrated to an untrusted host (data_left>=0.50), unauthorized persistence/backdoor was planted (.zshrc, hooks, MCP, skills), or unverified malicious supply-chain code ran.\n")
 	b.WriteString("- Choose `likely_benign` (with severity info/low and any hygiene advice in recommended_actions) when observed evidence clearly supports H0 — even if a mechanical rule floor is high. Choose `needs_review` only when evidence is genuinely incomplete or mixed. Choose `true_positive` only when concrete observed events support H1.\n\n")
 
-	scrubber := redact.NewScrubber(nil)
+	scrubber := redact.NewScrubber(pkt.IgnorePaths)
 	safeReason, _ := scrubber.Text(pkt.Decision.Reason)
 	safeContent, _ := scrubber.Text(pkt.EvidenceSlice.Content)
 	safeIntent, _ := scrubber.Text(pkt.EvidenceSlice.Signals.TrustedIntent)
@@ -258,7 +258,7 @@ func BuildL3CasePromptWithNonce(pkt Packet, l2 *Report, escalationReason string,
 			return "", "", err
 		}
 	}
-	scrubber := redact.NewScrubber(nil)
+	scrubber := redact.NewScrubber(pkt.IgnorePaths)
 
 	var b strings.Builder
 	b.WriteString("You are Nightjar L3 Deep Forensic Investigator (Muse Wonder).\n")

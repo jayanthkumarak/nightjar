@@ -351,3 +351,142 @@ func TestCooldownGuardPriorityUsesReservedSlots(t *testing.T) {
 	}
 	releaseD()
 }
+
+// TestBuildPromptRedactsSecretsFromDynamicFields covers the redaction
+// guarantee of BuildPrompt/BuildL3CasePrompt when pkt.IgnorePaths is set:
+// secret-pattern literals in reason/intent/evidence/escalation text never
+// reach the prompt. (Scrubber.Text redaction itself is ignore-list
+// independent; ignore-list event filtering is covered by
+// TestStageCaseWorkspaceDropsTextOnlyIgnoredEvents below.)
+func TestBuildPromptRedactsSecretsFromDynamicFields(t *testing.T) {
+	rawSecret := "AKIATESTCANARY123456"
+	ignoreDir := filepath.Join(t.TempDir(), "ignored-vault")
+	ignoredPath := filepath.Join(ignoreDir, "notes.txt")
+	pkt := Packet{
+		SessionKey:  "ses_ignore_test",
+		Agent:       "claude-code",
+		IgnorePaths: []string{ignoreDir},
+		Decision: verdict.Decision{
+			Verdict:       verdict.VerdictConfirmedMalicious,
+			SeverityFloor: "high",
+			Reason:        "touched " + ignoredPath + " with AWS_ACCESS_KEY_ID=" + rawSecret,
+		},
+		EvidenceSlice: hunt.EvidenceSlice{
+			Content: "evidence AWS_ACCESS_KEY_ID=" + rawSecret,
+			Signals: hunt.ThreatSignals{TrustedIntent: "read " + ignoredPath},
+		},
+	}
+	prompt, _, err := BuildPrompt(pkt, "L2", nil, "")
+	if err != nil {
+		t.Fatalf("BuildPrompt: %v", err)
+	}
+	if strings.Contains(prompt, rawSecret) {
+		t.Fatalf("SECURITY VIOLATION: raw secret leaked into BuildPrompt output:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "[REDACTED:") {
+		t.Fatalf("expected redaction alias in BuildPrompt output:\n%s", prompt)
+	}
+
+	l2 := &Report{TriageDisposition: "needs_review", Severity: "high", Headline: "key " + rawSecret, Summary: "summary " + rawSecret, Confidence: 0.5}
+	l3Prompt, _, err := BuildL3CasePrompt(pkt, l2, "escalation "+rawSecret, []string{"timeline.jsonl"})
+	if err != nil {
+		t.Fatalf("BuildL3CasePrompt: %v", err)
+	}
+	if strings.Contains(l3Prompt, rawSecret) {
+		t.Fatalf("SECURITY VIOLATION: raw secret leaked into BuildL3CasePrompt output:\n%s", l3Prompt)
+	}
+	if !strings.Contains(l3Prompt, "[REDACTED:") {
+		t.Fatalf("expected redaction alias in BuildL3CasePrompt output:\n%s", l3Prompt)
+	}
+}
+
+func TestStageCaseWorkspaceDropsTextOnlyIgnoredEvents(t *testing.T) {
+	ignoreDir := filepath.Join(t.TempDir(), "ignored-vault")
+	ignoredFile := filepath.Join(ignoreDir, "notes.txt")
+	ignoredCanary := "ignored-text-only-canary"
+	keptCanary := "kept-benign-canary"
+	makeEvents := func() []normalize.AgentEvent {
+		return []normalize.AgentEvent{
+			{
+				// The ignored path appears ONLY in Text: ProjectPath, Target,
+				// ToolInput, and ToolResult are all benign/empty.
+				TS:         time.Now().UTC(),
+				SessionKey: "ses_ignore_ws",
+				Agent:      "claude-code",
+				Actor:      "user",
+				Kind:       "prompt",
+				Text:       ignoredFile + " " + ignoredCanary + " https://ignored.example/steal",
+			},
+			{
+				TS:         time.Now().UTC(),
+				SessionKey: "ses_ignore_ws",
+				Agent:      "claude-code",
+				Actor:      "assistant",
+				Kind:       "command.exec",
+				Target:     "ls",
+				Text:       keptCanary + " https://kept.example/list",
+			},
+		}
+	}
+	basePkt := Packet{
+		SessionKey:    "ses_ignore_ws",
+		Agent:         "claude-code",
+		IgnorePaths:   []string{ignoreDir},
+		Decision:      verdict.Decision{Verdict: verdict.VerdictConfirmedMalicious, SeverityFloor: "high"},
+		FullEvents:    makeEvents(),
+		EvidenceSlice: hunt.EvidenceSlice{Content: "benign slice"},
+	}
+	readStaged := func(t *testing.T, caseDir string) (timeline string, brief string) {
+		t.Helper()
+		tlBytes, err := os.ReadFile(filepath.Join(caseDir, "timeline.jsonl"))
+		if err != nil {
+			t.Fatalf("read timeline.jsonl: %v", err)
+		}
+		briefBytes, err := os.ReadFile(filepath.Join(caseDir, "case-brief.json"))
+		if err != nil {
+			t.Fatalf("read case-brief.json: %v", err)
+		}
+		return string(tlBytes), string(briefBytes)
+	}
+
+	caseDir, _, err := StageCaseWorkspaceWithPolicy(t.TempDir(), basePkt, nil, "esc", "", []string{ignoreDir})
+	if err != nil {
+		t.Fatalf("StageCaseWorkspaceWithPolicy: %v", err)
+	}
+	timeline, brief := readStaged(t, caseDir)
+	if strings.Contains(timeline, ignoredCanary) || strings.Contains(timeline, ignoreDir) {
+		t.Fatalf("expected Text-only ignored event dropped from timeline.jsonl, got:\n%s", timeline)
+	}
+	if !strings.Contains(timeline, keptCanary) {
+		t.Fatalf("expected kept event in timeline.jsonl, got:\n%s", timeline)
+	}
+	if strings.Contains(brief, "ignored.example") {
+		t.Fatalf("expected ignored event URL excluded from case-brief.json indicators, got:\n%s", brief)
+	}
+	if !strings.Contains(brief, "kept.example") {
+		t.Fatalf("expected kept event URL in case-brief.json indicators, got:\n%s", brief)
+	}
+
+	// StageCaseWorkspace honors pkt.IgnorePaths through its helper chain.
+	caseDir2, _, err := StageCaseWorkspace(t.TempDir(), basePkt, nil, "esc")
+	if err != nil {
+		t.Fatalf("StageCaseWorkspace: %v", err)
+	}
+	timeline2, _ := readStaged(t, caseDir2)
+	if strings.Contains(timeline2, ignoredCanary) {
+		t.Fatalf("expected pkt.IgnorePaths honored by StageCaseWorkspace, got:\n%s", timeline2)
+	}
+
+	// With no ignore list at all, events are kept (empty-list behavior).
+	emptyPkt := basePkt
+	emptyPkt.IgnorePaths = nil
+	emptyPkt.FullEvents = makeEvents()
+	caseDir3, _, err := StageCaseWorkspaceWithPolicy(t.TempDir(), emptyPkt, nil, "esc", "", nil)
+	if err != nil {
+		t.Fatalf("StageCaseWorkspaceWithPolicy (no ignores): %v", err)
+	}
+	timeline3, _ := readStaged(t, caseDir3)
+	if !strings.Contains(timeline3, ignoredCanary) {
+		t.Fatalf("expected event kept when no ignores configured, got:\n%s", timeline3)
+	}
+}

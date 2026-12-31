@@ -8,19 +8,26 @@ import (
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
+	"github.com/jayanthkumarak/nightjar/internal/redact"
 )
 
 // AgentAPIRunner implements triage.Runner on top of the Perplexity Agent API
-// (POST /v1/agent). It provides web-grounded L2/L3 security triage (checking
-// live CVEs, npm/PyPI packages, MCP server reputations, and suspicious domains
-// via web_search) as a clean Prong 1/Prong 2 swappable backend alongside local
-// Muse Ember/Wonder using the same PERPLEXITY_API_KEY.
+// (POST /v1/agent). It provides L2/L3 security triage as a clean Prong
+// 1/Prong 2 swappable backend alongside local Muse Ember/Wonder using the
+// same PERPLEXITY_API_KEY. Web grounding (web_search / fetch_url for checking
+// live CVEs, npm/PyPI packages, MCP server reputations, and suspicious
+// domains) is opt-in only: the WebSearch and FetchURL fields default to off.
 type AgentAPIRunner struct {
 	Client   *agentapi.Client
 	L2Effort string // defaults to "low"
 	L3Effort string // defaults to "medium"
 	Model    string // optional model override (empty uses effort default)
 	Now      func() time.Time
+
+	// WebSearch enables the web_search tool when true (default off).
+	WebSearch bool
+	// FetchURL enables the fetch_url tool on L3 when true (default off).
+	FetchURL bool
 }
 
 // NewAgentAPIRunner constructs a Perplexity Agent API triage runner.
@@ -63,30 +70,78 @@ func (r *AgentAPIRunner) runTier(ctx context.Context, pkt Packet, tier, effort s
 		return Report{}, fmt.Errorf("parse triage output schema: %w", err)
 	}
 
-	tools := []agentapi.Tool{{Type: "web_search"}}
-	if tier == "L3" {
+	var tools []agentapi.Tool
+	if r.WebSearch {
+		tools = append(tools, agentapi.Tool{Type: "web_search"})
+	}
+	fetchEnabled := r.FetchURL && tier == "L3"
+	if fetchEnabled {
 		tools = append(tools, agentapi.Tool{Type: "fetch_url"})
 	}
 
-	ans, err := r.Client.AskWebGrounded(ctx, agentapi.AskOptions{
-		Question: prompt,
-		Instructions: "You are Nightjar's web-grounded security triage analyst. Use web_search to verify unfamiliar packages, domains, CVEs, or MCP servers referenced in the pre-redacted dossier. Return ONLY a JSON object matching the schema with keys triage_disposition, severity, headline, summary, attack_narrative, affected_targets, recommended_actions, confidence. Write `headline` as a crisp 6-to-12-word plain-English title with no raw rule IDs or probability scores. Never include raw URLs or HTML in JSON string values; citations are captured automatically from search_results.",
-		Effort: effort,
-		Model:  r.Model,
-		Tools:  tools,
-		ResponseFormat: &agentapi.ResponseFormat{
-			Type: "json_schema",
-			JSONSchema: &agentapi.JSONSchema{
-				Name:   "nightjar_triage_report",
-				Schema: schemaObj,
-			},
-		},
-	})
-	if err != nil {
-		return Report{}, err
+	instructions := "You are Nightjar's security triage analyst. Return ONLY a JSON object matching the schema with keys triage_disposition, severity, headline, summary, attack_narrative, affected_targets, recommended_actions, confidence. Write `headline` as a crisp 6-to-12-word plain-English title with no raw rule IDs or probability scores. Never include raw URLs or HTML in JSON string values; citations are captured automatically from search_results."
+	if r.WebSearch {
+		instructions += " Use web_search to verify unfamiliar packages, domains, CVEs, or MCP servers referenced in the pre-redacted dossier."
+	}
+	if fetchEnabled {
+		instructions += " Use fetch_url to inspect relevant pages referenced in the pre-redacted dossier when needed."
 	}
 
-	rep, err := ParseStrictReport(ans.Answer)
+	responseFormat := &agentapi.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &agentapi.JSONSchema{
+			Name:   "nightjar_triage_report",
+			Schema: schemaObj,
+		},
+	}
+
+	var answerText, answerModel string
+	var citations []agentapi.Citation
+	if len(tools) > 0 {
+		ans, err := r.Client.AskWebGrounded(ctx, agentapi.AskOptions{
+			Question:       prompt,
+			Instructions:   instructions,
+			Effort:         effort,
+			Model:          r.Model,
+			Tools:          tools,
+			ResponseFormat: responseFormat,
+		})
+		if err != nil {
+			return Report{}, err
+		}
+		answerText, answerModel, citations = ans.Answer, ans.Model, ans.Citations
+	} else {
+		// AskWebGrounded defaults an empty tool list to web_search, so a
+		// tool-free call goes through Create directly to honor the
+		// default-off WebSearch/FetchURL settings.
+		scrubber := redact.NewScrubber(pkt.IgnorePaths)
+		cleanPrompt, _ := scrubber.Text(strings.TrimSpace(prompt))
+		if cleanPrompt == "" {
+			return Report{}, fmt.Errorf("question is required")
+		}
+		cleanInstructions, _ := scrubber.Text(instructions)
+		resp, err := r.Client.Create(ctx, agentapi.Request{
+			Input:          cleanPrompt,
+			Instructions:   cleanInstructions,
+			Effort:         effort,
+			Model:          strings.TrimSpace(r.Model),
+			Tools:          tools,
+			ResponseFormat: responseFormat,
+		})
+		if err != nil {
+			return Report{}, err
+		}
+		if resp.Status == "incomplete" {
+			reason := "unknown"
+			if resp.IncompleteDetails != nil && resp.IncompleteDetails.Reason != "" {
+				reason = resp.IncompleteDetails.Reason
+			}
+			return Report{}, fmt.Errorf("agent api response incomplete (reason=%s)", reason)
+		}
+		answerText, answerModel, citations = resp.OutputText(), resp.Model, resp.Citations()
+	}
+
+	rep, err := ParseStrictReport(answerText)
 	if err != nil {
 		return Report{}, fmt.Errorf("parse agent api %s report: %w", tier, err)
 	}
@@ -95,12 +150,12 @@ func (r *AgentAPIRunner) runTier(ctx context.Context, pkt Packet, tier, effort s
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	rep.Tier = tier
-	rep.Model = strings.TrimSpace(ans.Model)
+	rep.Model = strings.TrimSpace(answerModel)
 	if rep.Model == "" {
 		rep.Model = "perplexity-agent/" + effort
 	}
 	rep.CreatedAt = nowFn()
-	for _, c := range ans.Citations {
+	for _, c := range citations {
 		rep.Citations = append(rep.Citations, Citation{Title: c.Title, URL: c.URL})
 	}
 	return rep, nil

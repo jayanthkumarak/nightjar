@@ -231,18 +231,23 @@ func skillMarkdownWithNonce(md, nonce string) string {
 // fields, timeline.jsonl marker line), so BuildL3CasePromptWithNonce and the
 // workspace share one nonce. An empty nonce is generated.
 func StageCaseWorkspaceWithNonce(baseDir string, pkt Packet, l2 *Report, escalationReason string, nonce string) (caseDir string, files []string, err error) {
-	return StageCaseWorkspaceWithPolicy(baseDir, pkt, l2, escalationReason, nonce, nil)
+	return StageCaseWorkspaceWithPolicy(baseDir, pkt, l2, escalationReason, nonce, pkt.IgnorePaths)
 }
 
 // StageCaseWorkspaceWithPolicy is StageCaseWorkspaceWithNonce additionally
 // dropping events inside ignorePaths from the staged timeline and indicators
-// and scrubbing case files with a scrubber built from ignorePaths.
+// and scrubbing case files with a scrubber built from ignorePaths. When
+// ignorePaths is empty it falls back to pkt.IgnorePaths, so direct callers
+// that pass nil still honor the packet's operator ignore list.
 func StageCaseWorkspaceWithPolicy(baseDir string, pkt Packet, l2 *Report, escalationReason string, nonce string, ignorePaths []string) (caseDir string, files []string, err error) {
 	if nonce == "" {
 		nonce, err = newNonce()
 		if err != nil {
 			return "", nil, err
 		}
+	}
+	if len(ignorePaths) == 0 && len(pkt.IgnorePaths) > 0 {
+		ignorePaths = pkt.IgnorePaths
 	}
 	caseDir = filepath.Join(baseDir, "case")
 	skillDir := filepath.Join(caseDir, ".muse", "skills", "nightjar-threat-investigation")
@@ -339,7 +344,7 @@ func StageCaseWorkspaceWithPolicy(baseDir string, pkt Packet, l2 *Report, escala
 			evs = append(append([]normalize.AgentEvent(nil), head...), tail...)
 		}
 		for i, ev := range evs {
-			if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+			if scrubber.ShouldIgnoreEvent(ev) {
 				continue
 			}
 			entry := caseTimelineEntry{
@@ -439,7 +444,7 @@ var externalURLPattern = regexp.MustCompile(`https?://([a-zA-Z0-9._-]+(?::\d+)?(
 func filterIgnoredEvents(scrubber *redact.Scrubber, events []normalize.AgentEvent) []normalize.AgentEvent {
 	out := make([]normalize.AgentEvent, 0, len(events))
 	for _, ev := range events {
-		if scrubber.ShouldIgnore(ev.ProjectPath, ev.Target, ev.ToolInput, ev.ToolResult) {
+		if scrubber.ShouldIgnoreEvent(ev) {
 			continue
 		}
 		out = append(out, ev)

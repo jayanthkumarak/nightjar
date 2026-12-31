@@ -60,7 +60,7 @@ type Config struct {
 	Store            store.Store
 	Gate             GateEvaluator
 	AgentAPI         *agentapi.Client
-	AgentAPIMode     string // "live" | "demo-emulator" | "unconfigured"
+	AgentAPIMode     string        // "live" | "demo-emulator" | "unconfigured"
 	Triage           triage.Runner // Optional Muse L2/L3 runner for on-demand Wonder deep case investigations
 	Updater          *updater.Manager
 	Budget           decider.BudgetPolicy
@@ -94,16 +94,16 @@ const sessionSurfaceCacheTTL = 60 * time.Second
 
 // Server serves the loopback JSON API, real-time SSE feed, and embedded HTML UI.
 type Server struct {
-	cfg          Config
-	now          func() time.Time
-	mux          *http.ServeMux
-	hub          *sseHub
-	csrfToken    string
-	mu           sync.RWMutex
-	purple       *purple.Scorecard
-	ignore       []string
-	ignoreGen    uint64
-	surfaceCache map[string]sessionSurfaceSummary
+	cfg             Config
+	now             func() time.Time
+	mux             *http.ServeMux
+	hub             *sseHub
+	csrfToken       string
+	mu              sync.RWMutex
+	purple          *purple.Scorecard
+	ignore          []string
+	ignoreGen       uint64
+	surfaceCache    map[string]sessionSurfaceSummary
 	deepTriageGuard *triage.CooldownGuard
 }
 
@@ -140,11 +140,11 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:          cfg,
-		now:          nowFn,
-		mux:          http.NewServeMux(),
-		hub:          newSSEHub(),
-		csrfToken:    csrfToken,
+		cfg:             cfg,
+		now:             nowFn,
+		mux:             http.NewServeMux(),
+		hub:             newSSEHub(),
+		csrfToken:       csrfToken,
 		ignore:          append([]string(nil), cfg.IgnorePaths...),
 		surfaceCache:    make(map[string]sessionSurfaceSummary),
 		deepTriageGuard: triage.NewCooldownGuard(5*time.Minute, 2),
@@ -369,34 +369,34 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 // OverviewResponse backs the calm always-on strip and Tern footer widget.
 type OverviewResponse struct {
-	Posture           string               `json:"posture"` // calm | watch | action_needed
-	PostureReason     string               `json:"posture_reason"`
-	UpdatedAt         time.Time            `json:"updated_at"`
-	DemoMode          bool                 `json:"demo_mode"`
-	DemoScenarios     []DemoScenarioInfo   `json:"demo_scenarios,omitempty"`
-	Coverage          store.CoverageStats  `json:"coverage"`
-	Cache             store.CacheSummary   `json:"cache"`
-	Budget            decider.BudgetPolicy `json:"budget"`
-	AgentsSupported   int                  `json:"agents_supported"`
-	AgentsActive      int                  `json:"agents_active"`
-	WatchedConfigs    int                  `json:"watched_configs"`
-	TamperHealthy     bool                 `json:"tamper_healthy"`
-	ScoreAllSessions  bool                 `json:"score_all_sessions"`
-	WebGrounding      bool                 `json:"web_grounding"`
-	ZDRMode           bool                 `json:"zdr_mode"`
-	CriticalAlerts    int                  `json:"critical_alerts"`
-	HighAlerts        int                  `json:"high_alerts"`
-	OpenAlerts        int                  `json:"open_alerts"`
-	FeedbackCount     int                  `json:"feedback_count"`
-	GateEventsCount   int                  `json:"gate_events_count"`
-	PurplePassed       *bool  `json:"purple_passed,omitempty"`
-	PurpleSuitesPass   int    `json:"purple_suites_pass"`
-	PurpleSuitesTotal  int    `json:"purple_suites_total"`
-	AgentAPIConfigured   bool   `json:"agent_api_configured"`
-	AgentAPIMode         string `json:"agent_api_mode"`
-	DeepTriageConfigured bool   `json:"deep_triage_configured"`
-	UpdatesAvailable     int    `json:"updates_available"`
-	AutoUpdateMode     string `json:"auto_update_mode"`
+	Posture              string               `json:"posture"` // calm | watch | action_needed
+	PostureReason        string               `json:"posture_reason"`
+	UpdatedAt            time.Time            `json:"updated_at"`
+	DemoMode             bool                 `json:"demo_mode"`
+	DemoScenarios        []DemoScenarioInfo   `json:"demo_scenarios,omitempty"`
+	Coverage             store.CoverageStats  `json:"coverage"`
+	Cache                store.CacheSummary   `json:"cache"`
+	Budget               decider.BudgetPolicy `json:"budget"`
+	AgentsSupported      int                  `json:"agents_supported"`
+	AgentsActive         int                  `json:"agents_active"`
+	WatchedConfigs       int                  `json:"watched_configs"`
+	TamperHealthy        bool                 `json:"tamper_healthy"`
+	ScoreAllSessions     bool                 `json:"score_all_sessions"`
+	WebGrounding         bool                 `json:"web_grounding"`
+	ZDRMode              bool                 `json:"zdr_mode"`
+	CriticalAlerts       int                  `json:"critical_alerts"`
+	HighAlerts           int                  `json:"high_alerts"`
+	OpenAlerts           int                  `json:"open_alerts"`
+	FeedbackCount        int                  `json:"feedback_count"`
+	GateEventsCount      int                  `json:"gate_events_count"`
+	PurplePassed         *bool                `json:"purple_passed,omitempty"`
+	PurpleSuitesPass     int                  `json:"purple_suites_pass"`
+	PurpleSuitesTotal    int                  `json:"purple_suites_total"`
+	AgentAPIConfigured   bool                 `json:"agent_api_configured"`
+	AgentAPIMode         string               `json:"agent_api_mode"`
+	DeepTriageConfigured bool                 `json:"deep_triage_configured"`
+	UpdatesAvailable     int                  `json:"updates_available"`
+	AutoUpdateMode       string               `json:"auto_update_mode"`
 }
 
 func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
@@ -471,26 +471,26 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 	}
 
 	resp := OverviewResponse{
-		Posture:          posture,
-		PostureReason:    postureReason,
-		UpdatedAt:        now,
-		DemoMode:         s.cfg.DemoMode,
-		DemoScenarios:    s.cfg.DemoScenarios,
-		Coverage:         cov,
-		Cache:            cacheStats,
-		Budget:           s.cfg.Budget,
-		AgentsSupported:  len(agents.BuiltInProfiles()),
-		AgentsActive:     len(activeAgentSet),
-		WatchedConfigs:   watchedCount,
-		TamperHealthy:    cov.TamperEvents == 0,
-		ScoreAllSessions: s.cfg.ScoreAllSessions,
-		WebGrounding:     s.cfg.WebGrounding,
-		ZDRMode:          s.cfg.ZDRMode,
-		CriticalAlerts:   crit,
-		HighAlerts:       high,
-		OpenAlerts:       openAlerts,
-		FeedbackCount:      len(feedback),
-		GateEventsCount:    len(gates),
+		Posture:              posture,
+		PostureReason:        postureReason,
+		UpdatedAt:            now,
+		DemoMode:             s.cfg.DemoMode,
+		DemoScenarios:        s.cfg.DemoScenarios,
+		Coverage:             cov,
+		Cache:                cacheStats,
+		Budget:               s.cfg.Budget,
+		AgentsSupported:      len(agents.BuiltInProfiles()),
+		AgentsActive:         len(activeAgentSet),
+		WatchedConfigs:       watchedCount,
+		TamperHealthy:        cov.TamperEvents == 0,
+		ScoreAllSessions:     s.cfg.ScoreAllSessions,
+		WebGrounding:         s.cfg.WebGrounding,
+		ZDRMode:              s.cfg.ZDRMode,
+		CriticalAlerts:       crit,
+		HighAlerts:           high,
+		OpenAlerts:           openAlerts,
+		FeedbackCount:        len(feedback),
+		GateEventsCount:      len(gates),
 		AgentAPIConfigured:   s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
 		AgentAPIMode:         s.agentAPIMode(),
 		DeepTriageConfigured: s.cfg.Triage != nil,
@@ -1007,9 +1007,9 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 
 	type agentCard struct {
 		agents.Profile
-		Installed      bool     `json:"installed"`
-		SessionCount   int      `json:"session_count"`
-		WatchedPaths   []string `json:"watched_paths"`
+		Installed    bool     `json:"installed"`
+		SessionCount int      `json:"session_count"`
+		WatchedPaths []string `json:"watched_paths"`
 	}
 	cards := make([]agentCard, 0, len(profiles))
 	for _, p := range profiles {
@@ -1066,7 +1066,7 @@ func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
 			lensCounts[lr]++
 			if lr == hunt.LensIDAlertTriage {
 				mode2Reviewed++
-				if dr.ChoiceVal("alert_disposition") == "CLOSE" {
+				if dr.ChoiceVal("alert_disposition") == "suppress_fp" {
 					mode2Suppressed++
 				}
 			}

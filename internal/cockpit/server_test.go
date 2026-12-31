@@ -15,6 +15,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
 	"github.com/jayanthkumarak/nightjar/internal/cockpit"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
+	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
 	"github.com/jayanthkumarak/nightjar/internal/store"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
@@ -99,6 +100,77 @@ func TestCockpitSSEBroadcastAndModesEndpoint(t *testing.T) {
 		if _, ok := modes[k]; !ok {
 			t.Fatalf("missing %s from /api/modes response", k)
 		}
+	}
+}
+
+// TestCockpitModesCountsSuppressFPDisposition pins the Mode 2 suppressed-FP
+// counter to the rubric's alert_disposition choice id "suppress_fp"
+// (internal/decider/rubric.go): a stored Guardian response carrying that
+// choice counts as suppressed, while the legacy "CLOSE" label must not.
+func TestCockpitModesCountsSuppressFPDisposition(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	deciderJSON := func(choice string) string {
+		b, _ := json.Marshal(decider.Response{
+			LensesRun: []string{hunt.LensIDAlertTriage},
+			Answers: map[string]decider.Answer{
+				"alert_disposition": {Type: "choice", Choice: choice},
+			},
+		})
+		return string(b)
+	}
+	for _, tc := range []struct{ id, choice string }{
+		{"alt_suppress_fp", "suppress_fp"},
+		{"alt_legacy_close", "CLOSE"},
+	} {
+		if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+			AlertID:       tc.id,
+			SessionKey:    "ses_" + tc.id,
+			SessionTreeID: "tree_" + tc.id,
+			Agent:         "claude-code",
+			Verdict:       "suspicious",
+			Severity:      "low",
+			SeverityFloor: "low",
+			Reason:        "test",
+			DeciderJSON:   deciderJSON(tc.choice),
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); err != nil {
+			t.Fatalf("UpsertAlert(%s): %v", tc.id, err)
+		}
+	}
+
+	srv, err := cockpit.New(cockpit.Config{Store: st, RepoRoot: "../.."})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	mResp, err := http.Get(ts.URL + "/api/modes")
+	if err != nil {
+		t.Fatalf("GET /api/modes: %v", err)
+	}
+	defer mResp.Body.Close()
+	var modes struct {
+		Mode2AlertTriage struct {
+			Reviewed     int `json:"reviewed"`
+			SuppressedFP int `json:"suppressed_fp"`
+		} `json:"mode2_alert_triage"`
+	}
+	if err := json.NewDecoder(mResp.Body).Decode(&modes); err != nil {
+		t.Fatalf("decode /api/modes: %v", err)
+	}
+	if modes.Mode2AlertTriage.Reviewed != 2 {
+		t.Fatalf("mode2 reviewed = %d, want 2", modes.Mode2AlertTriage.Reviewed)
+	}
+	if modes.Mode2AlertTriage.SuppressedFP != 1 {
+		t.Fatalf("mode2 suppressed_fp = %d, want 1 (suppress_fp counts, legacy CLOSE does not)", modes.Mode2AlertTriage.SuppressedFP)
 	}
 }
 

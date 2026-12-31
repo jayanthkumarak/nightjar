@@ -831,6 +831,7 @@ func cmdScan(args []string) error {
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
+	wireTriageExecStore(tri, st)
 
 	ctx := context.Background()
 	totalEvents, totalAlerts := 0, 0
@@ -1417,6 +1418,7 @@ func cmdCockpit(args []string) error {
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
 	tri := buildTriageRunner("auto", triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
+	wireTriageExecStore(tri, st)
 	updMgr := updater.NewManager(updater.Policy{
 		Mode:     parsedUpdMode,
 		Interval: parsedUpdInterval,

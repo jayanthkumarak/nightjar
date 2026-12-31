@@ -433,7 +433,13 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	// local deterministic floor alert only, zero external egress
 	// (no Guardian, no L2 triage, no L3 escalation).
 	if base.ShouldTriageL2 && p.cfg.Triage != nil && !hitsOnly {
-		if release, ok := p.cooldown.Acquire(ctx, sessionKey, p.now()); ok {
+		// Critical deterministic floors (SeverityFloor == "critical": a
+		// critical Numbat signal or DeterministicFloor hunt hit, per
+		// verdict.Evaluate) acquire a reserved priority triage slot so
+		// they are not starved behind routine sessions; all other
+		// sessions keep the plain Acquire path (priority=false).
+		priority := base.SeverityFloor == "critical"
+		if release, ok := p.cooldown.AcquirePriority(ctx, sessionKey, p.now(), priority); ok {
 			defer release()
 			pkt := triage.Packet{
 				SessionKey:    sessionKey,
