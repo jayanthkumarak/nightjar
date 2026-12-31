@@ -163,6 +163,33 @@ type CoverageStats struct {
 	DailyDeciderCost  UsageSummary   `json:"daily_decider_cost"`
 }
 
+// Triage stage statuses recorded for each L2/L3 attempt.
+const (
+	TriageStageStatusCompleted       = "completed"
+	TriageStageStatusFailed          = "failed"
+	TriageStageStatusSkippedCooldown = "skipped_cooldown"
+	TriageStageStatusNotConfigured   = "not_configured"
+	TriageStageStatusNotRequired     = "not_required"
+)
+
+// TriageStage is one durable record of an L2 or L3 triage attempt.
+type TriageStage struct {
+	ID          int64     `json:"id"`
+	SessionKey  string    `json:"session_key"`
+	Tier        string    `json:"tier"` // L2|L3
+	Provider    string    `json:"provider"`
+	Model       string    `json:"model"`
+	Status      string    `json:"status"` // completed|failed|skipped_cooldown|not_configured|not_required
+	Disposition string    `json:"disposition,omitempty"`
+	Severity    string    `json:"severity,omitempty"`
+	Confidence  *float64  `json:"confidence,omitempty"`
+	Headline    string    `json:"headline,omitempty"`
+	Summary     string    `json:"summary,omitempty"`
+	ErrorClass  string    `json:"error_class,omitempty"` // unavailable|timeout|error
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+}
+
 // AppendResult reports how many rows were newly inserted vs deduplicated.
 type AppendResult struct {
 	InsertedEvents     int
@@ -230,4 +257,7 @@ type Store interface {
 	GetTriageExecs(day string) (int, error)
 
 	Coverage(ctx context.Context, now time.Time) (CoverageStats, error)
+
+	RecordTriageStage(ctx context.Context, stage TriageStage) (int64, error)
+	GetTriageStages(ctx context.Context, sessionKey string) ([]TriageStage, error)
 }

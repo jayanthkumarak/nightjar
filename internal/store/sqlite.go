@@ -192,6 +192,25 @@ CREATE TABLE IF NOT EXISTS triage_exec_counters (
 	day   TEXT PRIMARY KEY,
 	execs INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS triage_stages (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_key   TEXT NOT NULL,
+	tier          TEXT NOT NULL,
+	provider      TEXT NOT NULL DEFAULT '',
+	model         TEXT NOT NULL DEFAULT '',
+	status        TEXT NOT NULL,
+	disposition   TEXT NOT NULL DEFAULT '',
+	severity      TEXT NOT NULL DEFAULT '',
+	confidence    REAL,
+	headline      TEXT NOT NULL DEFAULT '',
+	summary       TEXT NOT NULL DEFAULT '',
+	error_class   TEXT NOT NULL DEFAULT '',
+	started_at    TEXT NOT NULL DEFAULT '',
+	completed_at  TEXT NOT NULL DEFAULT '',
+	created_epoch INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_triage_stages_session ON triage_stages(session_key, id);
 `
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
@@ -328,6 +347,9 @@ func (s *SQLiteStore) PruneOldEvents(ctx context.Context, maxAge time.Duration) 
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.session_key = sessions.session_key)`); err != nil {
 		return n, fmt.Errorf("prune orphaned sessions: %w", err)
 	}
+	// Best-effort alongside the events prune: stage bookkeeping must not
+	// fail retention of the primary event store.
+	_, _ = s.db.ExecContext(ctx, "DELETE FROM triage_stages WHERE created_epoch > 0 AND ? > created_epoch", cutoff)
 	return n, nil
 }
 
@@ -1031,6 +1053,65 @@ func (s *SQLiteStore) UsageSince(ctx context.Context, provider string, since tim
 		provider, fmtTS(since)).
 		Scan(&sum.Calls, &sum.InputTokens, &sum.OutputTokens, &sum.CostUSD)
 	return sum, err
+}
+
+func (s *SQLiteStore) RecordTriageStage(ctx context.Context, stage TriageStage) (int64, error) {
+	epochAt := stage.CompletedAt
+	if epochAt.IsZero() {
+		epochAt = stage.StartedAt
+	}
+	var createdEpoch int64
+	if !epochAt.IsZero() {
+		createdEpoch = epochAt.Unix()
+	}
+	var confidence sql.NullFloat64
+	if stage.Confidence != nil {
+		confidence = sql.NullFloat64{Float64: *stage.Confidence, Valid: true}
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO triage_stages (session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, error_class, started_at, completed_at, created_epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		stage.SessionKey, stage.Tier, stage.Provider, stage.Model, stage.Status,
+		stage.Disposition, stage.Severity, confidence, stage.Headline, stage.Summary,
+		stage.ErrorClass, fmtTS(stage.StartedAt), fmtTS(stage.CompletedAt), createdEpoch)
+	if err != nil {
+		return 0, fmt.Errorf("record triage stage: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("record triage stage id: %w", err)
+	}
+	return id, nil
+}
+
+func (s *SQLiteStore) GetTriageStages(ctx context.Context, sessionKey string) ([]TriageStage, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, error_class, started_at, completed_at
+		FROM triage_stages WHERE session_key = ? ORDER BY id ASC`, sessionKey)
+	if err != nil {
+		return nil, fmt.Errorf("get triage stages: %w", err)
+	}
+	defer rows.Close()
+	var out []TriageStage
+	for rows.Next() {
+		var st TriageStage
+		var confidence sql.NullFloat64
+		var started, completed string
+		if err := rows.Scan(&st.ID, &st.SessionKey, &st.Tier, &st.Provider, &st.Model, &st.Status, &st.Disposition, &st.Severity, &confidence, &st.Headline, &st.Summary, &st.ErrorClass, &started, &completed); err != nil {
+			return nil, fmt.Errorf("scan triage stage: %w", err)
+		}
+		if confidence.Valid {
+			v := confidence.Float64
+			st.Confidence = &v
+		}
+		st.StartedAt = parseTS(started)
+		st.CompletedAt = parseTS(completed)
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("get triage stages: %w", err)
+	}
+	return out, nil
 }
 
 // IncrTriageExecs atomically increments the persisted muse triage exec

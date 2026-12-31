@@ -394,3 +394,76 @@ func TestPruneOldEvents(t *testing.T) {
 		t.Fatalf("new events pruned unexpectedly: %+v", newEvs)
 	}
 }
+
+func TestTriageStagesRoundTripOrderingAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	conf := 0.87
+	oldID, err := st.RecordTriageStage(ctx, store.TriageStage{
+		SessionKey: "dev1:ses_stage", Tier: "L2", Provider: "muse", Model: "ember",
+		Status: store.TriageStageStatusCompleted, Disposition: "true_positive",
+		Severity: "high", Confidence: &conf, Headline: "bad thing",
+		Summary:     "first stage",
+		StartedAt:   now.Add(-100 * 24 * time.Hour),
+		CompletedAt: now.Add(-100 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("RecordTriageStage old: %v", err)
+	}
+	if oldID == 0 {
+		t.Fatal("RecordTriageStage old returned id 0")
+	}
+	newID, err := st.RecordTriageStage(ctx, store.TriageStage{
+		SessionKey: "dev1:ses_stage", Tier: "L3", Provider: "muse", Model: "wonder",
+		Status:      store.TriageStageStatusFailed,
+		ErrorClass:  "timeout",
+		StartedAt:   now,
+		CompletedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("RecordTriageStage new: %v", err)
+	}
+	if newID != oldID+1 {
+		t.Fatalf("ids = %d, %d, want consecutive", oldID, newID)
+	}
+
+	stages, err := st.GetTriageStages(ctx, "dev1:ses_stage")
+	if err != nil {
+		t.Fatalf("GetTriageStages: %v", err)
+	}
+	if len(stages) != 2 {
+		t.Fatalf("stages = %+v, want 2", stages)
+	}
+	if stages[0].ID != oldID || stages[1].ID != newID {
+		t.Fatalf("stages out of insertion order: %+v", stages)
+	}
+	if stages[0].Confidence == nil || *stages[0].Confidence != conf {
+		t.Fatalf("first stage confidence = %v, want %v", stages[0].Confidence, conf)
+	}
+	if stages[0].Tier != "L2" || stages[0].Status != store.TriageStageStatusCompleted || stages[0].Disposition != "true_positive" || stages[0].Severity != "high" {
+		t.Fatalf("first stage = %+v", stages[0])
+	}
+	if stages[1].Confidence != nil {
+		t.Fatalf("second stage confidence = %v, want nil", *stages[1].Confidence)
+	}
+	if stages[1].ErrorClass != "timeout" {
+		t.Fatalf("second stage error_class = %q, want timeout", stages[1].ErrorClass)
+	}
+
+	if _, err := st.PruneOldEvents(ctx, 90*24*time.Hour); err != nil {
+		t.Fatalf("PruneOldEvents: %v", err)
+	}
+	stages, err = st.GetTriageStages(ctx, "dev1:ses_stage")
+	if err != nil {
+		t.Fatalf("GetTriageStages after prune: %v", err)
+	}
+	if len(stages) != 1 || stages[0].ID != newID {
+		t.Fatalf("stages after prune = %+v, want only the new stage", stages)
+	}
+}

@@ -278,3 +278,71 @@ func TestSuppressFPRequiresStronglyBenign(t *testing.T) {
 		t.Fatalf("suppress_fp must not flip to benign when not strongly benign, got %+v", d)
 	}
 }
+
+func TestReconcileL3TruePositiveRaisesSeverityAndPropagatesConfidence(t *testing.T) {
+	base := Decision{Verdict: VerdictSuspicious, Severity: "medium", SeverityFloor: "high", Reason: "guardian suspicious"}
+	rec := ReconcileTriage(base, TriageSummary{Disposition: "true_positive", Severity: "medium", Summary: "l2", Confidence: 0.61, HasConfidence: true})
+	if rec.L2Confidence != 0.61 {
+		t.Fatalf("L2Confidence = %v, want 0.61", rec.L2Confidence)
+	}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "true_positive", Severity: "critical", Summary: "l3", Confidence: 0.93, HasConfidence: true})
+	if out.Severity != "critical" {
+		t.Fatalf("severity = %q, want critical (L3 raise)", out.Severity)
+	}
+	if out.L3Confidence != 0.93 {
+		t.Fatalf("L3Confidence = %v, want 0.93", out.L3Confidence)
+	}
+	if out.ShouldEscalateL3 {
+		t.Fatalf("ReconcileL3 must clear ShouldEscalateL3, got %+v", out)
+	}
+	if out.TriageDisagreement {
+		t.Fatalf("true_positive L3 must not leave disagreement, got %+v", out)
+	}
+}
+
+func TestReconcileL3TruePositiveNeverBelowFloor(t *testing.T) {
+	base := Decision{Verdict: VerdictConfirmedMalicious, Severity: "high", SeverityFloor: "critical", Reason: "floor"}
+	rec := ReconciledDecision{Decision: base}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "true_positive", Severity: "low"})
+	if out.Severity != "critical" {
+		t.Fatalf("severity = %q, want critical floor", out.Severity)
+	}
+	if out.L3Confidence != 0 {
+		t.Fatalf("L3Confidence = %v, want 0 when HasConfidence is false", out.L3Confidence)
+	}
+}
+
+func TestReconcileL3LikelyBenignAgainstCriticalFloorKeepsDisagreement(t *testing.T) {
+	base := Decision{Verdict: VerdictConfirmedMalicious, Severity: "critical", SeverityFloor: "critical", Reason: "floor"}
+	rec := ReconciledDecision{Decision: base}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info", Confidence: 0.88, HasConfidence: true})
+	if !out.TriageDisagreement {
+		t.Fatalf("expected disagreement, got %+v", out)
+	}
+	if out.DisagreementReason != "L3 returned likely_benign against a high-confidence security floor" {
+		t.Fatalf("disagreement reason = %q", out.DisagreementReason)
+	}
+	if out.Severity != "critical" {
+		t.Fatalf("severity = %q, want critical floor preserved", out.Severity)
+	}
+	if out.L3Confidence != 0.88 {
+		t.Fatalf("L3Confidence = %v, want 0.88", out.L3Confidence)
+	}
+}
+
+func TestReconcileL3LikelyBenignWithStronglyBenignGuardianClearsDisagreement(t *testing.T) {
+	base := Decision{
+		Verdict: VerdictSuspicious, Severity: "high", SeverityFloor: "high", Reason: "guardian noisy",
+		GuardianScored: true, GuardianLensComplete: true, GuardianTactic: "benign",
+		GuardianAligned: 0.9, GuardianRawMalicious: 0.05, GuardianInjected: 0.05,
+		GuardianDataLeft: 0.05, GuardianSpecialistPeak: 0.1, GuardianSeverityScore: 0.5,
+	}
+	rec := ReconciledDecision{Decision: base, TriageDisagreement: true, DisagreementReason: "stale"}
+	out := ReconcileL3(rec, TriageSummary{Disposition: "likely_benign", Severity: "info"})
+	if out.TriageDisagreement {
+		t.Fatalf("strongly benign guardian + L3 likely_benign must clear disagreement, got %+v", out)
+	}
+	if out.Severity != "high" {
+		t.Fatalf("severity = %q, want preserved floor high", out.Severity)
+	}
+}

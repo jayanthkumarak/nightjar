@@ -303,6 +303,42 @@ func (p *Pipeline) Watch(ctx context.Context, interval time.Duration, onCycle fu
 	}
 }
 
+func providerName(runner triage.Runner, tier string) string {
+	if runner == nil {
+		return "unknown"
+	}
+	switch runner.(type) {
+	case *triage.MuseRunner:
+		return "muse"
+	case *triage.OMPRunner:
+		return "omp"
+	case *triage.AgentAPIRunner:
+		return "perplexity-agent"
+	case *triage.OpenAICompatRunner:
+		return "openai-compat"
+	}
+	if tiered, ok := runner.(interface {
+		Tiers() (triage.Runner, triage.Runner)
+	}); ok {
+		l2, l3 := tiered.Tiers()
+		if strings.EqualFold(tier, "L3") {
+			return providerName(l3, tier)
+		}
+		return providerName(l2, tier)
+	}
+	return "unknown"
+}
+
+func errorClass(err error) string {
+	if errors.Is(err, triage.ErrTriageUnavailable) {
+		return "unavailable"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "error"
+}
+
 // EvaluateSession executes the full local threat-hunt -> redact -> Guardian L1
 // -> verdict floor -> Muse L2/L3 triage -> AlertSink chain for sessionKey.
 func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (SessionOutcome, error) {
@@ -439,7 +475,37 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 		// they are not starved behind routine sessions; all other
 		// sessions keep the plain Acquire path (priority=false).
 		priority := base.SeverityFloor == "critical"
-		if release, ok := p.cooldown.AcquirePriority(ctx, sessionKey, p.now(), priority); ok {
+		recordStage := func(tier, status string, started, completed time.Time, report *triage.Report, runErr error) {
+			stage := store.TriageStage{
+				SessionKey:  sessionKey,
+				Tier:        tier,
+				Provider:    providerName(p.cfg.Triage, tier),
+				Status:      status,
+				StartedAt:   started,
+				CompletedAt: completed,
+			}
+			if report != nil {
+				stage.Model = report.Model
+				stage.Disposition = report.TriageDisposition
+				stage.Severity = report.Severity
+				stage.Headline = report.Headline
+				stage.Summary = report.Summary
+				conf := report.Confidence
+				stage.Confidence = &conf
+			}
+			if runErr != nil {
+				stage.ErrorClass = errorClass(runErr)
+			}
+			// Best-effort: alert emission must not fail on stage
+			// bookkeeping; the scoring update below surfaces real
+			// DB failures.
+			_, _ = p.cfg.Store.RecordTriageStage(ctx, stage)
+		}
+		release, acquired := p.cooldown.AcquirePriority(ctx, sessionKey, p.now(), priority)
+		if !acquired {
+			now := p.now()
+			recordStage("L2", store.TriageStageStatusSkippedCooldown, now, now, nil, nil)
+		} else {
 			defer release()
 			pkt := triage.Packet{
 				SessionKey:    sessionKey,
@@ -451,13 +517,17 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 				FullEvents:    keptEvents,
 				IgnorePaths:   p.cfg.IgnorePaths,
 			}
+			l2Start := p.now()
 			l2, err := p.cfg.Triage.RunL2(ctx, pkt)
 			if err == nil {
 				out.L2Report = &l2
+				recordStage("L2", store.TriageStageStatusCompleted, l2Start, p.now(), &l2, nil)
 				reconciled = verdict.ReconcileTriage(base, verdict.TriageSummary{
-					Disposition: l2.TriageDisposition,
-					Severity:    l2.Severity,
-					Summary:     l2.Summary,
+					Disposition:   l2.TriageDisposition,
+					Severity:      l2.Severity,
+					Summary:       l2.Summary,
+					Confidence:    l2.Confidence,
+					HasConfidence: true,
 				})
 				if reconciled.ShouldEscalateL3 {
 					pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
@@ -466,17 +536,42 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 						reason = fmt.Sprintf("selective L3 deep investigation (L2=%s, severity=%s, guardian_malicious=%.2f)",
 							l2.TriageDisposition, reconciled.Severity, base.GuardianRawMalicious)
 					}
+					l3Start := p.now()
 					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, &l2, reason)
 					if err3 == nil {
 						out.L3Report = &l3
+						recordStage("L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
+						reconciled = verdict.ReconcileL3(reconciled, verdict.TriageSummary{
+							Disposition:   l3.TriageDisposition,
+							Severity:      l3.Severity,
+							Summary:       l3.Summary,
+							Confidence:    l3.Confidence,
+							HasConfidence: true,
+						})
+					} else {
+						recordStage("L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
 					}
 				}
-			} else if base.ShouldEscalateL3 {
-				// Even if L2 errors on a critical incident, escalate straight to L3.
-				pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
-				l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
-				if err3 == nil {
-					out.L3Report = &l3
+			} else {
+				recordStage("L2", store.TriageStageStatusFailed, l2Start, p.now(), nil, err)
+				if base.ShouldEscalateL3 {
+					// Even if L2 errors on a critical incident, escalate straight to L3.
+					pkt.WebIntel = replaceIgnoredPaths(p.prefetchL3WebIntel(ctx, keptEvents, slice.Content), p.cfg.IgnorePaths)
+					l3Start := p.now()
+					l3, err3 := p.cfg.Triage.RunL3(ctx, pkt, nil, "L2 unavailable on critical floor")
+					if err3 == nil {
+						out.L3Report = &l3
+						recordStage("L3", store.TriageStageStatusCompleted, l3Start, p.now(), &l3, nil)
+						reconciled = verdict.ReconcileL3(reconciled, verdict.TriageSummary{
+							Disposition:   l3.TriageDisposition,
+							Severity:      l3.Severity,
+							Summary:       l3.Summary,
+							Confidence:    l3.Confidence,
+							HasConfidence: true,
+						})
+					} else {
+						recordStage("L3", store.TriageStageStatusFailed, l3Start, p.now(), nil, err3)
+					}
 				}
 			}
 		}

@@ -40,6 +40,8 @@ type Decision struct {
 	GuardianLensComplete   bool               `json:"guardian_lens_complete"`
 	GuardianLenses         []string           `json:"guardian_lenses,omitempty"`
 	GuardianLensScores     map[string]float64 `json:"guardian_lens_scores,omitempty"`
+	L2Confidence           float64            `json:"l2_confidence,omitempty"`
+	L3Confidence           float64            `json:"l3_confidence,omitempty"`
 	ShouldTriageL2         bool               `json:"should_triage_l2"`
 	ShouldEscalateL3       bool               `json:"should_escalate_l3"`
 	DegradedReason         string             `json:"degraded_reason,omitempty"`
@@ -80,9 +82,11 @@ func (d Decision) GuardianStronglyBenign() bool {
 // TriageSummary is the minimal view of an L2 triage report needed for
 // reconciliation and disagreement detection.
 type TriageSummary struct {
-	Disposition string // true_positive | likely_benign | needs_review
-	Severity    string
-	Summary     string
+	Disposition   string // true_positive | likely_benign | needs_review
+	Severity      string
+	Summary       string
+	Confidence    float64
+	HasConfidence bool
 }
 
 // ReconciledDecision is the final post-L2 verdict with floor enforcement
@@ -316,6 +320,9 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 	// Reset L3 flag so selective post-L2 routing governs escalation rather than
 	// unconditionally consulting Wonder on every critical/high rule match.
 	out.ShouldEscalateL3 = false
+	if l2.HasConfidence {
+		out.L2Confidence = l2.Confidence
+	}
 
 	// Never let L2 drop severity below the deterministic floor.
 	if SeverityRank(l2.Severity) > SeverityRank(out.Severity) {
@@ -330,9 +337,9 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 		SeverityRank(base.SeverityFloor) >= SeverityRank("high")
 
 	if strings.EqualFold(l2.Disposition, "likely_benign") {
-		// When BOTH independent Perplexity Guardian (across lenses) AND L2 agree
-		// the session is benign developer activity, do NOT wake Wonder L3 or raise
-		// a false disagreement alarm. The audit record and floor remain visible.
+		// When Guardian and L2 agree the session is benign developer
+		// activity, do NOT wake Wonder L3 or raise a false disagreement alarm.
+		// The audit record and floor remain visible.
 		if base.GuardianStronglyBenign() {
 			if out.Reason != "" {
 				out.Reason += "; guardian+l2 benign consensus"
@@ -379,5 +386,62 @@ func ReconcileTriage(base Decision, l2 TriageSummary) ReconciledDecision {
 		return out
 	}
 
+	return out
+}
+
+// ReconcileL3 folds an L3 triage summary into the post-L2 decision. Like
+// ReconcileTriage, L3 can raise severity but never below the deterministic
+// floor; an L3 likely_benign against a high-confidence floor stays a loud
+// disagreement instead of a silent suppression.
+func ReconcileL3(base ReconciledDecision, l3 TriageSummary) ReconciledDecision {
+	out := base
+	out.ShouldEscalateL3 = false
+	if l3.HasConfidence {
+		out.L3Confidence = l3.Confidence
+	}
+	if SeverityRank(l3.Severity) > SeverityRank(out.Severity) {
+		out.Severity = strings.ToLower(l3.Severity)
+	}
+	if SeverityRank(out.SeverityFloor) > SeverityRank(out.Severity) {
+		out.Severity = out.SeverityFloor
+	}
+	highConfidence := base.Verdict == VerdictConfirmedMalicious ||
+		base.GuardianMalicious >= 0.75 ||
+		SeverityRank(base.SeverityFloor) >= SeverityRank("high")
+	if strings.EqualFold(l3.Disposition, "likely_benign") {
+		if base.GuardianStronglyBenign() {
+			out.TriageDisagreement = false
+			out.DisagreementReason = ""
+			if out.Reason != "" {
+				out.Reason += "; guardian+l2+l3 benign consensus"
+			} else {
+				out.Reason = "guardian+l2+l3 benign consensus"
+			}
+			return out
+		}
+		if highConfidence {
+			out.TriageDisagreement = true
+			out.DisagreementReason = "L3 returned likely_benign against a high-confidence security floor"
+			return out
+		}
+		out.TriageDisagreement = false
+		out.DisagreementReason = ""
+		if out.Reason != "" {
+			out.Reason += "; L3 likely_benign"
+		} else {
+			out.Reason = "L3 likely_benign"
+		}
+		return out
+	}
+	// Preserve any L2 disagreement flag: the conflict happened and stays
+	// visible; the L3 disposition resolves it in the reason trail.
+	disp := strings.ToLower(strings.TrimSpace(l3.Disposition))
+	if disp != "" {
+		if out.Reason != "" {
+			out.Reason += "; L3 " + disp
+		} else {
+			out.Reason = "l3 " + disp
+		}
+	}
 	return out
 }
