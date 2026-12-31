@@ -110,3 +110,39 @@ These cannot be safely defaulted by implementers:
 6. Capsem proof only when its decisions above are answered.
 
 Every milestone lands with tests named in its bullets, full `make test` + `make purple` green, and docs updated in the same change. No milestone ships on a dry-run or a mocked boundary alone.
+
+## v1.2 wishlist (parked 31 Dec 2026, post-rc.1)
+
+Decisions above superseded where noted: license = Apache-2.0 (done), first tag
+`v1.0.0-rc.1` cut, Windows = Preview, watch triage default `auto` / fresh
+installs use `nightjar init` (proposed `off`).
+
+### API-only analysis mode
+
+Goal: Nightjar quality should not depend on locally installed agent CLIs or a
+personal subscription. One API key (any OpenAI-compatible provider the operator
+chooses, e.g. a single aggregator key) drives L1 Guardian + L2 + L3 over HTTPS;
+local `muse`/`omp` subprocess runners become optional fallbacks, not requirements.
+
+- [ ] `triage.provider: api` profile in config.yaml: base URL + env-var key
+      reference (never raw secrets), per-tier models, the existing SSRF/redirect/
+      TLS guards from the generic HTTP runner.
+- [ ] Installer/init flow asks for ONE key (name only; value set in env/keychain),
+      validates with a cheap live probe, and reports per-provider health in Cockpit.
+- [ ] Unified metering: Guardian + L2 + L3 usage in one budget view with
+      measured/estimated/unknown cost status (no fake $0 for unpriced models).
+- [ ] Offline/air-gap mode stays first-class: `off` remains a supported,
+      honest state — API-only must never become API-mandatory.
+- [ ] Self-observation hygiene: when triage runs via local CLIs, mark those
+      sessions so Nightjar's own analysis traffic is distinguishable from user
+      agent traffic in Activity (188 of 447 muse-code sessions on the reference
+      laptop are Nightjar triage packets recorded by Numbat hooks).
+
+### Other parked items
+
+- [ ] Windows GA graduation criteria: full-suite windows CI (minus waived
+      shell-fixture packages), installer happy-path on clean hosts, ACL review.
+- [ ] Capsem v1.5 track (see assessment): read-only adapter proof on a
+      disposable VM before any Option B commitment.
+- [ ] Multi-host/fleet forwarding (signed, authenticated) — only with the
+      Cockpit control-auth decision resolved.
