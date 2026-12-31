@@ -1,4 +1,4 @@
-.PHONY: build demo up cockpit doctor update update-check test purple lint sast secret-scan clean help
+.PHONY: build demo up cockpit doctor update update-check test purple lint sast security verify secret-scan clean help
 
 help:
 	@echo "build        - compile bin/nightjar and all packages"
@@ -12,6 +12,8 @@ help:
 	@echo "purple       - run the 5-suite local purple-team pentest harness"
 	@echo "lint         - run golangci-lint if installed, else go vet"
 	@echo "sast         - run OpenGrep SAST security rules (.opengrep/nightjar.yaml)"
+	@echo "security     - lint + SAST + govulncheck (if installed); secret-scan and CI CodeQL run separately"
+	@echo "verify       - build + test + lint + SAST"
 	@echo "secret-scan  - scan git history for secrets with pinned gitleaks"
 	@echo "clean        - remove compiled binaries"
 
@@ -51,6 +53,12 @@ sast:
 	@bin=$$(command -v opengrep 2>/dev/null || ([ -x "$$HOME/.local/bin/opengrep" ] && echo "$$HOME/.local/bin/opengrep") || true); \
 	if [ -z "$$bin" ]; then echo "opengrep not found; install v2.2.0 to ~/.local/bin/opengrep" >&2; exit 1; fi; \
 	"$$bin" scan --config .opengrep/nightjar.yaml --error cmd internal policy scripts site
+
+security: lint sast
+	@if command -v govulncheck >/dev/null 2>&1; then govulncheck ./...; else echo "govulncheck not installed; skipping (CI runs govulncheck — see .github/workflows/ci.yml)"; fi
+	@echo "security: lint + sast + govulncheck done; run 'make secret-scan' for secrets and see .github/workflows/codeql.yml for CI CodeQL"
+
+verify: build test lint sast
 
 clean:
 	rm -rf bin

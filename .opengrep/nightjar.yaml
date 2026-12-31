@@ -49,3 +49,99 @@ rules:
     severity: ERROR
     message: "Never use blind curl-pipe-shell in Nightjar scripts; download to temp and verify checksums first."
     pattern-regex: "curl[^\\n|]*\\|\\s*(sh|bash)\\b"
+
+  - id: nightjar.go.http-server-missing-read-header-timeout
+    languages: [go]
+    severity: ERROR
+    message: "http.Server literals must set ReadHeaderTimeout (Slowloris defense); every Nightjar server in cmd/nightjar and internal/cockpit sets it."
+    paths:
+      exclude:
+        - "**/*_test.go"
+    patterns:
+      - pattern: "&http.Server{...}"
+      - pattern-not: "&http.Server{..., ReadHeaderTimeout: $T, ...}"
+
+  - id: nightjar.go.weak-tls-min-version
+    languages: [go]
+    severity: ERROR
+    message: "TLS 1.0/1.1 and SSLv3 are forbidden; Nightjar requires TLS 1.2 or higher (tls.VersionTLS12+)."
+    pattern-either:
+      - pattern: tls.VersionTLS10
+      - pattern: tls.VersionTLS11
+      - pattern: tls.VersionSSL30
+
+  - id: nightjar.go.world-writable-permissions
+    languages: [go]
+    severity: ERROR
+    message: "World-writable permissions (0666/0777) violate Nightjar's 0600 files / 0700 directories privacy invariant."
+    pattern-either:
+      - pattern: os.WriteFile($P, $D, 0o666)
+      - pattern: os.WriteFile($P, $D, 0666)
+      - pattern: os.WriteFile($P, $D, 0o777)
+      - pattern: os.WriteFile($P, $D, 0777)
+      - pattern: os.Chmod($P, 0o666)
+      - pattern: os.Chmod($P, 0666)
+      - pattern: os.Chmod($P, 0o777)
+      - pattern: os.Chmod($P, 0777)
+      - pattern: $F.Chmod(0o666)
+      - pattern: $F.Chmod(0666)
+      - pattern: $F.Chmod(0o777)
+      - pattern: $F.Chmod(0777)
+
+  - id: nightjar.go.unsafe-html-template
+    languages: [go]
+    severity: ERROR
+    message: "template.HTML/JS/URL bypasses html/template/contextual escaping; never wrap untrusted data in these types."
+    pattern-either:
+      - pattern: template.HTML(...)
+      - pattern: template.JS(...)
+      - pattern: template.URL(...)
+
+  - id: nightjar.go.exec-command-shell-var
+    languages: [go]
+    severity: ERROR
+    message: "Never invoke a shell with a non-literal -c script; pass fixed argv arrays to exec.Command/exec.CommandContext."
+    paths:
+      exclude:
+        - "**/*_test.go"
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", $X)
+          - pattern: exec.Command("/bin/sh", "-c", $X)
+          - pattern: exec.Command("bash", "-c", $X)
+          - pattern: exec.Command("/bin/bash", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "sh", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "bash", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "/bin/bash", "-c", $X)
+      - pattern-not: exec.Command("sh", "-c", "...")
+      - pattern-not: exec.Command("/bin/sh", "-c", "...")
+      - pattern-not: exec.Command("bash", "-c", "...")
+      - pattern-not: exec.Command("/bin/bash", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "sh", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "/bin/sh", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "bash", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "/bin/bash", "-c", "...")
+
+  - id: nightjar.go.unbounded-http-default-client
+    languages: [go]
+    severity: ERROR
+    message: "http.DefaultClient and timeout-less http.Client literals have no request deadline; construct an http.Client with an explicit Timeout."
+    paths:
+      exclude:
+        - "**/*_test.go"
+    patterns:
+      - pattern-either:
+          - pattern: http.DefaultClient
+          - pattern: "&http.Client{}"
+          - pattern: "&http.Client{...}"
+      - pattern-not: "&http.Client{..., Timeout: $T, ...}"
+
+  - id: nightjar.web.unsafe-target-blank
+    languages: [html, javascript]
+    severity: ERROR
+    message: 'Links with target="_blank" must carry rel="noopener" to prevent reverse tabnabbing.'
+    patterns:
+      - pattern-regex: '(?i)\x3ca\b[^\x3e]*\btarget\s*=\s*.?_blank.?[^\x3e]*\x3e'
+      - pattern-not-regex: '(?i)\x3ca\b[^\x3e]*\btarget\s*=\s*.?_blank.?[^\x3e]*\brel\s*=\s*.?[^\x3e]*\bnoopener\b[^\x3e]*\x3e'
+      - pattern-not-regex: '(?i)\x3ca\b[^\x3e]*\brel\s*=\s*.?[^\x3e]*\bnoopener\b[^\x3e]*\btarget\s*=\s*.?_blank.?[^\x3e]*\x3e'

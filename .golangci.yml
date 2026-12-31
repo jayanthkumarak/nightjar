@@ -1,3 +1,88 @@
 version: "2"
+
 run:
   timeout: 5m
+
+# Nightjar lint gate (golangci-lint v2 schema).
+# `standard` supplies govet, errcheck, staticcheck, ineffassign, unused.
+# The extra linters below add body/rows/SQL resource discipline, wrapped-error
+# checking, and gosec security checks. `make lint` falls back to `go vet`
+# when golangci-lint is not installed; CI runs the vet path today, so this
+# file hardens the local/CI lint gate without changing that fallback.
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - nilerr
+    - rowserrcheck
+    - sqlclosecheck
+  settings:
+    gosec:
+      excludes:
+        # G101: identifiers such as LensIDCredentialCloudEgress trip the
+        # hardcoded-credentials heuristic; gitleaks (make secret-scan / CI
+        # secret-scan job) is the authoritative secret gate.
+        - G101
+        # G104: unhandled errors; errcheck covers this, and the remaining
+        # gosec hits are deliberate best-effort Close/Remove calls on
+        # already-failing error paths.
+        - G104
+        # G115: integer conversions in internal/store are bounded by
+        # validated pagination/limit values before conversion.
+        - G115
+        # G117: marshaled struct fields whose names match the secret
+        # heuristic (e.g. SessionKey) are identifiers, not credentials.
+        - G117
+        # G118: the Cockpit server shutdown goroutine intentionally lives
+        # for the server's lifetime and is not a leaked request context.
+        - G118
+        # G202: SQL in internal/store is built from compile-time column
+        # constants with bound '?' parameters for every value; the OpenGrep
+        # nightjar.go.sql-string-concat rule bans fmt.Sprintf interpolation.
+        - G202
+        # G204: subprocesses use validated/configured binary paths with
+        # argv arrays, never shell interpolation (see the OpenGrep
+        # exec-command-shell-var rules).
+        - G204
+        # G301/G302/G306: gosec's 0750/0600 ceilings flag Nightjar's
+        # deliberate 0700 state directories, 0755 installed executables,
+        # and 0644 demo/purple fixture files. The privacy invariant that
+        # matters (0600 credential/state files, 0700 ~/.nightjar) is
+        # enforced by the world-writable-permissions OpenGrep rule.
+        - G301
+        - G302
+        - G306
+        # G304/G703: file paths are derived from the operator's repo/home
+        # roots and validated before use throughout cmd/ and internal/.
+        - G304
+        - G703
+    gocritic:
+      # Diagnostic and performance checks only; style/opinionated tags are
+      # left off to keep the gate high-signal on this codebase.
+      enabled-tags:
+        - diagnostic
+        - performance
+      disabled-checks:
+        - hugeParam
+        - rangeValCopy
+    errorlint:
+      errorf: true
+      errorf-multi: true
+      asserts: true
+      # Deliberate sentinel equality is used for errors the SQLite driver
+      # and stdlib return unwrapped (sql.ErrNoRows, http.ErrServerClosed,
+      # bufio.ErrBufferFull); %w wrapping above is still enforced.
+      comparison: false
+  exclusions:
+    generated: lax
+    rules:
+      # Tests routinely ignore close/read errors and use httptest helpers;
+      # keep errcheck/gosec/bodyclose focused on production code.
+      - path: '(_test\.go)$'
+        linters:
+          - bodyclose
+          - errcheck
+          - gosec
