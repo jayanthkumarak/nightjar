@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"io"
 	"os"
 	"os/exec"
@@ -392,5 +393,45 @@ func TestVersionCommand(t *testing.T) {
 	want := fmt.Sprintf("nightjar %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	if got := buf.String(); got != want {
 		t.Fatalf("runVersion output = %q, want %q", got, want)
+	}
+}
+
+// Per-tier provider overrides win over the shared --triage mode: with both
+// tiers off (overriding the muse default) the tiered builder yields no
+// runner at all, without constructing (or running) any muse binary.
+func TestBuildTieredTriageRunnerBothTiersOff(t *testing.T) {
+	runner, err := buildTieredTriageRunner("muse", "off", "off", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{})
+	if err != nil {
+		t.Fatalf("buildTieredTriageRunner: %v", err)
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil when both tiers are off", runner)
+	}
+}
+
+// A perplexity-agent tier with no configured Agent API client resolves to
+// a nil tier; with the other tier off the overall runner is nil.
+func TestBuildTieredTriageRunnerPerplexityAgentWithoutClientIsNil(t *testing.T) {
+	runner, err := buildTieredTriageRunner("muse", "off", "perplexity-agent", triage.DefaultL2Model, triage.DefaultL3Model, nil, triage.OpenAICompatConfig{})
+	if err != nil {
+		t.Fatalf("buildTieredTriageRunner: %v", err)
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil when L3 has no Agent API client and L2 is off", runner)
+	}
+}
+
+// An invalid openai-compat configuration surfaces as a build error rather
+// than a silently missing runner.
+func TestBuildTieredTriageRunnerOpenAICompatBadConfigErrors(t *testing.T) {
+	runner, err := buildTieredTriageRunner("off", "openai-compat", "off", "l2-model", "l3-model", nil, triage.OpenAICompatConfig{
+		BaseURL: "http://example.com",
+		ModelL2: "compat-model",
+	})
+	if err == nil {
+		t.Fatal("buildTieredTriageRunner with http non-loopback openai-compat BaseURL: expected error, got nil")
+	}
+	if runner != nil {
+		t.Fatalf("runner = %T, want nil on openai-compat build error", runner)
 	}
 }

@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -488,5 +489,63 @@ func TestStageCaseWorkspaceDropsTextOnlyIgnoredEvents(t *testing.T) {
 	timeline3, _ := readStaged(t, caseDir3)
 	if !strings.Contains(timeline3, ignoredCanary) {
 		t.Fatalf("expected event kept when no ignores configured, got:\n%s", timeline3)
+	}
+}
+
+type tieredFakeRunner struct {
+	l2Report Report
+	l3Report Report
+	l2Calls  int
+	l3Calls  int
+}
+
+func (f *tieredFakeRunner) RunL2(_ context.Context, _ Packet) (Report, error) {
+	f.l2Calls++
+	return f.l2Report, nil
+}
+
+func (f *tieredFakeRunner) RunL3(_ context.Context, _ Packet, _ *Report, _ string) (Report, error) {
+	f.l3Calls++
+	return f.l3Report, nil
+}
+
+func TestTieredRunnerDelegatesPerTierAndMissingTierUnavailable(t *testing.T) {
+	wantL2 := Report{TriageDisposition: "likely_benign", Severity: "info", Summary: "report A"}
+	fake := &tieredFakeRunner{l2Report: wantL2}
+	runner := NewTieredRunner(fake, nil)
+
+	got, err := runner.RunL2(context.Background(), Packet{SessionKey: "ses_tiered"})
+	if err != nil {
+		t.Fatalf("RunL2: %v", err)
+	}
+	if got.TriageDisposition != wantL2.TriageDisposition || got.Severity != wantL2.Severity || got.Summary != wantL2.Summary {
+		t.Fatalf("RunL2 = %+v, want report A %+v", got, wantL2)
+	}
+	if fake.l2Calls != 1 {
+		t.Fatalf("l2Calls = %d, want 1", fake.l2Calls)
+	}
+
+	if _, err := runner.RunL3(context.Background(), Packet{SessionKey: "ses_tiered"}, &got, "esc"); !errors.Is(err, ErrTriageUnavailable) {
+		t.Fatalf("RunL3 with nil L3 err = %v, want ErrTriageUnavailable", err)
+	}
+	if fake.l3Calls != 0 {
+		t.Fatalf("l3Calls = %d, want 0 (nil tier must not delegate)", fake.l3Calls)
+	}
+
+	// Same runner for both tiers is returned directly.
+	if same := NewTieredRunner(fake, fake); same != Runner(fake) {
+		t.Fatalf("NewTieredRunner(fake, fake) = %T, want the fake itself", same)
+	}
+
+	// Tiers exposes the underlying per-tier runners for exec-store wiring.
+	tiered, ok := runner.(interface {
+		Tiers() (Runner, Runner)
+	})
+	if !ok {
+		t.Fatalf("tiered runner %T does not expose Tiers()", runner)
+	}
+	l2Tier, l3Tier := tiered.Tiers()
+	if l2Tier != Runner(fake) || l3Tier != nil {
+		t.Fatalf("Tiers() = (%T, %T), want (fake, nil)", l2Tier, l3Tier)
 	}
 }

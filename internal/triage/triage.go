@@ -129,6 +129,71 @@ type Runner interface {
 	RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreementReason string) (Report, error)
 }
 
+// tieredRunner composes an L2 runner and an L3 runner into a single Runner,
+// so each tier can use a different provider (e.g. L2 local, L3 remote).
+// A nil tier reports ErrTriageUnavailable for its tier instead of panicking.
+type tieredRunner struct{ l2, l3 Runner }
+
+// NewTieredRunner returns a Runner dispatching RunL2 to l2 and RunL3 to l3.
+// If l2 and l3 are the same runner (same pointer, or both nil), that runner
+// is returned directly so shared state (caps, counters) is preserved.
+func NewTieredRunner(l2, l3 Runner) Runner {
+	if sameRunner(l2, l3) {
+		return l2
+	}
+	return &tieredRunner{l2: l2, l3: l3}
+}
+
+func sameRunner(a, b Runner) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Kind() == reflect.Pointer && vb.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return false
+}
+
+// Tiers exposes the per-tier runners so callers that wire per-runner
+// dependencies (e.g. the exec store) can recurse into each tier.
+func (r *tieredRunner) Tiers() (Runner, Runner) {
+	if r == nil {
+		return nil, nil
+	}
+	return r.l2, r.l3
+}
+
+// SetExecStore forwards the persistent exec counter to each tier that
+// supports it.
+func (r *tieredRunner) SetExecStore(s ExecCounterStore) {
+	if r == nil {
+		return
+	}
+	for _, tier := range []Runner{r.l2, r.l3} {
+		if tier == nil {
+			continue
+		}
+		if setter, ok := tier.(interface{ SetExecStore(ExecCounterStore) }); ok {
+			setter.SetExecStore(s)
+		}
+	}
+}
+
+func (r *tieredRunner) RunL2(ctx context.Context, pkt Packet) (Report, error) {
+	if r == nil || r.l2 == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	return r.l2.RunL2(ctx, pkt)
+}
+
+func (r *tieredRunner) RunL3(ctx context.Context, pkt Packet, l2 *Report, disagreementReason string) (Report, error) {
+	if r == nil || r.l3 == nil {
+		return Report{}, ErrTriageUnavailable
+	}
+	return r.l3.RunL3(ctx, pkt, l2, disagreementReason)
+}
+
 func newNonce() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {

@@ -296,11 +296,19 @@ func wireTriageExecStore(runner triage.Runner, st store.Store) {
 	if runner == nil || st == nil {
 		return
 	}
-	setter, ok := runner.(interface{ SetExecStore(triage.ExecCounterStore) })
+	ecs, ok := any(st).(triage.ExecCounterStore)
 	if !ok {
 		return
 	}
-	ecs, ok := any(st).(triage.ExecCounterStore)
+	if tiered, ok := runner.(interface {
+		Tiers() (triage.Runner, triage.Runner)
+	}); ok {
+		l2, l3 := tiered.Tiers()
+		wireTriageExecStore(l2, st)
+		wireTriageExecStore(l3, st)
+		return
+	}
+	setter, ok := runner.(interface{ SetExecStore(triage.ExecCounterStore) })
 	if !ok {
 		return
 	}
@@ -359,28 +367,119 @@ func bindCockpitListener(ctx context.Context, addr string) (net.Listener, error)
 	}
 }
 
-func buildTriageRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client) triage.Runner {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+func normalizeTriageMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
+func effectiveTriageMode(triageMode, tierMode string) string {
+	if strings.TrimSpace(tierMode) != "" {
+		return tierMode
+	}
+	return triageMode
+}
+
+// triageModeExpectsAgentAPI reports whether a triage mode consumes the
+// Perplexity Agent API client (directly, or via auto-resolution).
+func triageModeExpectsAgentAPI(mode string) bool {
+	switch normalizeTriageMode(mode) {
+	case "perplexity-agent", "agent-api", "auto":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveTriageHTTPConfig builds the OpenAI-compatible triage config from
+// CLI/env values. apiKeyEnvName is the NAME of the environment variable
+// holding the API key (never the key itself); the key is read from that
+// variable here, at runner build time.
+func resolveTriageHTTPConfig(baseURL, apiKeyEnvName, l2Model, l3Model string) triage.OpenAICompatConfig {
+	cfg := triage.OpenAICompatConfig{
+		BaseURL: strings.TrimSpace(baseURL),
+		ModelL2: l2Model,
+		ModelL3: l3Model,
+	}
+	if name := strings.TrimSpace(apiKeyEnvName); name != "" {
+		cfg.APIKey = os.Getenv(name)
+	}
+	return cfg
+}
+
+func buildTierRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client, httpCfg triage.OpenAICompatConfig) (triage.Runner, error) {
+	switch normalizeTriageMode(mode) {
 	case "auto":
 		if bin, err := exec.LookPath("muse"); err == nil && bin != "" {
-			return triage.NewMuseRunner(triage.MuseConfig{Binary: bin, L2Model: l2Model, L3Model: l3Model})
+			return triage.NewMuseRunner(triage.MuseConfig{Binary: bin, L2Model: l2Model, L3Model: l3Model}), nil
 		}
 		if agentCli != nil && agentCli.IsConfigured() {
-			return triage.NewAgentAPIRunner(agentCli)
+			return triage.NewAgentAPIRunner(agentCli), nil
 		}
-		return nil
+		return nil, nil
 	case "muse":
-		return triage.NewMuseRunner(triage.MuseConfig{L2Model: l2Model, L3Model: l3Model})
+		return triage.NewMuseRunner(triage.MuseConfig{L2Model: l2Model, L3Model: l3Model}), nil
 	case "omp":
-		return &triage.OMPRunner{L2Model: l2Model, L3Model: l3Model}
+		return &triage.OMPRunner{L2Model: l2Model, L3Model: l3Model}, nil
 	case "perplexity-agent", "agent-api":
 		if agentCli == nil {
-			return nil
+			return nil, nil
 		}
-		return triage.NewAgentAPIRunner(agentCli)
+		return triage.NewAgentAPIRunner(agentCli), nil
+	case "openai-compat":
+		cfg := httpCfg
+		if strings.TrimSpace(cfg.ModelL2) == "" {
+			cfg.ModelL2 = l2Model
+		}
+		if strings.TrimSpace(cfg.ModelL3) == "" {
+			cfg.ModelL3 = l3Model
+		}
+		runner, err := triage.NewOpenAICompatRunner(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("build openai-compat triage runner: %w", err)
+		}
+		return runner, nil
+	case "off":
+		return nil, nil
 	default:
+		return nil, nil
+	}
+}
+
+func buildTriageRunner(mode, l2Model, l3Model string, agentCli *agentapi.Client) triage.Runner {
+	runner, err := buildTierRunner(mode, l2Model, l3Model, agentCli, triage.OpenAICompatConfig{})
+	if err != nil {
 		return nil
 	}
+	return runner
+}
+
+// buildTieredTriageRunner builds the L2 and L3 triage runners independently:
+// each tier uses its per-tier provider flag when set, otherwise the shared
+// --triage mode. It returns nil (no runner) when both tiers resolve to nil.
+func buildTieredTriageRunner(triageMode, l2Mode, l3Mode, l2Model, l3Model string, agentCli *agentapi.Client, httpCfg triage.OpenAICompatConfig) (triage.Runner, error) {
+	effL2 := effectiveTriageMode(triageMode, l2Mode)
+	effL3 := effectiveTriageMode(triageMode, l3Mode)
+	if normalizeTriageMode(effL2) == normalizeTriageMode(effL3) {
+		runner, err := buildTierRunner(effL2, l2Model, l3Model, agentCli, httpCfg)
+		if err != nil {
+			return nil, err
+		}
+		if runner == nil {
+			return nil, nil
+		}
+		return triage.NewTieredRunner(runner, runner), nil
+	}
+	l2Runner, err := buildTierRunner(effL2, l2Model, l3Model, agentCli, httpCfg)
+	if err != nil {
+		return nil, err
+	}
+	l3Runner, err := buildTierRunner(effL3, l2Model, l3Model, agentCli, httpCfg)
+	if err != nil {
+		return nil, err
+	}
+	if l2Runner == nil && l3Runner == nil {
+		return nil, nil
+	}
+	return triage.NewTieredRunner(l2Runner, l3Runner), nil
 }
 
 func splitCSV(v string) []string {
@@ -493,9 +592,13 @@ func cmdWatch(args []string) error {
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain / novel-domain Guardian lenses")
 	flaggedOnly := fs.Bool("flagged-only", false, "Only call Guardian when local hunts/Numbat rules fire (default false = liberal all-session scoring)")
-	triageMode := fs.String("triage", "muse", "Triage runner: muse | omp | perplexity-agent | off")
+	triageMode := fs.String("triage", "muse", "Triage runner: muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
 	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID")
 	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID")
+	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
 	watchCfgCSV := fs.String("watch-configs", "", "Comma-separated hook/MCP config files to SHA-256 tamper-monitor (defaults to auto-discover across all 12 agent families)")
 	notify := fs.Bool("notify", true, "Show macOS desktop notifications on alerts")
@@ -577,7 +680,11 @@ func cmdWatch(args []string) error {
 		gateCli = httpDec
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
-	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
+	triageHTTPCfg := resolveTriageHTTPConfig(*triageBaseURL, *triageAPIKeyEnv, *l2Model, *l3Model)
+	tri, err := buildTieredTriageRunner(*triageMode, *l2Provider, *l3Provider, *l2Model, *l3Model, agentCli, triageHTTPCfg)
+	if err != nil {
+		return err
+	}
 	wireTriageExecStore(tri, st)
 	sinks := []sink.AlertSink{
 		&sink.SQLiteSink{Store: st},
@@ -718,7 +825,7 @@ func cmdWatch(args []string) error {
 			resolved := strings.TrimRight(strings.TrimSpace(url), "/")
 			return resolved == decider.DefaultBaseURL
 		}(),
-		ExpectAgentAPI:   agentCli != nil || *triageMode == "perplexity-agent" || *triageMode == "agent-api" || *triageMode == "auto",
+		ExpectAgentAPI:   agentCli != nil || triageModeExpectsAgentAPI(effectiveTriageMode(*triageMode, *l2Provider)) || triageModeExpectsAgentAPI(effectiveTriageMode(*triageMode, *l3Provider)),
 		RebuildExpectSet: true,
 		RebuildClients: func() (decider.Client, *agentapi.Client) {
 			key := agentapi.ResolveAPIKey()
@@ -776,9 +883,13 @@ func cmdScan(args []string) error {
 	deciderModel := fs.String("decider-model", decider.DefaultModel, "Guardian model ID")
 	webGround := fs.Bool("web-grounding", false, "Enable live mode=web_grounding on supply-chain lenses")
 	scoreAll := fs.Bool("score-all", true, "Score all sessions liberally with Guardian when decider is configured")
-	triageMode := fs.String("triage", "off", "Triage runner during scan: off | muse | omp | perplexity-agent")
+	triageMode := fs.String("triage", "off", "Triage runner during scan: off | muse | omp | perplexity-agent | openai-compat | auto")
+	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
 	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID (e.g. muse-ember-1.1 or muse-spark-1.3)")
 	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID (e.g. muse-wonder-1.0)")
+	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated directories never sent to external APIs")
 	eventsOnly := fs.Bool("events-only", false, "Skip Numbat finding records (pure event hunting)")
 	validateSchema := fs.Bool("validate-schema", false, "Validate records against vendored Numbat 0.5.0 schema")
@@ -830,7 +941,11 @@ func cmdScan(args []string) error {
 		dec = httpDec
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
-	tri := buildTriageRunner(*triageMode, *l2Model, *l3Model, agentCli)
+	triageHTTPCfg := resolveTriageHTTPConfig(*triageBaseURL, *triageAPIKeyEnv, *l2Model, *l3Model)
+	tri, err := buildTieredTriageRunner(*triageMode, *l2Provider, *l3Provider, *l2Model, *l3Model, agentCli, triageHTTPCfg)
+	if err != nil {
+		return err
+	}
 	wireTriageExecStore(tri, st)
 
 	ctx := context.Background()
@@ -1382,6 +1497,13 @@ func cmdCockpit(args []string) error {
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "Allow binding Cockpit to a non-loopback address (no LAN auth; explicit opt-in)")
 	repo := fs.String("repo", ".", "Repository root")
 	ignoreCSV := fs.String("ignore-paths", os.Getenv("NIGHTJAR_IGNORE_PATHS"), "Comma-separated IgnorePaths")
+	triageMode := fs.String("triage", "auto", "Triage runner: muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Provider := fs.String("l2-provider", "", "L2 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l3Provider := fs.String("l3-provider", "", "L3 triage provider override (empty = use --triage): muse | omp | perplexity-agent | openai-compat | auto | off")
+	l2Model := fs.String("l2-model", triage.DefaultL2Model, "L2 triage model ID")
+	l3Model := fs.String("l3-model", triage.DefaultL3Model, "L3 escalation model ID")
+	triageBaseURL := fs.String("triage-base-url", os.Getenv("NIGHTJAR_TRIAGE_BASE_URL"), "OpenAI-compatible triage base URL (openai-compat provider; defaults to NIGHTJAR_TRIAGE_BASE_URL)")
+	triageAPIKeyEnv := fs.String("triage-api-key-env", os.Getenv("NIGHTJAR_TRIAGE_API_KEY_ENV"), "Name of environment variable holding the OpenAI-compatible triage API key (openai-compat provider)")
 	noOpen := fs.Bool("no-open", false, "Do not open browser automatically")
 	autoUpdateMode := fs.String("auto-update", defaultAutoUpdateMode(), "Toolchain auto-update policy for Numbat+Gleaner: check | auto | off")
 	updateInterval := fs.String("update-interval", "24h", "Background Numbat+Gleaner update check interval")
@@ -1417,7 +1539,11 @@ func cmdCockpit(args []string) error {
 		gateCli = buildDeciderClient(st, url, apiKey, decider.DefaultModel, false, 240, 2500, 2.0)
 	}
 	agentCli := buildAgentAPIClient(st, apiKey, zdrMode, splitCSV(*ignoreCSV))
-	tri := buildTriageRunner("auto", triage.DefaultL2Model, triage.DefaultL3Model, agentCli)
+	triageHTTPCfg := resolveTriageHTTPConfig(*triageBaseURL, *triageAPIKeyEnv, *l2Model, *l3Model)
+	tri, err := buildTieredTriageRunner(*triageMode, *l2Provider, *l3Provider, *l2Model, *l3Model, agentCli, triageHTTPCfg)
+	if err != nil {
+		return err
+	}
 	wireTriageExecStore(tri, st)
 	updMgr := updater.NewManager(updater.Policy{
 		Mode:     parsedUpdMode,
