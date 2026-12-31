@@ -1956,8 +1956,62 @@
     kpiHtml: "",
     resetBusy: false,
     resetNote: "",
-    deepError: null
+    deepError: null,
+    sessionDetailCache: new Map(),
+    investigationsFetchedAt: new Map(),
+    selectAbort: null,
+    alertListHtml: "",
+    systemLoadedAt: 0
   };
+
+  function sessionCacheKey(alert) {
+    return alert.session_key + "::" + (alert.updated_at || "");
+  }
+
+  function getCachedSession(alert) {
+    if (!alert || !alert.session_key) return null;
+    const key = sessionCacheKey(alert);
+    const ent = state.sessionDetailCache.get(key);
+    if (!ent) return null;
+    if (Date.now() - ent.at > 60000) {
+      state.sessionDetailCache.delete(key);
+      return null;
+    }
+    state.sessionDetailCache.delete(key);
+    state.sessionDetailCache.set(key, ent);
+    return ent.data;
+  }
+
+  function setCachedSession(alert, data) {
+    if (!alert || !alert.session_key || !data) return;
+    const key = sessionCacheKey(alert);
+    if (state.sessionDetailCache.has(key)) state.sessionDetailCache.delete(key);
+    state.sessionDetailCache.set(key, { data: data, at: Date.now() });
+    while (state.sessionDetailCache.size > 32) {
+      state.sessionDetailCache.delete(state.sessionDetailCache.keys().next().value);
+    }
+  }
+
+  function investigationsFresh(alertId) {
+    const at = state.investigationsFetchedAt.get(alertId);
+    return !!at && (60000 >= Date.now() - at);
+  }
+
+  function invalidateAlertCaches(alertId) {
+    if (!alertId) {
+      state.sessionDetailCache.clear();
+      state.investigationsFetchedAt.clear();
+      return;
+    }
+    state.investigationsFetchedAt.delete(alertId);
+    const alert = state.alerts.find(a => a.alert_id === alertId) || (state.pinnedAlert && state.pinnedAlert.alert_id === alertId ? state.pinnedAlert : null);
+    if (alert && alert.session_key) {
+      const prefix = alert.session_key + "::";
+      [...state.sessionDetailCache.keys()].forEach(k => {
+        if (k.startsWith(prefix)) state.sessionDetailCache.delete(k);
+      });
+    }
+  }
 
   function esc(s) {
     if (s === null || s === undefined) return "";
@@ -2123,13 +2177,15 @@
   }
 
   async function api(path, opts) {
+    opts = opts || {};
     const method = ((opts && opts.method) || "GET").toUpperCase();
+    let fetchOpts = opts;
     if (method !== "GET") {
       const token = await getCSRFToken();
-      opts = Object.assign({}, opts, { headers: new Headers((opts && opts.headers) || {}) });
-      if (token) opts.headers.set("X-Nightjar-CSRF", token);
+      fetchOpts = Object.assign({}, opts, { headers: new Headers(opts.headers || {}) });
+      if (token) fetchOpts.headers.set("X-Nightjar-CSRF", token);
     }
-    const res = await fetch(path, opts);
+    const res = await fetch(path, fetchOpts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
     return data;
@@ -2182,7 +2238,9 @@
     if (tab === "system") loadSystem();
   }
 
-  function loadSystem() {
+  function loadSystem(force) {
+    if (!force && state.systemLoadedAt && (10000 >= Date.now() - state.systemLoadedAt)) return Promise.resolve();
+    state.systemLoadedAt = Date.now();
     return Promise.all([loadAgents(), loadUpdates(), loadModes(), loadPurple()]);
   }
 
@@ -2514,6 +2572,9 @@
     const list = filteredAlerts();
     const el = document.getElementById("alertList");
     if (!list.length) {
+      const emptyKey = "empty:" + state.filter;
+      if (state.alertListHtml === emptyKey) return;
+      state.alertListHtml = emptyKey;
       el.innerHTML = `
         <li class="state-empty">
           <div class="state-title">No alerts matching this filter</div>
@@ -2526,8 +2587,7 @@
       return;
     }
 
-    el.innerHTML = list.map(a => {
-      const isSelected = a.alert_id === state.selectedAlertId;
+    const listHtml = list.map(a => {
       const isDismissed = a.latest_feedback === "false_positive";
       const tone = sevTone(a.severity);
       const prob = a.malicious_prob ? `${Math.round(a.malicious_prob * 100)}%` : "Rule";
@@ -2541,7 +2601,7 @@
         + (isDismissed ? `<span>Dismissed</span>` : "");
       return `
         <li>
-          <button type="button" class="alert-item ${isSelected ? "selected" : ""} ${isDismissed ? "dismissed" : ""}" data-id="${esc(a.alert_id)}" aria-current="${isSelected ? "true" : "false"}">
+          <button type="button" class="alert-item ${isDismissed ? "dismissed" : ""}" data-id="${esc(a.alert_id)}" aria-current="false">
             <div class="alert-top">
               <span class="status-inline ${tone}">
                 <span class="dot ${tone}" aria-hidden="true"></span>
@@ -2559,48 +2619,133 @@
         </li>
       `;
     }).join("");
-
-    el.querySelectorAll(".alert-item").forEach(btn => {
-      btn.addEventListener("click", () => {
-        state.lastFocusedAlertBtn = btn;
-        selectAlert(btn.dataset.id, true);
-      });
-    });
+    if (listHtml === state.alertListHtml) {
+      updateAlertSelectionDOM(state.selectedAlertId);
+      return;
+    }
+    const active = document.activeElement;
+    const hadFocusInside = !!(active && el.contains(active));
+    const focusedId = hadFocusInside && active.dataset ? active.dataset.id : null;
+    state.alertListHtml = listHtml;
+    el.innerHTML = listHtml;
+    updateAlertSelectionDOM(state.selectedAlertId);
+    if (hadFocusInside && focusedId) {
+      let target = null;
+      if (window.CSS && CSS.escape) {
+        target = el.querySelector('.alert-item[data-id="' + CSS.escape(focusedId) + '"]');
+      }
+      if (!target) {
+        el.querySelectorAll(".alert-item").forEach(b => { if (b.dataset.id === focusedId) target = b; });
+      }
+      if (target) target.focus({ preventScroll: true });
+    }
   }
 
-  async function loadPersistedInvestigations(alertId) {
+  function updateAlertSelectionDOM(alertId) {
+    const el = document.getElementById("alertList");
+    if (!el) return;
+    const prev = el.querySelector(".alert-item.selected");
+    if (prev && prev.dataset.id !== alertId) {
+      prev.classList.remove("selected");
+      prev.setAttribute("aria-current", "false");
+    }
+    let next = null;
+    if (window.CSS && CSS.escape) {
+      next = el.querySelector('.alert-item[data-id="' + CSS.escape(alertId) + '"]');
+    }
+    if (!next) {
+      el.querySelectorAll(".alert-item").forEach(b => { if (b.dataset.id === alertId) next = b; });
+    }
+    if (next) {
+      next.classList.add("selected");
+      next.setAttribute("aria-current", "true");
+    }
+  }
+
+  document.getElementById("alertList").addEventListener("click", e => {
+    const btn = e.target.closest(".alert-item");
+    if (!btn) return;
+    state.lastFocusedAlertBtn = btn;
+    selectAlert(btn.dataset.id, true);
+  });
+
+  async function loadPersistedInvestigations(alertId, signal) {
     try {
-      const data = await api("/api/alerts/" + encodeURIComponent(alertId) + "/investigations");
+      const data = await api("/api/alerts/" + encodeURIComponent(alertId) + "/investigations", signal ? { signal: signal } : undefined);
       const list = (data && data.investigations) || [];
       state.investigationHistory[alertId] = list;
+      state.investigationsFetchedAt.set(alertId, Date.now());
       if (list.length && !state.investigations[alertId]) {
         let cites = [];
         try { cites = JSON.parse(list[0].citations_json || "[]"); } catch (_) {}
         state.investigations[alertId] = { answer: list[0].answer, citations: Array.isArray(cites) ? cites : [] };
       }
-    } catch (_) {
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
       // Fall back silently to the in-memory investigation cache.
     }
   }
 
   async function selectAlert(alertId, fromUserClick) {
+    const inspectorEl = document.getElementById("inspector");
+    const isSwitch = !inspectorEl || inspectorEl.dataset.alertId !== alertId;
     state.selectedAlertId = alertId;
-    renderAlertList();
+    updateAlertSelectionDOM(alertId);
     const alert = state.alerts.find(a => a.alert_id === alertId);
     if (!alert) return;
-
+    if (state.selectAbort) {
+      try { state.selectAbort.abort(); } catch (_) {}
+    }
+    const ac = new AbortController();
+    state.selectAbort = ac;
+    const signal = ac.signal;
     // Keep the reader's scroll position when SSE refreshes the same alert.
     const rightCol = document.getElementById("inspectorCol");
-    if (rightCol && document.getElementById("inspector").dataset.alertId !== alertId) rightCol.scrollTop = 0;
-
-    let sessionData = null;
-    if (alert.session_key && !alert.session_key.startsWith("tamper:")) {
-      try { sessionData = await api("/api/sessions/" + encodeURIComponent(alert.session_key)); } catch (_) {}
+    if (rightCol && isSwitch) rightCol.scrollTop = 0;
+    const isTamper = !alert.session_key || alert.session_key.startsWith("tamper:");
+    const cached = isTamper ? null : getCachedSession(alert);
+    const needSession = !isTamper && !cached;
+    const needInv = !investigationsFresh(alertId);
+    if (isSwitch && !isTamper && !cached) {
+      renderInspector(alert, null, { loadingSession: true });
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+    } else if (isSwitch && cached) {
+      renderInspector(alert, cached);
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+    } else if (isSwitch && isTamper) {
+      renderInspector(alert, null);
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
     }
-    await loadPersistedInvestigations(alertId);
-    if (state.selectedAlertId !== alertId) return;
-    renderInspector(alert, sessionData);
-    if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+    if (!needSession && !needInv) {
+      if (!isSwitch) renderInspector(alert, cached);
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+      return;
+    }
+    let sessionData = cached;
+    try {
+      const results = await Promise.all([
+        needSession
+          ? api("/api/sessions/" + encodeURIComponent(alert.session_key) + "?limit=100", { signal: signal }).catch(e => {
+              if (e && e.name === "AbortError") throw e;
+              return null;
+            })
+          : Promise.resolve(cached),
+        needInv ? loadPersistedInvestigations(alertId, signal) : Promise.resolve()
+      ]);
+      if (signal.aborted || state.selectedAlertId !== alertId) return;
+      if (needSession && results[0]) {
+        sessionData = results[0];
+        setCachedSession(alert, sessionData);
+      }
+      const freshAlert = state.alerts.find(a => a.alert_id === alertId) || alert;
+      renderInspector(freshAlert, sessionData);
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (state.selectedAlertId !== alertId) return;
+      renderInspector(alert, sessionData);
+      if (fromUserClick) openDrawer("inspectorCol", "drawerBackBtn");
+    }
   }
 
   document.getElementById("kpiStrip").addEventListener("click", e => {
@@ -3181,17 +3326,10 @@
     `;
   }
 
-  function sessionLogHtml(a, sess) {
-    const tl = (sess && sess.timeline) || [];
-    if (!tl.length) return "";
-    const total = Number(sess.total_events) || tl.length;
-    const count = total > tl.length ? `first ${fmtNum(tl.length)} of ${fmtNum(total)}` : fmtNum(tl.length);
+  let lazyTimeline = null;
+
+  function timelineItemHtml(ev) {
     return `
-      <section class="sec">
-        <details class="disclosure" data-key="log">
-          <summary>Redacted session event log (<span class="num">${count}</span> events · <span class="num">${Number(sess.redacted_secrets) || 0}</span> secrets aliased)</summary>
-          <div class="timeline">
-            ${tl.map(ev => `
               <div class="tl-item">
                 <div class="row-between">
                   <span class="meta-line mono">
@@ -3203,8 +3341,43 @@
                 ${ev.tool_input ? `<div class="tl-body">in: ${highlightRedacted(ev.tool_input)}</div>` : ""}
                 ${ev.tool_result ? `<div class="tl-body">out: ${highlightRedacted(ev.tool_result)}</div>` : ""}
               </div>
-            `).join("")}
-          </div>
+            `;
+  }
+
+  function hydrateLazyLog() {
+    const details = document.querySelector('#inspector details[data-key="log"]');
+    if (!details || !lazyTimeline) return;
+    const box = details.querySelector("[data-lazy-log]");
+    if (!box || box.dataset.hydrated === "1") return;
+    box.innerHTML = lazyTimeline.map(timelineItemHtml).join("");
+    box.dataset.hydrated = "1";
+  }
+
+  function sessionLogHtml(a, sess, opts) {
+    const tl = (sess && sess.timeline) || [];
+    if (opts && opts.loadingSession && !sess) {
+      lazyTimeline = null;
+      return `
+      <section class="sec">
+        <details class="disclosure" data-key="log">
+          <summary>Redacted session event log · Loading…</summary>
+        </details>
+        <button type="button" class="link-btn" data-open-session="${esc(a.session_key)}">Explore this session in Activity →</button>
+      </section>
+      `;
+    }
+    if (!tl.length) {
+      lazyTimeline = null;
+      return "";
+    }
+    lazyTimeline = tl;
+    const total = Number(sess.total_events) || tl.length;
+    const count = total > tl.length ? `first ${fmtNum(tl.length)} of ${fmtNum(total)}` : fmtNum(tl.length);
+    return `
+      <section class="sec">
+        <details class="disclosure" data-key="log">
+          <summary>Redacted session event log (<span class="num">${count}</span> events · <span class="num">${Number(sess.redacted_secrets) || 0}</span> secrets aliased)</summary>
+          <div class="timeline" data-lazy-log="1"></div>
         </details>
         <button type="button" class="link-btn" data-open-session="${esc(a.session_key)}">Explore this session in Activity →</button>
       </section>
@@ -3234,6 +3407,13 @@
       const node = document.getElementById(id);
       if (node) ui.values.push([id, node.value]);
     });
+    if (focused && el.contains(focused) && (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement)) {
+      try {
+        ui.selStart = focused.selectionStart;
+        ui.selEnd = focused.selectionEnd;
+        ui.selDir = focused.selectionDirection;
+      } catch (_) {}
+    }
     return ui;
   }
 
@@ -3250,11 +3430,16 @@
     if (ui.promptOpen) setPromptExpanded(true);
     if (ui.focusId) {
       const node = document.getElementById(ui.focusId);
-      if (node) node.focus({ preventScroll: true });
+      if (node) {
+        node.focus({ preventScroll: true });
+        if (ui.selStart != null && typeof node.setSelectionRange === "function") {
+          try { node.setSelectionRange(ui.selStart, ui.selEnd, ui.selDir || "none"); } catch (_) {}
+        }
+      }
     }
   }
 
-  function renderInspector(a, sess) {
+  function renderInspector(a, sess, opts) {
     const el = document.getElementById("inspector");
     const story = a.story || fallbackStory(a);
     const stages = (Array.isArray(a.triage_stages) && a.triage_stages.length)
@@ -3272,9 +3457,15 @@
       dossierSectionHtml(a),
       reviewSectionHtml(a),
       investigationSectionHtml(a),
-      sessionLogHtml(a, sess)
+      sessionLogHtml(a, sess, opts)
     ].join("");
     restoreInspectorState(el, ui);
+
+    const logDetails = el.querySelector('details[data-key="log"]');
+    if (logDetails) {
+      logDetails.addEventListener("toggle", () => { if (logDetails.open) hydrateLazyLog(); });
+      if (logDetails.open) hydrateLazyLog();
+    }
 
     const promptBtn = document.getElementById("promptToggle");
     if (promptBtn) {
@@ -3296,6 +3487,7 @@
             body: "{}"
           });
           showToast("L3 deep investigation complete (" + (res.l3 && res.l3.triage_disposition || "done") + ")", "ok");
+          invalidateAlertCaches(a.alert_id);
           await refreshCore();
           await selectAlert(a.alert_id, false);
         } catch (e) {
@@ -3303,6 +3495,7 @@
           state.deepError = { alertId: a.alert_id, message: "Deep investigation failed: " + e.message };
           stEl.className = "status-note error";
           stEl.textContent = state.deepError.message;
+          invalidateAlertCaches(a.alert_id);
           await refreshCore();
         } finally {
           deepBtn.disabled = false;
@@ -3322,6 +3515,7 @@
             body: JSON.stringify({ force: false })
           });
           showToast("Supplemental Guardian review added", "ok");
+          invalidateAlertCaches(a.alert_id);
           await refreshCore();
           await selectAlert(a.alert_id, false);
         } catch (e) {
@@ -3351,6 +3545,7 @@
             })
           });
           state.investigations[a.alert_id] = res.result;
+          state.investigationsFetchedAt.delete(a.alert_id);
           await loadPersistedInvestigations(a.alert_id);
           if (state.selectedAlertId !== a.alert_id) return;
           const qEl = document.getElementById("invQuestion");
@@ -3381,9 +3576,11 @@
               ignore_path: disp === "ignore_path" ? note : ""
             })
           });
+          if (disp === "ignore_path") state.sessionDetailCache.clear();
           const current = document.getElementById("fbNote");
           if (current && state.selectedAlertId === a.alert_id) current.value = "";
           showToast("Saved disposition: " + disp, "ok");
+          invalidateAlertCaches(a.alert_id);
           await refreshCore();
           await selectAlert(a.alert_id, false);
         } catch (e) {
@@ -4609,33 +4806,60 @@
     renderOverview();
   }
 
-  async function refreshCore() {
-    try {
-      const [ov, al] = await Promise.all([api("/api/overview"), api("/api/alerts")]);
-      state.overview = ov;
-      state.alerts = al.alerts || [];
-      // An alert opened from Activity can be older than the queue window; keep it listed.
-      let pinned = state.pinnedAlert;
-      if (pinned && pinned.alert_id === state.selectedAlertId && !state.alerts.some(a => a.alert_id === pinned.alert_id)) {
-        try {
-          const d = await api("/api/sessions/" + encodeURIComponent(pinned.session_key) + "?limit=1");
-          if (d.alert && d.alert.alert_id === pinned.alert_id) pinned = state.pinnedAlert = d.alert;
-        } catch (_) {}
-        state.alerts.push(pinned);
-      }
-      renderOverview();
-      renderAlertList();
-      if (!state.selectedAlertId && state.alerts.length > 0) {
-        await selectAlert(state.alerts[0].alert_id, false);
-      } else if (state.selectedAlertId) {
-        const stillThere = state.alerts.find(a => a.alert_id === state.selectedAlertId);
-        if (stillThere) await selectAlert(stillThere.alert_id, false);
-      }
-      scheduleActivityRefresh();
-      if (state.activeTab === "system") await loadSystem();
-    } catch (e) {
-      showToast("Refresh error: " + e.message, "error");
+  let coreRefreshTimer = null;
+  let coreRefreshInFlight = false;
+  let coreRefreshPending = false;
+  let coreRefreshPromise = null;
+  function scheduleCoreRefresh() {
+    if (coreRefreshTimer) return;
+    coreRefreshTimer = setTimeout(() => {
+      coreRefreshTimer = null;
+      refreshCore();
+    }, 300);
+  }
+
+  function refreshCore() {
+    if (coreRefreshInFlight) {
+      coreRefreshPending = true;
+      return coreRefreshPromise || Promise.resolve();
     }
+    coreRefreshInFlight = true;
+    coreRefreshPromise = (async () => {
+      try {
+        const [ov, al] = await Promise.all([api("/api/overview"), api("/api/alerts")]);
+        state.overview = ov;
+        state.alerts = al.alerts || [];
+        // An alert opened from Activity can be older than the queue window; keep it listed.
+        let pinned = state.pinnedAlert;
+        if (pinned && pinned.alert_id === state.selectedAlertId && !state.alerts.some(a => a.alert_id === pinned.alert_id)) {
+          try {
+            const d = await api("/api/sessions/" + encodeURIComponent(pinned.session_key) + "?limit=1");
+            if (d.alert && d.alert.alert_id === pinned.alert_id) pinned = state.pinnedAlert = d.alert;
+          } catch (_) {}
+          state.alerts.push(pinned);
+        }
+        renderOverview();
+        renderAlertList();
+        scheduleActivityRefresh();
+        if (!state.selectedAlertId && state.alerts.length > 0) {
+          selectAlert(state.alerts[0].alert_id, false);
+        } else if (state.selectedAlertId) {
+          const stillThere = state.alerts.find(a => a.alert_id === state.selectedAlertId);
+          if (stillThere) selectAlert(stillThere.alert_id, false);
+        }
+        if (state.activeTab === "system") loadSystem(true).catch(() => {});
+      } catch (e) {
+        showToast("Refresh error: " + e.message, "error");
+      } finally {
+        coreRefreshInFlight = false;
+        coreRefreshPromise = null;
+        if (coreRefreshPending) {
+          coreRefreshPending = false;
+          refreshCore();
+        }
+      }
+    })();
+    return coreRefreshPromise;
   }
 
   function setSSEState(kind, label) {
@@ -4649,16 +4873,56 @@
     btn.hidden = kind !== "offline";
   }
 
+  function sseAlertId(e) {
+    try {
+      const d = JSON.parse(e.data);
+      return (d && (d.alert_id || d.alertId)) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function connectSSE() {
     if (state.sse) { try { state.sse.close(); } catch (_) {} }
     const es = new EventSource("/api/events");
     state.sse = es;
     es.onopen = () => { state.sseRetries = 0; setSSEState("connected", "Live SSE connected"); };
     ["alert", "gate", "feedback", "tamper", "purple", "scenario", "updates"].forEach(ev => {
-      es.addEventListener(ev, () => refreshCore());
+      es.addEventListener(ev, e => {
+        if (ev === "feedback") {
+          let parsed = null;
+          let parseOk = true;
+          try { parsed = JSON.parse(e.data); } catch (_) { parseOk = false; }
+          if (!parseOk || (parsed && parsed.disposition === "ignore_path")) {
+            state.sessionDetailCache.clear();
+          }
+        }
+        if (ev === "alert" || ev === "feedback" || ev === "tamper") {
+          const aid = sseAlertId(e);
+          if (aid) invalidateAlertCaches(aid);
+          else if (state.selectedAlertId) invalidateAlertCaches(state.selectedAlertId);
+        }
+        scheduleCoreRefresh();
+      });
     });
-    es.addEventListener("overview", () => {
-      loadOverview().catch(() => {});
+    es.addEventListener("investigation", e => {
+      const aid = sseAlertId(e);
+      if (aid) invalidateAlertCaches(aid);
+      else state.investigationsFetchedAt.clear();
+      if (aid && aid === state.selectedAlertId) selectAlert(aid, false);
+    });
+    es.addEventListener("overview", e => {
+      try {
+        const parsed = JSON.parse(e.data);
+        if (parsed && typeof parsed === "object" && (parsed.posture !== undefined || parsed.coverage !== undefined)) {
+          state.overview = parsed;
+          renderOverview();
+        } else {
+          loadOverview().catch(() => {});
+        }
+      } catch (_) {
+        loadOverview().catch(() => {});
+      }
       scheduleActivityRefresh();
     });
     es.onerror = () => {
@@ -4684,13 +4948,8 @@
     if (e.key === "r") refreshCore();
   });
 
-  refreshCore().then(() => {
-    connectSSE();
-    loadModes();
-    loadAgents();
-    loadUpdates();
-    loadPurple();
-  });
+  refreshCore();
+  connectSSE();
 })();
 </script>
 </body>

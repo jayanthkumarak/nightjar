@@ -2,14 +2,18 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
@@ -1541,6 +1545,603 @@ func TestListIgnorePathFeedbackReturnsAllUniquePathsBeyondLegacyCaps(t *testing.
 	for _, p := range got {
 		if p == "" || strings.HasPrefix(p, "/trap/") {
 			t.Fatalf("unexpected path %q in %v", p, got)
+		}
+	}
+}
+
+func TestSQLiteUserVersionReopenPreservesDataAndIndexes(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nightjar.db")
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{
+		{
+			DedupeKey: "dev1:event:ver1", DeviceID: "dev1", SessionKey: "dev1:ses_ver",
+			SessionID: "ses_ver", TS: now, ReceivedAt: now, EventID: "ver1",
+			Agent: "codex", Kind: "file.read", Actor: "assistant", Target: "/tmp/ver",
+		},
+	}}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	var version int
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("user_version query: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
+	}
+	for _, name := range []string{
+		"idx_events_ts_epoch", "idx_events_parent_session", "idx_events_dev_session",
+		"idx_events_session_id", "idx_events_session_kind_epoch", "idx_signals_session_ts",
+		"idx_triage_stages_epoch", "idx_investigations_epoch", "idx_sessions_unscored",
+	} {
+		var n int
+		if err := raw.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n); err != nil {
+			t.Fatalf("index lookup %s: %v", name, err)
+		}
+		if n != 1 {
+			t.Fatalf("index %s count = %d, want 1", name, n)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+
+	for reopen := range 2 {
+		st2, err := store.OpenSQLite(dbPath)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", reopen, err)
+		}
+		evs, err := st2.GetSessionEvents(ctx, "dev1:ses_ver")
+		if err != nil {
+			t.Fatalf("GetSessionEvents after reopen %d: %v", reopen, err)
+		}
+		if len(evs) != 1 || evs[0].EventID != "ver1" {
+			t.Fatalf("events after reopen %d = %+v, want preserved ver1", reopen, evs)
+		}
+		if err := st2.Close(); err != nil {
+			t.Fatalf("close after reopen %d: %v", reopen, err)
+		}
+	}
+}
+
+func TestLatestAlertEnrichmentsBatchMatchesSingle(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	record := func(alertID, response string, at time.Time) int64 {
+		t.Helper()
+		id, err := st.RecordAlertEnrichment(ctx, store.AlertEnrichment{
+			AlertID: alertID, SessionKey: "dev1:ses_enr_batch", Kind: "guardian_backfill",
+			ResponseJSON: response, DecisionJSON: `{"severity":"low"}`, CreatedAt: at,
+		})
+		if err != nil {
+			t.Fatalf("RecordAlertEnrichment %s: %v", alertID, err)
+		}
+		return id
+	}
+	record("alt_b1", `{"v":1}`, now)
+	latestB1 := record("alt_b1", `{"v":2}`, now.Add(time.Minute))
+	record("alt_b1", `{}`, now.Add(2*time.Minute))
+	record("alt_b2", `{"v":3}`, now)
+	record("alt_b3", `{}`, now)
+
+	batch, err := st.LatestAlertEnrichments(ctx, []string{"alt_b1", "alt_b2", "alt_b3", "alt_b1", "alt_missing"})
+	if err != nil {
+		t.Fatalf("LatestAlertEnrichments: %v", err)
+	}
+	if len(batch) != 2 {
+		t.Fatalf("batch len = %d, want 2 (placeholders and missing absent): %v", len(batch), batch)
+	}
+	single, err := st.LatestAlertEnrichment(ctx, "alt_b1")
+	if err != nil || single == nil {
+		t.Fatalf("LatestAlertEnrichment alt_b1: %+v err=%v", single, err)
+	}
+	got := batch["alt_b1"]
+	if got == nil || got.ID != latestB1 || got.ID != single.ID || got.ResponseJSON != `{"v":2}` {
+		t.Fatalf("batch alt_b1 = %+v, want id %d matching single %+v", got, latestB1, single)
+	}
+	if got2 := batch["alt_b2"]; got2 == nil || got2.ResponseJSON != `{"v":3}` {
+		t.Fatalf("batch alt_b2 = %+v, want completed v3 enrichment", got2)
+	}
+
+	empty, err := st.LatestAlertEnrichments(ctx, nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty batch = %v err=%v, want non-nil empty map", empty, err)
+	}
+
+	const chunkCount = 450
+	chunkIDs := make([]string, 0, chunkCount)
+	for i := range chunkCount {
+		id := fmt.Sprintf("alt_chunk_%03d", i)
+		chunkIDs = append(chunkIDs, id)
+		record(id, `{"v":9}`, now)
+	}
+	chunkBatch, err := st.LatestAlertEnrichments(ctx, chunkIDs)
+	if err != nil {
+		t.Fatalf("LatestAlertEnrichments chunked: %v", err)
+	}
+	if len(chunkBatch) != chunkCount {
+		t.Fatalf("chunk batch len = %d, want %d", len(chunkBatch), chunkCount)
+	}
+	for _, idx := range []int{0, 225, 449} {
+		id := chunkIDs[idx]
+		single, err := st.LatestAlertEnrichment(ctx, id)
+		if err != nil || single == nil {
+			t.Fatalf("single %s: %+v err=%v", id, single, err)
+		}
+		got := chunkBatch[id]
+		if got == nil || got.ID != single.ID {
+			t.Fatalf("chunk batch %s = %+v, want single %+v", id, got, single)
+		}
+	}
+}
+
+func TestGetTriageStagesBatchMatchesSingle(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	record := func(sessionKey, headline string, conf *float64) int64 {
+		t.Helper()
+		id, err := st.RecordTriageStage(ctx, store.TriageStage{
+			SessionKey: sessionKey, Tier: "L2", Provider: "anthropic", Model: "ember-2",
+			Status: "completed", Disposition: "benign", Headline: headline,
+			CitationsJSON: "[]", Confidence: conf, StartedAt: now, CompletedAt: now,
+		})
+		if err != nil {
+			t.Fatalf("RecordTriageStage %s: %v", sessionKey, err)
+		}
+		return id
+	}
+	conf := 0.75
+	a1 := record("dev1:ses_batch_a", "first", &conf)
+	a2 := record("dev1:ses_batch_a", "second", nil)
+	record("dev1:ses_batch_b", "only-b", nil)
+
+	batch, err := st.GetTriageStagesBatch(ctx, []string{"dev1:ses_batch_b", "dev1:ses_batch_a", "dev1:ses_batch_a", "dev1:ses_batch_missing"})
+	if err != nil {
+		t.Fatalf("GetTriageStagesBatch: %v", err)
+	}
+	if len(batch) != 2 {
+		t.Fatalf("batch len = %d, want 2 (missing key absent): %v", len(batch), batch)
+	}
+	singleA, err := st.GetTriageStages(ctx, "dev1:ses_batch_a")
+	if err != nil {
+		t.Fatalf("GetTriageStages ses_batch_a: %v", err)
+	}
+	gotA := batch["dev1:ses_batch_a"]
+	if len(gotA) != 2 || len(singleA) != 2 {
+		t.Fatalf("ses_batch_a batch=%+v single=%+v, want 2 stages each", gotA, singleA)
+	}
+	if gotA[0].ID != a1 || gotA[1].ID != a2 || gotA[0].Headline != "first" || gotA[1].Headline != "second" {
+		t.Fatalf("ses_batch_a order = %+v, want ids %d,%d in order", gotA, a1, a2)
+	}
+	if gotA[0].Confidence == nil || *gotA[0].Confidence != 0.75 || gotA[1].Confidence != nil {
+		t.Fatalf("ses_batch_a confidence mismatch: %+v", gotA)
+	}
+	for i := range singleA {
+		if gotA[i].ID != singleA[i].ID || gotA[i].Headline != singleA[i].Headline || gotA[i].Tier != singleA[i].Tier {
+			t.Fatalf("batch[%d]=%+v differs from single %+v", i, gotA[i], singleA[i])
+		}
+	}
+	if gotB := batch["dev1:ses_batch_b"]; len(gotB) != 1 || gotB[0].Headline != "only-b" {
+		t.Fatalf("ses_batch_b = %+v, want single only-b stage", gotB)
+	}
+
+	empty, err := st.GetTriageStagesBatch(ctx, nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty batch = %v err=%v, want non-nil empty map", empty, err)
+	}
+
+	const chunkCount = 450
+	chunkKeys := make([]string, 0, chunkCount)
+	for i := range chunkCount {
+		key := fmt.Sprintf("dev1:ses_stage_chunk_%03d", i)
+		chunkKeys = append(chunkKeys, key)
+		record(key, "chunk-stage", nil)
+	}
+	chunkBatch, err := st.GetTriageStagesBatch(ctx, chunkKeys)
+	if err != nil {
+		t.Fatalf("GetTriageStagesBatch chunked: %v", err)
+	}
+	if len(chunkBatch) != chunkCount {
+		t.Fatalf("chunk batch len = %d, want %d", len(chunkBatch), chunkCount)
+	}
+	for _, idx := range []int{0, 225, 449} {
+		key := chunkKeys[idx]
+		single, err := st.GetTriageStages(ctx, key)
+		if err != nil || len(single) != 1 {
+			t.Fatalf("single %s: %+v err=%v", key, single, err)
+		}
+		got := chunkBatch[key]
+		if len(got) != 1 || got[0].ID != single[0].ID {
+			t.Fatalf("chunk batch %s = %+v, want single %+v", key, got, single)
+		}
+	}
+}
+
+func TestGetSessionTreeEventsMultiHopCycleAndDeviceAncestor(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	makeEv := func(id, sessionKey, sessionID, parentID, treeID string, min int) normalize.AgentEvent {
+		ts := now.Add(time.Duration(min) * time.Minute)
+		return normalize.AgentEvent{
+			DedupeKey: "dev1:event:" + id, DeviceID: "dev1", SessionKey: sessionKey,
+			SessionID: sessionID, ParentSessionID: parentID, SessionTreeID: treeID,
+			TS: ts, ReceivedAt: ts, EventID: id, Agent: "codex", Kind: "file.read", Actor: "assistant",
+		}
+	}
+	batch := normalize.Batch{Events: []normalize.AgentEvent{
+		makeEv("a1", "dev1:A", "A", "", "", 0),
+		makeEv("b1", "dev1:B", "B", "A", "", 1),
+		makeEv("c1", "dev1:C", "C", "B", "", 2),
+		makeEv("x1", "dev1:X", "X", "Y", "", 3),
+		makeEv("y1", "dev1:Y", "Y", "X", "", 4),
+		makeEv("p1", "dev1:P", "P", "", "treeZ", 5),
+		makeEv("q1", "dev1:Q", "Q", "", "treeZ", 6),
+		makeEv("par1", "dev1:par", "parID", "", "", 7),
+		makeEv("kid1", "dev1:kid", "kidID", "parID", "", 8),
+		makeEv("solo1", "dev1:solo", "solo", "", "", 9),
+	}}
+	if _, err := st.AppendBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	idsOf := func(evs []normalize.AgentEvent) string {
+		ids := make([]string, 0, len(evs))
+		for _, ev := range evs {
+			ids = append(ids, ev.EventID)
+		}
+		return strings.Join(ids, ",")
+	}
+	cases := []struct {
+		name     string
+		treeID   string
+		fallback string
+		want     string
+	}{
+		{"single isolated session", "", "dev1:solo", "solo1"},
+		{"parent multi-hop to grandchildren", "", "dev1:A", "a1,b1,c1"},
+		{"child walks to root", "", "dev1:C", "a1,b1,c1"},
+		{"middle session gets root and leaf", "", "dev1:B", "a1,b1,c1"},
+		{"unknown tree id still seeds fallback", "tree_missing", "dev1:A", "a1,b1,c1"},
+		{"cyclic parents terminate", "", "dev1:X", "x1,y1"},
+		{"session_tree_id stitching", "treeZ", "dev1:nobody", "p1,q1"},
+		{"device ancestor by session_id", "", "dev1:kid", "par1,kid1"},
+		{"parent matched by session_id descendant", "", "dev1:par", "par1,kid1"},
+		{"missing session is empty", "", "dev1:missing", ""},
+	}
+	for _, tc := range cases {
+		evs, err := st.GetSessionTreeEvents(ctx, tc.treeID, tc.fallback)
+		if err != nil {
+			t.Fatalf("%s: GetSessionTreeEvents: %v", tc.name, err)
+		}
+		if got := idsOf(evs); got != tc.want {
+			t.Fatalf("%s: ids = %q, want %q (events %+v)", tc.name, got, tc.want, evs)
+		}
+	}
+}
+
+func TestSQLiteConcurrentReadsWritesFileWAL(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nightjar.db")
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	seed := normalize.AgentEvent{
+		DedupeKey: "dev1:event:seed", DeviceID: "dev1", SessionKey: "dev1:conc_seed",
+		SessionID: "conc_seed", TS: now, ReceivedAt: now, EventID: "seed",
+		Agent: "codex", Kind: "file.read", Actor: "assistant",
+	}
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{seed}}); err != nil {
+		t.Fatalf("AppendBatch seed: %v", err)
+	}
+
+	const writers = 4
+	const perWriter = 25
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	for w := range writers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range perWriter {
+				ts := now.Add(time.Duration(i) * time.Minute)
+				ev := normalize.AgentEvent{
+					DedupeKey: fmt.Sprintf("dev1:event:conc%d_%d", w, i), DeviceID: "dev1",
+					SessionKey: fmt.Sprintf("dev1:conc%d", w), SessionID: fmt.Sprintf("conc%d", w),
+					TS: ts, ReceivedAt: ts, EventID: fmt.Sprintf("conc%d_%d", w, i),
+					Agent: "codex", Kind: "file.read", Actor: "assistant",
+				}
+				_, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{ev}})
+				recordErr(err)
+			}
+		}(w)
+	}
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWriter {
+				_, err := st.GetSessionEvents(ctx, "dev1:conc0")
+				recordErr(err)
+				_, err = st.ListSessions(ctx, 10)
+				recordErr(err)
+				_, err = st.LatestAlertEnrichments(ctx, []string{"alt_missing"})
+				recordErr(err)
+				_, err = st.GetTriageStagesBatch(ctx, []string{"dev1:conc0"})
+				recordErr(err)
+				_, err = st.Coverage(ctx, now)
+				recordErr(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(errs) != 0 {
+		t.Fatalf("concurrent read/write errors: %v", errs)
+	}
+	cov, err := st.Coverage(ctx, now)
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	want := 1 + writers*perWriter
+	if cov.TotalEvents != want {
+		t.Fatalf("TotalEvents = %d, want %d (seed plus all writer events)", cov.TotalEvents, want)
+	}
+}
+
+func sameConnPool(st *store.SQLiteStore) bool {
+	v := reflect.ValueOf(st).Elem()
+	db := reflect.NewAt(v.FieldByName("db").Type(), unsafe.Pointer(v.FieldByName("db").UnsafeAddr())).Elem().Interface().(*sql.DB)
+	rdb := reflect.NewAt(v.FieldByName("rdb").Type(), unsafe.Pointer(v.FieldByName("rdb").UnsafeAddr())).Elem().Interface().(*sql.DB)
+	return db == rdb
+}
+
+func TestIsMemoryPathFilePathsViaOpenSQLite(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	makeEv := func(id, sessionKey, sessionID string) normalize.AgentEvent {
+		return normalize.AgentEvent{
+			DedupeKey: "dev1:event:" + id, DeviceID: "dev1", SessionKey: sessionKey,
+			SessionID: sessionID, TS: now, ReceivedAt: now, EventID: id,
+			Agent: "codex", Kind: "file.read", Actor: "assistant",
+		}
+	}
+
+	// A real directory whose name contains "mode=memory" is a filesystem
+	// database, not an in-memory one: it must open cleanly with a separate
+	// WAL reader pool and persist across reopen.
+	dbPath := filepath.Join(t.TempDir(), "mode=memory-dir", "test.db")
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite mode=memory-dir: %v", err)
+	}
+	if sameConnPool(st) {
+		t.Fatalf("mode=memory-dir file db: rdb == db, want separate WAL reader pool")
+	}
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{makeEv("memdir1", "dev1:memdir", "memdir")}}); err != nil {
+		t.Fatalf("AppendBatch mode=memory-dir: %v", err)
+	}
+	evs, err := st.GetSessionEvents(ctx, "dev1:memdir")
+	if err != nil || len(evs) != 1 || evs[0].EventID != "memdir1" {
+		t.Fatalf("GetSessionEvents mode=memory-dir = %+v err=%v", evs, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close mode=memory-dir: %v", err)
+	}
+	st2, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("reopen mode=memory-dir: %v", err)
+	}
+	evs, err = st2.GetSessionEvents(ctx, "dev1:memdir")
+	if err != nil || len(evs) != 1 || evs[0].EventID != "memdir1" {
+		t.Fatalf("reopened mode=memory-dir events = %+v err=%v", evs, err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("close reopened mode=memory-dir: %v", err)
+	}
+
+	// file::memory:?cache=shared is a genuine in-memory database and must
+	// stay on the single shared connection, otherwise the reader pool
+	// would see a separate empty database.
+	mst, err := store.OpenSQLite("file::memory:?cache=shared")
+	if err != nil {
+		t.Fatalf("OpenSQLite file::memory:?cache=shared: %v", err)
+	}
+	defer mst.Close()
+	if !sameConnPool(mst) {
+		t.Fatalf("file::memory:?cache=shared: rdb != db, want single shared connection")
+	}
+	if _, err := mst.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{makeEv("mem1", "dev1:mem", "mem")}}); err != nil {
+		t.Fatalf("AppendBatch file::memory: %v", err)
+	}
+	evs, err = mst.GetSessionEvents(ctx, "dev1:mem")
+	if err != nil || len(evs) != 1 || evs[0].EventID != "mem1" {
+		t.Fatalf("GetSessionEvents file::memory: = %+v err=%v", evs, err)
+	}
+}
+
+func TestOpenSQLiteDoesNotDowngradeFutureUserVersion(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nightjar.db")
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{
+		{
+			DedupeKey: "dev1:event:future1", DeviceID: "dev1", SessionKey: "dev1:ses_future",
+			SessionID: "ses_future", TS: now, ReceivedAt: now, EventID: "future1",
+			Agent: "codex", Kind: "file.read", Actor: "assistant", Target: "/tmp/future",
+		},
+	}}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	if _, err := raw.Exec("PRAGMA user_version = 99"); err != nil {
+		t.Fatalf("set future user_version: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+
+	st2, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("reopen future-version db: %v", err)
+	}
+	evs, err := st2.GetSessionEvents(ctx, "dev1:ses_future")
+	if err != nil || len(evs) != 1 || evs[0].EventID != "future1" {
+		t.Fatalf("events after future-version reopen = %+v err=%v", evs, err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("close future-version db: %v", err)
+	}
+
+	raw2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw2 open: %v", err)
+	}
+	defer raw2.Close()
+	var version int
+	if err := raw2.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("user_version query: %v", err)
+	}
+	if version != 99 {
+		t.Fatalf("user_version = %d, want 99 (future version must not be downgraded)", version)
+	}
+}
+
+func TestGetSessionTreeEventsDeepChainBeyond32(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// 41 sessions in a parent chain needs 40 expansion levels from either
+	// end, well beyond the former arbitrary depth cap of 32.
+	const total = 41
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	events := make([]normalize.AgentEvent, 0, total)
+	for i := range total {
+		parent := ""
+		if i > 0 {
+			parent = fmt.Sprintf("ses%d", i-1)
+		}
+		sid := fmt.Sprintf("ses%d", i)
+		ts := now.Add(time.Duration(i) * time.Minute)
+		events = append(events, normalize.AgentEvent{
+			DedupeKey: "dev1:event:" + sid, DeviceID: "dev1", SessionKey: "dev1:" + sid,
+			SessionID: sid, ParentSessionID: parent, TS: ts, ReceivedAt: ts,
+			EventID: fmt.Sprintf("e%d", i), Agent: "codex", Kind: "file.read", Actor: "assistant",
+		})
+	}
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: events}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+
+	assertAll := func(label, fallback string) {
+		t.Helper()
+		evs, err := st.GetSessionTreeEvents(ctx, "", fallback)
+		if err != nil {
+			t.Fatalf("%s: GetSessionTreeEvents: %v", label, err)
+		}
+		if len(evs) != total {
+			t.Fatalf("%s: len = %d, want %d deep chain stitched completely", label, len(evs), total)
+		}
+		for i := range total {
+			wantID := fmt.Sprintf("e%d", i)
+			if evs[i].EventID != wantID {
+				t.Fatalf("%s: evs[%d] = %q, want %q", label, i, evs[i].EventID, wantID)
+			}
+		}
+	}
+	assertAll("root query", "dev1:ses0")
+	assertAll("leaf query", fmt.Sprintf("dev1:ses%d", total-1))
+}
+
+func TestGetSessionTreeEventsMultiChunkMergeMatchesSingleQueryOrder(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// More than 400 distinct session_keys forces the multi-chunk fetch.
+	// All events share one timestamp and are inserted in reverse
+	// session_key order, so the single-query ORDER BY ts_epoch, rowid
+	// order is insertion order, not the alphabetical chunk order.
+	const total = 405
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	events := make([]normalize.AgentEvent, 0, total)
+	for pos := range total {
+		sessNum := total - 1 - pos
+		sid := fmt.Sprintf("s%03d", sessNum)
+		events = append(events, normalize.AgentEvent{
+			DedupeKey: "dev1:event:" + sid, DeviceID: "dev1", SessionKey: "dev1:" + sid,
+			SessionID: sid, SessionTreeID: "tree-many", TS: now, ReceivedAt: now,
+			EventID: fmt.Sprintf("e%03d", sessNum), Agent: "codex", Kind: "file.read", Actor: "assistant",
+		})
+	}
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: events}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	evs, err := st.GetSessionTreeEvents(ctx, "tree-many", "dev1:s000")
+	if err != nil {
+		t.Fatalf("GetSessionTreeEvents: %v", err)
+	}
+	if len(evs) != total {
+		t.Fatalf("len = %d, want %d", len(evs), total)
+	}
+	for pos := range total {
+		wantID := fmt.Sprintf("e%03d", total-1-pos)
+		if evs[pos].EventID != wantID {
+			t.Fatalf("evs[%d] = %q, want %q (rowid order must match single-query order)", pos, evs[pos].EventID, wantID)
 		}
 	}
 }

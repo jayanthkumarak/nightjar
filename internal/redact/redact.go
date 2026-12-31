@@ -311,37 +311,116 @@ func (s *Scrubber) aliasFor(label, literal string) string {
 // Text scrubs literal and base64-encoded secrets from input, returning the
 // redacted string and how many matches were replaced in this call.
 func (s *Scrubber) Text(input string) (string, int) {
-	if input == "" {
-		return "", 0
+	// Shortest possible match across every secret pattern is URL_CRED
+	// ("a://:b@", 7 bytes); the base64 pass needs a 24-char run. Inputs
+	// shorter than that cannot match anything: return in O(1) with no
+	// regex work and no mutex traffic. This covers most short metadata
+	// fields ("file.read", "codex", "assistant", ...).
+	if 6 >= len(input) {
+		return input, 0
 	}
-	before := s.RedactionCount()
-	out := s.applyPatterns(input)
+	// applyPatterns tracks its own replacement count locally, so the
+	// zero-match path takes no locks at all.
+	out, n := s.applyPatterns(input)
 
 	// Second pass: inspect remaining base64-looking blobs. If decoding yields
 	// a secret (or any pattern match), redact the encoded blob using the same
 	// deterministic alias as the underlying secret so plain->b64 exfil stays linked.
-	out = base64CandidateRe.ReplaceAllStringFunc(out, func(tok string) string {
-		if strings.HasPrefix(tok, "[REDACTED:") {
+	// The regex needs a contiguous run of 24+ base64 characters; skip the
+	// scan entirely when the text holds no such run (the common case).
+	if hasBase64Run(out) {
+		out = base64CandidateRe.ReplaceAllStringFunc(out, func(tok string) string {
+			if strings.HasPrefix(tok, "[REDACTED:") {
+				return tok
+			}
+			decoded, ok := decodeBase64(tok)
+			if !ok || len(decoded) < 8 {
+				return tok
+			}
+			if label, secret, matched := firstSecretMatch(decoded); matched {
+				n++
+				return s.aliasFor(label, secret) + "[B64]"
+			}
 			return tok
-		}
-		decoded, ok := decodeBase64(tok)
-		if !ok || len(decoded) < 8 {
-			return tok
-		}
-		if label, secret, matched := firstSecretMatch(decoded); matched {
-			return s.aliasFor(label, secret) + "[B64]"
-		}
-		return tok
-	})
-
-	return out, s.RedactionCount() - before
+		})
+	}
+	return out, n
 }
 
-func (s *Scrubber) applyPatterns(input string) string {
+func (s *Scrubber) applyPatterns(input string) (string, int) {
 	out := input
-	for _, spec := range secretPatterns {
+	count := 0
+	// Lazily computed ASCII lowering of the current out, shared by the
+	// case-insensitive patterns and recomputed only when out changes.
+	var lower string
+	lowerFor := ""
+	lowerNonASCII := false
+	getLower := func() (string, bool) {
+		if lowerFor != out {
+			lower, lowerNonASCII = asciiLower(out)
+			lowerFor = out
+		}
+		return lower, lowerNonASCII
+	}
+	// mayMatch reports a strictly necessary condition for pattern idx
+	// (secretPatterns order) to match out. Every check is a mathematical
+	// necessary condition of its regex: a minimum length plus a literal
+	// substring every match must contain. Case-insensitive patterns fall
+	// back to running the regex when out holds non-ASCII bytes, where
+	// (?i) Unicode folding could match beyond ASCII lowering, so the
+	// pre-filter can never produce a false negative.
+	mayMatch := func(idx int) bool {
+		switch idx {
+		case 0: // PEM_KEY: needs the BEGIN marker.
+			return len(out) >= 40 && strings.Contains(out, "-----BEGIN ")
+		case 1: // AWS_KEY: case-sensitive AKIA/ASIA/ABIA/ACCA prefix.
+			return len(out) >= 20 && containsAnyStr(out, "AKIA", "ASIA", "ABIA", "ACCA")
+		case 2: // AWS_SECRET: case-insensitive literal key names.
+			if len(out) >= 40 {
+				lo, na := getLower()
+				return na || strings.Contains(lo, "aws_secret_access_key") || strings.Contains(lo, "aws_session_token")
+			}
+			return false
+		case 3: // GITHUB_TOKEN: case-sensitive token prefixes.
+			return len(out) >= 24 && containsAnyStr(out, "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")
+		case 4: // API_KEY: case-sensitive pplx-/sk-/rk_ prefixes.
+			return len(out) >= 20 && containsAnyStr(out, "pplx-", "sk-", "rk_")
+		case 5: // SLACK_TOKEN: case-sensitive xox prefix.
+			return len(out) >= 14 && strings.Contains(out, "xox")
+		case 6: // GOOGLE_KEY: case-sensitive AIza prefix.
+			return len(out) >= 39 && strings.Contains(out, "AIza")
+		case 7: // JWT: case-sensitive eyJ segment prefix.
+			return len(out) >= 20 && strings.Contains(out, "eyJ")
+		case 8: // AUTH_HEADER: case-insensitive Bearer/Basic.
+			if len(out) >= 18 {
+				lo, na := getLower()
+				return na || strings.Contains(lo, "bearer") || strings.Contains(lo, "basic")
+			}
+			return false
+		case 9: // URL_CRED: scheme separator and '@' are both required.
+			return len(out) >= 7 && strings.Contains(out, "://") && strings.ContainsRune(out, '@')
+		case 10: // GENERIC_SECRET: keyword fragment plus ':' or '='.
+			if len(out) >= 14 {
+				lo, na := getLower()
+				if na {
+					return true
+				}
+				if !containsAnyStr(lo, "key", "token", "secret", "pass") {
+					return false
+				}
+				return strings.ContainsRune(lo, ':') || strings.ContainsRune(lo, '=')
+			}
+			return false
+		}
+		return true
+	}
+	for idx, spec := range secretPatterns {
+		if !mayMatch(idx) {
+			continue
+		}
 		if spec.group == 0 {
 			out = spec.re.ReplaceAllStringFunc(out, func(m string) string {
+				count++
 				return s.aliasFor(spec.label, m)
 			})
 			continue
@@ -362,13 +441,70 @@ func (s *Scrubber) applyPatterns(input string) string {
 				continue
 			}
 			b.WriteString(out[last:gs])
+			count++
 			b.WriteString(s.aliasFor(spec.label, val))
 			last = ge
 		}
 		b.WriteString(out[last:])
 		out = b.String()
 	}
-	return out
+	return out, count
+}
+
+// asciiLower returns s with ASCII A-Z lowered and reports whether s holds
+// any non-ASCII byte. Returns s unchanged when it has no uppercase ASCII.
+func asciiLower(s string) (string, bool) {
+	hasUpper, hasNonASCII := false, false
+	for i := 0; i != len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+		} else if c >= 'A' && 'Z' >= c {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return s, hasNonASCII
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && 'Z' >= c {
+			b[i] = c + 32
+		}
+	}
+	return string(b), hasNonASCII
+}
+
+func containsAnyStr(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBase64Run reports whether s holds a contiguous run of at least 24
+// base64-alphabet bytes, the minimum base64CandidateRe can match.
+func hasBase64Run(s string) bool {
+	if 24 > len(s) {
+		return false
+	}
+	run := 0
+	for i := 0; i != len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && 'Z' >= c, c >= 'a' && 'z' >= c, c >= '0' && '9' >= c,
+			c == '+', c == '/', c == '_', c == '-':
+			run++
+			if run >= 24 {
+				return true
+			}
+		default:
+			run = 0
+		}
+	}
+	return false
 }
 
 func firstSecretMatch(s string) (label, literal string, ok bool) {

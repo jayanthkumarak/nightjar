@@ -104,6 +104,36 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		}
 	}
 
+	// The purple-team suites read only opts.RepoRoot/testdata and build
+	// their own ephemeral stores/servers — they never touch the sandbox
+	// store, updater, or pipeline — so start them immediately and hide
+	// their latency behind sandbox setup and seeding. Joined before
+	// Start returns (purpleWG.Wait below) so the returned instance
+	// carries the full scorecard exactly as the sequential version did.
+	var (
+		purpleWG     sync.WaitGroup
+		purpleSC     purple.Scorecard
+		runPurple    bool
+		startedOK    bool
+		cancelPurple context.CancelFunc = func() {}
+	)
+	if !opts.SkipPurple && opts.RepoRoot != "" {
+		runPurple = true
+		purpleCtx, cancel := context.WithCancel(ctx)
+		cancelPurple = cancel
+		purpleWG.Add(1)
+		go func() {
+			defer purpleWG.Done()
+			purpleSC = purple.RunAll(purpleCtx, opts.RepoRoot)
+		}()
+		defer func() {
+			if !startedOK {
+				cancelPurple()
+				purpleWG.Wait()
+			}
+		}()
+	}
+
 	homeDir := filepath.Join(dir, "home")
 	projectDir := filepath.Join(dir, "workspace", "billing-api")
 	ndjsonPath := filepath.Join(dir, "numbat", "records.ndjson")
@@ -246,7 +276,17 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 			return "refreshed Claude Code hook to schema 0.5.0", nil
 		},
 	})
-	_, _ = updMgr.Check(ctx)
+	// Check is read-only (installed-version probes + mock release fetch +
+	// history read; no hook refresh, which only Apply performs) and the
+	// store is WAL with busy-timeout, so run it concurrently with
+	// Cockpit/Engine construction and seeding. Joined before Start
+	// returns (and on error paths) so the instance is fully consistent.
+	var updCheckWG sync.WaitGroup
+	updCheckWG.Add(1)
+	go func() {
+		defer updCheckWG.Done()
+		_, _ = updMgr.Check(ctx)
+	}()
 
 	inst := &Instance{
 		SandboxDir:   dir,
@@ -281,6 +321,7 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		DemoTrigger:      inst.InjectScenario,
 	})
 	if err != nil {
+		updCheckWG.Wait()
 		inst.Close()
 		return nil, err
 	}
@@ -298,6 +339,7 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 		TriageCooldown:   time.Millisecond,
 	})
 	if err != nil {
+		updCheckWG.Wait()
 		inst.Close()
 		return nil, err
 	}
@@ -305,15 +347,22 @@ func Start(ctx context.Context, opts Options) (*Instance, error) {
 
 	// Seed rich multi-agent initial dataset through the REAL pipeline!
 	if err := inst.seedInitial(ctx); err != nil {
+		updCheckWG.Wait()
 		inst.Close()
 		return nil, err
 	}
 
-	// Run offline 5-suite purple-team verification on startup so Tab 4 opens green.
-	if !opts.SkipPurple && opts.RepoRoot != "" {
-		sc := purple.RunAll(ctx, opts.RepoRoot)
-		ck.SetPurpleScorecard(sc)
+	// Join the concurrent updater check and the purple-team run started
+	// at the top of Start, so the returned instance carries the same
+	// final state as the sequential version: fresh update report plus
+	// the full offline 5-suite scorecard so Tab 4 opens green.
+	updCheckWG.Wait()
+	if runPurple {
+		purpleWG.Wait()
+		cancelPurple()
+		ck.SetPurpleScorecard(purpleSC)
 	}
+	startedOK = true
 
 	return inst, nil
 }

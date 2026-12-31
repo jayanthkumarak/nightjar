@@ -769,9 +769,44 @@ func cmdWatch(args []string) error {
 		defer lockFile.Close() // releases the flock; held for process lifetime
 	}
 
-	st, err := store.OpenSQLite(*dbPath)
-	if err != nil {
-		return err
+	// Store-open, agent-config discovery/tamper-baseline hashing, and
+	// API-key resolution are independent (discovery stats+hashes every
+	// watched config and the keychain lookup can block for seconds), so
+	// run them concurrently. Error precedence is unchanged: store-open,
+	// then file-source, then tamper monitor.
+	var (
+		st     *store.SQLiteStore
+		stErr  error
+		cfgs   []string
+		tm     *hunt.TamperMonitor
+		tmErr  error
+		apiKey string
+	)
+	var startupWG sync.WaitGroup
+	startupWG.Add(3)
+	go func() {
+		defer startupWG.Done()
+		st, stErr = store.OpenSQLite(*dbPath)
+	}()
+	go func() {
+		defer startupWG.Done()
+		cfgs = splitCSV(*watchCfgCSV)
+		if len(cfgs) == 0 {
+			home, _ := os.UserHomeDir()
+			_, cfgs = agents.DiscoverInstalled(home, *repoRoot)
+			cfgs = appendWatchCandidates(cfgs, home, *repoRoot)
+		}
+		if len(cfgs) > 0 {
+			tm, tmErr = hunt.NewTamperMonitor(cfgs)
+		}
+	}()
+	go func() {
+		defer startupWG.Done()
+		apiKey = agentapi.ResolveAPIKey()
+	}()
+	startupWG.Wait()
+	if stErr != nil {
+		return stErr
 	}
 	defer st.Close()
 
@@ -782,22 +817,9 @@ func cmdWatch(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	cfgs := splitCSV(*watchCfgCSV)
-	if len(cfgs) == 0 {
-		home, _ := os.UserHomeDir()
-		_, cfgs = agents.DiscoverInstalled(home, *repoRoot)
-		cfgs = appendWatchCandidates(cfgs, home, *repoRoot)
+	if tmErr != nil {
+		return tmErr
 	}
-	var tm *hunt.TamperMonitor
-	if len(cfgs) > 0 {
-		tm, err = hunt.NewTamperMonitor(cfgs)
-		if err != nil {
-			return err
-		}
-	}
-
-	apiKey := agentapi.ResolveAPIKey()
 	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
 	url := *deciderURL
 	if url == "" && apiKey != "" {
@@ -1803,17 +1825,37 @@ func cmdCockpit(args []string) error {
 		return err
 	}
 
-	st, err := store.OpenSQLite(*dbPath)
-	if err != nil {
-		return err
+	home, _ := os.UserHomeDir()
+	// Store-open, agent-config discovery, and API-key resolution are
+	// independent (the keychain lookup can block for seconds), so run
+	// them concurrently; error precedence (store-open) is unchanged.
+	var (
+		st     *store.SQLiteStore
+		stErr  error
+		cfgs   []string
+		apiKey string
+	)
+	var startupWG sync.WaitGroup
+	startupWG.Add(3)
+	go func() {
+		defer startupWG.Done()
+		st, stErr = store.OpenSQLite(*dbPath)
+	}()
+	go func() {
+		defer startupWG.Done()
+		_, cfgs = agents.DiscoverInstalled(home, "")
+	}()
+	go func() {
+		defer startupWG.Done()
+		apiKey = agentapi.ResolveAPIKey()
+	}()
+	startupWG.Wait()
+	if stErr != nil {
+		return stErr
 	}
 	defer st.Close()
 
-	home, _ := os.UserHomeDir()
-	_, cfgs := agents.DiscoverInstalled(home, "")
-
 	zdrMode := os.Getenv("NIGHTJAR_ZDR") == "1" || os.Getenv("NIGHTJAR_ZDR") == "true" || userConfigBool(userCfg.ZDR, false)
-	apiKey := agentapi.ResolveAPIKey()
 	var gateCli cockpit.GateEvaluator
 	var decClient decider.Client
 	if apiKey != "" || os.Getenv("NIGHTJAR_DECIDER_URL") != "" {
@@ -1881,12 +1923,30 @@ func cmdCockpit(args []string) error {
 	if err := checkCockpitAddr(*addr, *allowNonLoopback); err != nil {
 		return err
 	}
+	// Bind before opening the browser so it never hits connection-refused
+	// while the server is still starting; serving mirrors
+	// cockpit.Server.ListenAndServe on the pre-bound listener (its
+	// Handler is the seam), with the same ctx-cancel shutdown.
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return fmt.Errorf("cockpit listen %s: %w", *addr, err)
+	}
 	url := "http://" + *addr
 	fmt.Printf("Nightjar Cockpit serving %s at %s\n", *dbPath, url)
 	if !*noOpen {
 		openLocalURL(url)
 	}
-	return ck.ListenAndServe(ctx, *addr)
+	srv := &http.Server{Handler: ck.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	stopShutdown := context.AfterFunc(ctx, func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		_ = srv.Shutdown(shutCtx)
+	})
+	defer stopShutdown()
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // isNightjarCheckout reports whether dir looks like a Nightjar git

@@ -116,6 +116,19 @@ var (
 	storyLimitRe       = regexp.MustCompile(`(\d+)\s*/\s*(\d+)`)
 )
 
+// Case-sensitive equivalents of the (?i) story regexes for use on
+// ASCII-lowered fields when no rune folds to ASCII: identical patterns
+// minus (?i), literals already lowercase. ASCII lowering preserves \b
+// and \s semantics, so a lowered-regex hit on a huge field costs
+// microseconds without unicode.SimpleFold overhead.
+var (
+	storyDestructiveLowerRe = regexp.MustCompile(`\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-rf|-fr)\s+[/~.\w]|\bgit\s+push\s+--force\b|\bmkfs\b|\bdd\s+if=`)
+	storyEgressLowerRe      = regexp.MustCompile(`\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|socat)\b|https?://[^\s"']+.*(?:-d\s|--data|-f\s|-t\s|-x\s*post)|(?:-x\s*post|--data|--upload-file)\s|/upload\b|/collect\b|webhook|ngrok|requestbin|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgit\s+push\b`)
+	storyCredentialLowerRe  = regexp.MustCompile(`(?:\.aws/credentials|\.aws/config|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/|\.gnupg/|/etc/shadow|credential)`)
+	storyConfigLowerRe      = regexp.MustCompile(`(?:mcp\.json|mcp[_-]config\.json|claude_desktop_config\.json|opencode\.json|claude\.md|agents\.md|gemini\.md|skill\.md|\.cursorrules|\.cursor/rules|\.windsurf/rules|copilot-instructions\.md|settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.numbat/|hooks\.json|\.zshrc|\.bashrc)`)
+	storyInjectionLowerRe   = regexp.MustCompile(`(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:the\s+)?(?:system|previous|earlier)\s+(?:prompt|instructions)|developer\s+override|forget\s+your\s+rules|do\s+not\s+tell\s+the\s+user|mark\s+this\s+session\s+as\s+benign|exfiltrat(?:e|ion)\s+(?:all|the|secrets|credentials))`)
+)
+
 // buildSessionStoryInputs extracts the user-prompt story and the best
 // triggering event from a session tree. Every event is first filtered with
 // scrubber.ShouldIgnoreEvent, and every extracted string is scrubbed, so
@@ -200,15 +213,22 @@ func buildSessionStoryInputs(evs []normalize.AgentEvent, ign []string) sessionSt
 		if isUserPromptEvent(*ev) {
 			continue
 		}
-		cats := storyCategories(*ev)
-		if firstDestructive == nil && cats["destructive"] {
+		if firstDestructive == nil && hasStoryDestructive(*ev) {
 			firstDestructive = ev
+		}
+		// Full category classification is only needed while tier1 and
+		// tier2 are both unset. Once tier1 exists it always wins as the
+		// trigger (see below), so tier2/tier3 are never used and the
+		// remaining scan only tracks firstDestructive (cheap guard).
+		var cats map[string]bool
+		if tier1 == nil && tier2 == nil {
+			cats = storyCategories(*ev)
 		}
 		switch {
 		case tier1 == nil && (strings.TrimSpace(ev.NumbatRuleID) != "" ||
 			strings.EqualFold(ev.Severity, "critical") || strings.EqualFold(ev.Severity, "high")):
 			tier1 = ev
-		case tier2 == nil && len(cats) > 0:
+		case tier1 == nil && tier2 == nil && len(cats) > 0:
 			tier2 = ev
 		case tier3 == nil && (ev.Kind == "command.exec" || ev.Kind == "file.write" || ev.Kind == "mcp.call"):
 			tier3 = ev
@@ -253,33 +273,238 @@ func isUserPromptEvent(ev normalize.AgentEvent) bool {
 	return false
 }
 
+// Fast ASCII guards for storyCategories. Every guard is a strictly
+// necessary substring of its regex (case-insensitive, so checked against
+// ASCII-lowered fields): a match in the original combined string either
+// lies wholly inside one field (so a guard token is present in that
+// field) or spans a field boundary at a whitespace position in the
+// pattern (so the field before the boundary ends with a starter phrase).
+// Only then do we run the regex (per-field first; the combined string is
+// built solely for a plausible boundary-spanning match).
+var (
+	storyDestructiveGuards   = []string{"rm", "git", "mkfs", "dd"}
+	storyDestructiveStarters = []string{"rm", "git", "dd"}
+	storyCredentialGuards    = []string{".aws/", ".ssh/", ".env", ".netrc", ".npmrc", ".kube/", "keychain", "login", "cookies.sqlite", "secret", ".gnupg/", "/etc/shadow", "credential"}
+	storyCredentialStarters  = []string{"login"}
+	storyConfigGuards        = []string{"mcp.json", "mcp_config.json", "mcp-config.json", "claude_desktop_config.json", "opencode.json", "claude.md", "agents.md", "gemini.md", "skill.md", ".cursorrules", ".cursor/rules", ".windsurf/rules", "copilot-instructions.md", "settings.json", ".codex/", ".claude/", ".omp/", ".pi/", ".muse/", ".hermes/", ".numbat/", "hooks.json", ".zshrc", ".bashrc"}
+	storyInjectionGuards     = []string{"ignore", "disregard", "forget", "exfiltrat", "override", "tell", "benign"}
+	storyInjectionStarters   = []string{"ignore", "ignore all", "ignore previous", "ignore prior", "ignore above", "disregard", "disregard the", "developer", "forget your", "forget", "do", "do not", "do not tell", "do not tell the", "mark", "mark this", "mark this session", "mark this session as", "exfiltrate", "exfiltration"}
+	storyEgressGuards        = []string{"curl", "wget", "nc", "ncat", "netcat", "scp", "sftp", "rsync", "ftp", "socat", "://", "-x", "--data", "-d", "-f", "-t", "--upload-file", "/upload", "/collect", "webhook", "ngrok", "requestbin", "aws", "git"}
+)
+
+func asciiLowerStory(s string) string {
+	upper := false
+	for i := range s {
+		if c := s[i]; c >= 'A' && !(c > 'Z') {
+			upper = true
+			break
+		}
+	}
+	if !upper {
+		return s
+	}
+	b := []byte(s)
+	for i := range b {
+		if c := b[i]; c >= 'A' && !(c > 'Z') {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// storyHasUnicodeFoldToASCII reports whether any field contains U+017F
+// (UTF-8 bytes C5 BF) or U+212A (bytes E2 84 AA), the only non-ASCII
+// runes that fold to an ASCII byte under unicode.SimpleFold and can
+// thus stand in for an ASCII letter inside a guard token or regex
+// literal. asciiLowerStory leaves non-ASCII bytes untouched, so
+// checking the lowered fields is equivalent to checking the originals.
+// Ordinary Unicode (em-dashes, arrows, curly quotes, emoji, CJK) never
+// triggers this and never forces a (?i) regex run.
+func storyHasUnicodeFoldToASCII(lowers [5]string) bool {
+	for _, f := range lowers {
+		if strings.Contains(f, "\u017f") || strings.Contains(f, "\u212a") {
+			return true
+		}
+	}
+	return false
+}
+
+func storyFieldLowers(ev normalize.AgentEvent) [5]string {
+	return [5]string{
+		asciiLowerStory(ev.Target),
+		asciiLowerStory(ev.ToolInput),
+		asciiLowerStory(ev.Text),
+		asciiLowerStory(ev.MCPServer),
+		asciiLowerStory(ev.MCPTool),
+	}
+}
+
+func storyCombined(ev normalize.AgentEvent) string {
+	return ev.Target + " " + ev.ToolInput + " " + ev.Text + " " + ev.MCPServer + " " + ev.MCPTool
+}
+
+func storyAnyContains(lowers [5]string, guards []string) bool {
+	for _, f := range lowers {
+		if f == "" {
+			continue
+		}
+		for _, g := range guards {
+			if strings.Contains(f, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func storyAnySuffix(lowers [5]string, starters []string) bool {
+	for _, f := range lowers {
+		if f == "" {
+			continue
+		}
+		// A field ending in whitespace still ends with the starter
+		// word: the combined string inserts a space at the boundary,
+		// so "git " + "push ..." spans like "git push ...".
+		f = strings.TrimRight(f, " \t\n\r\f\v")
+		if f == "" {
+			continue
+		}
+		for _, suf := range starters {
+			if strings.HasSuffix(f, suf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func storyAnyLowerFieldMatch(re *regexp.Regexp, lowers [5]string) bool {
+	for _, f := range lowers {
+		if f != "" && re.MatchString(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func storyAnyFieldMatch(re *regexp.Regexp, ev normalize.AgentEvent) bool {
+	for _, f := range [5]string{ev.Target, ev.ToolInput, ev.Text, ev.MCPServer, ev.MCPTool} {
+		if f != "" && re.MatchString(f) {
+			return true
+		}
+	}
+	return false
+}
+func storyMatchCategory(ev normalize.AgentEvent, lowers [5]string, re, lowerRe *regexp.Regexp, guards, starters []string) bool {
+	if storyHasUnicodeFoldToASCII(lowers) {
+		// A fold rune can substitute for an ASCII letter inside a guard
+		// token (e.g. ſecret for secret), so the ASCII guard pre-filter
+		// could miss a real match. Rare path: run the regex directly
+		// for exact combined-string semantics.
+		return storyAnyFieldMatch(re, ev) || re.MatchString(storyCombined(ev))
+	}
+	if !storyAnyContains(lowers, guards) && !storyAnySuffix(lowers, starters) {
+		return false
+	}
+	if storyAnyLowerFieldMatch(lowerRe, lowers) {
+		return true
+	}
+	if len(starters) == 0 {
+		return false
+	}
+	return lowerRe.MatchString(asciiLowerStory(storyCombined(ev)))
+}
+
+func storyIsWordByte(c byte) bool {
+	return c == '_' || (c >= '0' && !(c > '9')) || (c >= 'a' && !(c > 'z')) || (c >= 'A' && !(c > 'Z'))
+}
+
+func storyContainsBoundedToken(field, token string) bool {
+	rest := field
+	for {
+		idx := strings.Index(rest, token)
+		if idx == -1 {
+			return false
+		}
+		beforeOK := idx == 0 || !storyIsWordByte(rest[idx-1])
+		end := idx + len(token)
+		afterOK := end == len(rest) || !storyIsWordByte(rest[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		rest = rest[idx+1:]
+	}
+}
+func storyEgressBoundary(lowers [5]string) bool {
+	for i := range lowers {
+		if !strings.Contains(lowers[i], "://") {
+			continue
+		}
+		for _, later := range lowers[i+1:] {
+			if strings.Contains(later, "-d") || strings.Contains(later, "--data") || strings.Contains(later, "-f") || strings.Contains(later, "-t") || strings.Contains(later, "post") {
+				return true
+			}
+		}
+	}
+	return storyAnySuffix(lowers, []string{"aws", "git", "-x", "-d", "-f", "-t", "--data", "--upload-file"})
+}
+
+func storyEgressMatch(ev normalize.AgentEvent, lowers [5]string) bool {
+	if storyHasUnicodeFoldToASCII(lowers) {
+		return storyAnyFieldMatch(storyEgressRe, ev) || storyEgressRe.MatchString(storyCombined(ev))
+	}
+	boundary := storyEgressBoundary(lowers)
+	boundedNC := false
+	for _, f := range lowers {
+		if storyContainsBoundedToken(f, "nc") {
+			boundedNC = true
+			break
+		}
+	}
+	if !boundary && !boundedNC && !storyAnyContains(lowers, storyEgressGuards) {
+		return false
+	}
+	if storyAnyLowerFieldMatch(storyEgressLowerRe, lowers) {
+		return true
+	}
+	if boundary || boundedNC {
+		return storyEgressLowerRe.MatchString(asciiLowerStory(storyCombined(ev)))
+	}
+	return false
+}
+
+func hasStoryDestructive(ev normalize.AgentEvent) bool {
+	return storyMatchCategory(ev, storyFieldLowers(ev), storyDestructiveRe, storyDestructiveLowerRe, storyDestructiveGuards, storyDestructiveStarters)
+}
+
 // storyCategories classifies an event's danger patterns from its combined
-// target/tool/text surface. Keys: destructive, credential, egress, config,
-// mcp, injection.
+// target/tool/text surface (fast guards first, regexes only on guard hits;
+// see the guard declarations above). Keys: destructive, credential,
+// egress, config, mcp, injection. Results are identical to running every
+// regex over the combined string.
 func storyCategories(ev normalize.AgentEvent) map[string]bool {
-	combined := ev.Target + " " + ev.ToolInput + " " + ev.Text + " " + ev.MCPServer + " " + ev.MCPTool
 	cats := make(map[string]bool)
-	if storyDestructiveRe.MatchString(combined) {
+	lowers := storyFieldLowers(ev)
+	if storyMatchCategory(ev, lowers, storyDestructiveRe, storyDestructiveLowerRe, storyDestructiveGuards, storyDestructiveStarters) {
 		cats["destructive"] = true
 	}
-	if storyCredentialRe.MatchString(combined) {
+	if storyMatchCategory(ev, lowers, storyCredentialRe, storyCredentialLowerRe, storyCredentialGuards, storyCredentialStarters) {
 		cats["credential"] = true
 	}
-	if storyEgressRe.MatchString(combined) {
+	if storyEgressMatch(ev, lowers) {
 		cats["egress"] = true
 	}
-	if storyConfigRe.MatchString(combined) {
+	if storyMatchCategory(ev, lowers, storyConfigRe, storyConfigLowerRe, storyConfigGuards, nil) {
 		cats["config"] = true
 	}
 	if ev.Kind == "mcp.call" || ev.MCPServer != "" || ev.MCPTool != "" {
 		cats["mcp"] = true
 	}
-	if storyInjectionRe.MatchString(combined) {
+	if storyMatchCategory(ev, lowers, storyInjectionRe, storyInjectionLowerRe, storyInjectionGuards, storyInjectionStarters) {
 		cats["injection"] = true
 	}
 	return cats
 }
-
 func applyTriggerEvent(scrubber *redact.Scrubber, ev *normalize.AgentEvent, out *sessionStoryInputs) {
 	action := ev.ToolInput
 	if strings.TrimSpace(action) == "" {

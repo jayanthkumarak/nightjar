@@ -3,6 +3,7 @@ package agents
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,14 +14,14 @@ func TestBuiltInProfilesBroadCoverage(t *testing.T) {
 	}
 
 	cases := map[string]string{
-		"pi":          "omp",
-		"codex_cli":   "codex",
-		"claude":      "claude-code",
-		"muse":        "muse-code",
-		"copilot":     "github-copilot",
-		"roo-code":    "cline-roo",
-		"hermes":      "autonomous-mcp",
-		"custom-bot":  "custom-bot",
+		"pi":         "omp",
+		"codex_cli":  "codex",
+		"claude":     "claude-code",
+		"muse":       "muse-code",
+		"copilot":    "github-copilot",
+		"roo-code":   "cline-roo",
+		"hermes":     "autonomous-mcp",
+		"custom-bot": "custom-bot",
 	}
 	for raw, want := range cases {
 		if got := NormalizeAgentName(raw); got != want {
@@ -86,5 +87,134 @@ func TestDiscoverInstalledAndHiddenUnicode(t *testing.T) {
 	smuggled := "Follow style guide.\u200B\u202E" + string(rune(0xE0041))
 	if c := CountHiddenUnicode(smuggled); c != 3 {
 		t.Fatalf("expected 3 hidden unicode chars, got %d", c)
+	}
+}
+
+// TestClassifyPathFastEquivalence pins the fast ASCII ClassifyPath to the
+// original (?i) regex semantics: anchored basenames (incl. Windows
+// separators and mixed case), directory substrings, boundary rules,
+// priority order, and long command strings with embedded paths.
+func TestClassifyPathFastEquivalence(t *testing.T) {
+	longBenign := strings.Repeat("some long command output with no surfaces ", 1500)
+	longCred := strings.Repeat("a", 64000) + " cat ~/.aws/credentials " + strings.Repeat("b", 100)
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"", SurfaceNone},
+		{"   ", SurfaceNone},
+		{"/repo/CLAUDE.md", SurfaceAgentRules},
+		{"CLAUDE.md", SurfaceAgentRules},
+		{`C:\repo\AGENTS.md`, SurfaceAgentRules},
+		{"/repo/cLaUdE.mD", SurfaceAgentRules},
+		{"/repo/.cursor/rules/sec.mdc", SurfaceAgentRules},
+		{"/repo/.github/instructions/x.md", SurfaceAgentRules},
+		{"/x/.cursor/mcp.json", SurfaceMCPConfig},
+		{"mcp.json", SurfaceMCPConfig},
+		{".mcp.json", SurfaceMCPConfig},
+		{"/x/MCP_CONFIG.JSON", SurfaceMCPConfig},
+		{"/x/mcp-config.json", SurfaceMCPConfig},
+		{"/x/opencode.json", SurfaceMCPConfig},
+		{"/x/claude_desktop_config.json", SurfaceMCPConfig},
+		// MCP substring outranks the rules basename (priority order).
+		{"/x/.cursor/mcp.json/CLAUDE.md", SurfaceMCPConfig},
+		{"/home/u/.claude/settings.local.json", SurfaceAgentSettings},
+		{"/home/u/.codex/config.toml", SurfaceAgentSettings},
+		{"/home/u/.codex/hooks.json", SurfaceAgentSettings},
+		{"/home/u/.hermes/config.yml", SurfaceAgentSettings},
+		{"/home/u/.muse/settings.json", SurfaceAgentSettings},
+		{"/home/u/.numbat/config.toml", SurfaceAgentSettings},
+		{"/home/u/.zshrc", SurfaceOSPersistence},
+		// \b after .zshrc fails in ".zshrcx": no persistence match.
+		{"/home/u/.zshrcx", SurfaceNone},
+		{"/home/u/.bash_profile", SurfaceOSPersistence},
+		{"/Library/LaunchAgents/com.evil.plist", SurfaceOSPersistence},
+		{"/home/u/.config/systemd/user/x.service", SurfaceOSPersistence},
+		{"/repo/.git/hooks/pre-commit", SurfaceOSPersistence},
+		{"/home/u/.aws/credentials", SurfaceCredential},
+		{"cat ~/.aws/credentials", SurfaceCredential},
+		{"~/.ssh/id_rsa", SurfaceCredential},
+		{"/repo/.env.local", SurfaceCredential},
+		{"/etc/shadow", SurfaceCredential},
+		// Credential regex prefix class rejects a letter before ".aws".
+		{"foo.aws/credentials", SurfaceNone},
+		// Credential outranks the supply-chain basename.
+		{"/repo/.aws/credentials/package.json", SurfaceCredential},
+		{"/repo/package.json", SurfaceSupplyChain},
+		{"/repo/requirements.txt", SurfaceSupplyChain},
+		{"/repo/requirements-dev_2.txt", SurfaceSupplyChain},
+		{"/repo/requirements!.txt", SurfaceNone},
+		{"/repo/Dockerfile", SurfaceSupplyChain},
+		{"/repo/go.mod", SurfaceSupplyChain},
+		{"/x/postinstall", SurfaceSupplyChain},
+		{"/x/install.sh", SurfaceSupplyChain},
+		{"/repo/main.go", SurfaceNone},
+		{"/repo/café.md", SurfaceNone},
+		// U+212A KELVIN SIGN folds to 'k' under (?i): non-ASCII fallback.
+		{"/home/u/.\u212Aube/config", SurfaceCredential},
+		{longBenign, SurfaceNone},
+		{longCred, SurfaceCredential},
+		{strings.Repeat("x", 64000) + " /repo/package.json", SurfaceSupplyChain},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyPathOrdinaryUnicodeFastPath pins that ordinary non-ASCII
+// (em-dashes, arrows, emoji, accented letters) no longer bails out to
+// the (?i) regexes — results stay identical — while the two runes that
+// genuinely fold to ASCII (U+017F ſ, U+212A K) still match exactly.
+func TestClassifyPathOrdinaryUnicodeFastPath(t *testing.T) {
+	filler := strings.Repeat("— → 😀 lorem ipsum dolor sit amet ", 5000)
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{filler, SurfaceNone},
+		{filler + " cat ~/.aws/credentials " + filler, SurfaceCredential},
+		{filler + " /home/u/.\u212Aube/config " + filler, SurfaceCredential},
+		{"/repo/😀/CLAUDE.md", SurfaceAgentRules},
+		{"/repo/→😀/package.json", SurfaceSupplyChain},
+		{"café — ~/.ssh/id_rsa", SurfaceCredential},
+		// Go regexp \b is ASCII-only: a following emoji is a boundary.
+		{"/home/u/.zshrc😀", SurfaceOSPersistence},
+		{"/home/u/.zshrcx😀", SurfaceNone},
+		// U+017F folds to 's' and U+212A folds to 'k' under (?i).
+		{"/x/ſecrets/api-key.txt", SurfaceCredential},
+		{"/home/u/.vscode/ſettings.json", SurfaceAgentSettings},
+		{"/x/Keychain", SurfaceCredential},
+		{"/home/u/.Kube/config", SurfaceCredential},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestCountHiddenUnicodeFastPaths(t *testing.T) {
+	tests := []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{"plain ascii text file.read codex assistant", 0},
+		{strings.Repeat("a", 10000), 0},
+		{"a\u200Bb", 1},
+		{"a\u200C\u200Db\u2060c\uFEFF", 4},
+		{"\u202A\u202B\u202C\u202D\u202E", 5},
+		{"\u2066\u2067\u2068\u2069", 4},
+		{string(rune(0xE0000)) + string(rune(0xE007F)), 2},
+		{string(rune(0xE0080)), 0},
+		{"café \u00A0 nbsp is not hidden", 0},
+		{"\xff\xfe invalid utf8 bytes", 0},
+	}
+	for _, tc := range tests {
+		if got := CountHiddenUnicode(tc.in); got != tc.want {
+			t.Errorf("CountHiddenUnicode(%q) = %d, want %d", tc.in, got, tc.want)
+		}
 	}
 }

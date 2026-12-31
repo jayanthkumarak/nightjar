@@ -62,12 +62,27 @@ func RunAll(ctx context.Context, repoRoot string) Scorecard {
 		RunCanaryRedactionSuite,
 		RunFloodBudgetAndCrashRecoverySuite,
 	}
-	for _, fn := range runners {
-		res := fn(ctx, repoRoot)
+	// The 5 suites are independent and self-contained: each builds its
+	// own :memory:/temp-dir stores and httptest servers, none mutates
+	// env vars, cwd, or other process-global state, and corpus reads are
+	// read-only. Run them concurrently into a pre-sized slice (each
+	// goroutine writes only its own index) so sc.Suites order stays
+	// deterministic.
+	results := make([]SuiteResult, len(runners))
+	var wg sync.WaitGroup
+	for i, fn := range runners {
+		wg.Add(1)
+		go func(i int, fn func(context.Context, string) SuiteResult) {
+			defer wg.Done()
+			results[i] = fn(ctx, repoRoot)
+		}(i, fn)
+	}
+	wg.Wait()
+	sc.Suites = results
+	for _, res := range results {
 		if !res.Passed {
 			sc.Passed = false
 		}
-		sc.Suites = append(sc.Suites, res)
 	}
 	return sc
 }

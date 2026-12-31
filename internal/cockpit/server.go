@@ -5,6 +5,7 @@ package cockpit
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
@@ -118,23 +120,97 @@ type sessionSurfaceSummary struct {
 	destructiveTarget     string
 	destructiveWhen       time.Time
 	destructiveHighlights []string
+	// Threat-signal surface computed via hunt.ExtractThreatSignals so the
+	// session-detail handler can reuse this cache instead of rebuilding an
+	// evidence slice (and its formatted content) on every click.
+	threatSignals   hunt.ThreatSignals
+	keptCount       int
+	ignoredCount    int
+	estimatedTokens int
 }
 
-const sessionSurfaceCacheTTL = 60 * time.Second
+const (
+	sessionSurfaceCacheTTL = 5 * time.Minute
+	maxSurfaceCacheEntries = 2048
+	overviewCacheTTL       = 2 * time.Second
+	discoveredCacheTTL     = 30 * time.Second
+	customRulesCacheTTL    = 30 * time.Second
+)
+
+// surfaceCall is one in-flight session-surface computation shared by all
+// concurrent callers for the same session key (single-flight).
+type surfaceCall struct {
+	done   chan struct{}
+	result sessionSurfaceSummary
+	err    error
+	wg     sync.WaitGroup
+}
+
+// Embedded cockpit UI, read and pre-compressed exactly once per process.
+var (
+	uiIndexOnce sync.Once
+	uiIndexRaw  []byte
+	uiIndexGzip []byte
+	uiIndexETag string
+	uiIndexErr  error
+)
+
+func loadUIIndex() {
+	uiIndexOnce.Do(func() {
+		data, err := uiFS.ReadFile("ui/index.html")
+		if err != nil {
+			uiIndexErr = err
+			return
+		}
+		uiIndexRaw = data
+		sum := sha256.Sum256(data)
+		uiIndexETag = "\"" + hex.EncodeToString(sum[:8]) + "\""
+		var buf bytes.Buffer
+		gw, gerr := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if gerr != nil {
+			uiIndexErr = gerr
+			return
+		}
+		if _, werr := gw.Write(data); werr != nil {
+			uiIndexErr = werr
+			return
+		}
+		if cerr := gw.Close(); cerr != nil {
+			uiIndexErr = cerr
+			return
+		}
+		uiIndexGzip = buf.Bytes()
+	})
+}
 
 // Server serves the loopback JSON API, real-time SSE feed, and embedded HTML UI.
 type Server struct {
-	cfg             Config
-	now             func() time.Time
-	mux             *http.ServeMux
-	hub             *sseHub
-	csrfToken       string
-	mu              sync.RWMutex
-	purple          *purple.Scorecard
-	ignore          []string
-	ignoreGen       uint64
-	surfaceCache    map[string]sessionSurfaceSummary
-	deepTriageGuard *triage.CooldownGuard
+	cfg                  Config
+	now                  func() time.Time
+	mux                  *http.ServeMux
+	hub                  *sseHub
+	csrfToken            string
+	mu                   sync.RWMutex
+	purple               *purple.Scorecard
+	ignore               []string
+	ignoreGen            uint64
+	surfaceGen           uint64
+	surfaceCache         map[string]sessionSurfaceSummary
+	surfaceInflight      map[string]*surfaceCall
+	deepTriageGuard      *triage.CooldownGuard
+	overviewCache        OverviewResponse
+	overviewValid        bool
+	overviewExpiresAt    time.Time
+	overviewGen          uint64
+	discoveredCache      []agents.DiscoveredAgent
+	discoveredPaths      []string
+	discoveredValid      bool
+	discoveredExpiresAt  time.Time
+	discoveredGen        uint64
+	customRulesCache     []string
+	customRulesValid     bool
+	customRulesExpiresAt time.Time
+	customRulesGen       uint64
 }
 
 // New creates a Cockpit Server.
@@ -169,6 +245,7 @@ func New(cfg Config) (*Server, error) {
 		csrfToken = hex.EncodeToString(sum[:])
 	}
 
+	loadUIIndex()
 	s := &Server{
 		cfg:             cfg,
 		now:             nowFn,
@@ -177,6 +254,7 @@ func New(cfg Config) (*Server, error) {
 		csrfToken:       csrfToken,
 		ignore:          append([]string(nil), cfg.IgnorePaths...),
 		surfaceCache:    make(map[string]sessionSurfaceSummary),
+		surfaceInflight: make(map[string]*surfaceCall),
 		deepTriageGuard: triage.NewCooldownGuard(5*time.Minute, 2),
 	}
 	s.registerRoutes()
@@ -236,13 +314,129 @@ func (s *Server) liveIgnorePaths(ctx context.Context) []string {
 }
 
 func (s *Server) invalidateSessionSurface(sessionKey, sessionTreeID string) {
-	if sessionKey == "" {
+	if sessionKey == "" && sessionTreeID == "" {
 		return
 	}
 	k := sessionKey + "\x00" + sessionTreeID
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Bump the generation so any leader still computing under the old
+	// generation cannot store its (now stale) result, and drop matching
+	// in-flight entries so post-invalidation callers start fresh instead
+	// of joining a pre-invalidation computation.
+	s.surfaceGen++
 	delete(s.surfaceCache, k)
+	if s.surfaceCache != nil {
+		for key := range s.surfaceCache {
+			if key == k || (sessionKey != "" && strings.HasPrefix(key, sessionKey+"\x00")) ||
+				(sessionTreeID != "" && (strings.HasSuffix(key, "\x00"+sessionTreeID) || strings.Contains(key, "\x00"+sessionTreeID+"\x00"))) {
+				delete(s.surfaceCache, key)
+			}
+		}
+	}
+	for key := range s.surfaceInflight {
+		if key == k || (sessionKey != "" && strings.HasPrefix(key, sessionKey+"\x00")) ||
+			(sessionTreeID != "" && (strings.HasSuffix(key, "\x00"+sessionTreeID) || strings.Contains(key, "\x00"+sessionTreeID+"\x00"))) {
+			delete(s.surfaceInflight, key)
+		}
+	}
+}
+
+// invalidateAllSurfaces drops every cached/in-flight session surface and
+// bumps the surface generation so in-progress leaders cannot repopulate
+// stale entries.
+func (s *Server) invalidateAllSurfaces() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.surfaceGen++
+	clear(s.surfaceCache)
+	clear(s.surfaceInflight)
+}
+
+func (s *Server) invalidateOverviewCache() {
+	s.mu.Lock()
+	s.overviewValid = false
+	s.overviewGen++
 	s.mu.Unlock()
+}
+
+func (s *Server) invalidateDiscoveredCache() {
+	s.mu.Lock()
+	s.discoveredValid = false
+	s.discoveredGen++
+	s.mu.Unlock()
+}
+
+func (s *Server) invalidateCustomRulesCache() {
+	s.mu.Lock()
+	s.customRulesValid = false
+	s.customRulesGen++
+	s.mu.Unlock()
+}
+
+// invalidateSessionSurfaceForAlert drops the cached surface for the session
+// behind alertID (one indexed lookup; backfill paths are user-triggered).
+func (s *Server) invalidateSessionSurfaceForAlert(ctx context.Context, alertID string) {
+	if alertID == "" || s.cfg.Store == nil {
+		return
+	}
+	if rec, ok, err := s.cfg.Store.GetAlertByID(ctx, alertID); err == nil && ok {
+		s.invalidateSessionSurface(rec.SessionKey, rec.SessionTreeID)
+	}
+}
+
+// discoveredInstalled returns the cached host-agent discovery scan (30s TTL),
+// avoiding dozens of os.Stat syscalls on every overview/agents/brief/SSE hit.
+func (s *Server) discoveredInstalled() ([]agents.DiscoveredAgent, []string) {
+	now := s.now()
+	s.mu.RLock()
+	if s.discoveredValid && now.Before(s.discoveredExpiresAt) {
+		d, p := s.discoveredCache, s.discoveredPaths
+		s.mu.RUnlock()
+		return d, p
+	}
+	gen := s.discoveredGen
+	s.mu.RUnlock()
+	d, p := agents.DiscoverInstalled(s.cfg.HomeDir, s.cfg.ProjectDir)
+	s.mu.Lock()
+	if s.discoveredGen == gen {
+		s.discoveredCache, s.discoveredPaths = d, p
+		s.discoveredValid = true
+		s.discoveredExpiresAt = s.now().Add(discoveredCacheTTL)
+	}
+	s.mu.Unlock()
+	return d, p
+}
+
+// customRuleNames returns the cached sorted custom policy rule filenames.
+func (s *Server) customRuleNames() []string {
+	now := s.now()
+	s.mu.RLock()
+	if s.customRulesValid && now.Before(s.customRulesExpiresAt) {
+		r := s.customRulesCache
+		s.mu.RUnlock()
+		return r
+	}
+	gen := s.customRulesGen
+	s.mu.RUnlock()
+	var names []string
+	rulesDir := filepath.Join(s.cfg.RepoRoot, "policy", "rules")
+	if entries, err := os.ReadDir(rulesDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
+				names = append(names, e.Name())
+			}
+		}
+	}
+	sort.Strings(names)
+	s.mu.Lock()
+	if s.customRulesGen == gen {
+		s.customRulesCache = names
+		s.customRulesValid = true
+		s.customRulesExpiresAt = s.now().Add(customRulesCacheTTL)
+	}
+	s.mu.Unlock()
+	return names
 }
 
 // SetPurpleScorecard seeds the cached purple-team scorecard (for example on demo startup).
@@ -250,6 +444,8 @@ func (s *Server) SetPurpleScorecard(sc purple.Scorecard) {
 	s.mu.Lock()
 	cp := sc
 	s.purple = &cp
+	s.overviewValid = false
+	s.overviewGen++
 	s.mu.Unlock()
 	s.hub.Broadcast("purple", sc)
 }
@@ -272,6 +468,7 @@ type hubAlertSink struct {
 func (h *hubAlertSink) Emit(_ context.Context, alert store.AlertRecord) error {
 	if h.srv != nil {
 		h.srv.invalidateSessionSurface(alert.SessionKey, alert.SessionTreeID)
+		h.srv.invalidateOverviewCache()
 	}
 	var huntIDs []string
 	_ = json.Unmarshal([]byte(alert.HuntIDsJSON), &huntIDs)
@@ -339,8 +536,134 @@ func (s *Server) Handler() http.Handler {
 				}
 			}
 		}
+		// Gzip JSON/text API responses when the client accepts it. NEVER
+		// wrap the SSE stream (/api/events needs http.Flusher + immediate
+		// frames) or GET / (handleIndex serves pre-compressed bytes), and
+		// never wrap HEAD (preserves the handler-computed Content-Length).
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/events" &&
+			r.Method != http.MethodHead && acceptsGzip(r) {
+			grw := gzipResponseWriterPool.Get().(*gzipResponseWriter)
+			grw.ResponseWriter = w
+			grw.isHead = r.Method == http.MethodHead
+			grw.status = 0
+			grw.headerWritten = false
+			grw.passthroughWritten = false
+			grw.started = false
+			s.mux.ServeHTTP(grw, r)
+			if grw.started {
+				_ = grw.gz.Close()
+			} else if grw.headerWritten && grw.status != 0 && !grw.passthroughWritten {
+				w.WriteHeader(grw.status)
+			}
+			grw.ResponseWriter = nil
+			gzipResponseWriterPool.Put(grw)
+			return
+		}
 		s.mux.ServeHTTP(w, r)
 	})
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gw
+	},
+}
+
+// acceptsGzip reports whether the request's Accept-Encoding grants gzip:
+// an exact (case-insensitive) "gzip" token, or "*" when gzip is not
+// explicitly refused, with no q=0 refusal for gzip itself. Substrings
+// such as "xgzip" do not count.
+func acceptsGzip(r *http.Request) bool {
+	sawGzipRefused := false
+	sawWildcard := false
+	for _, header := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(header, ",") {
+			fields := strings.Split(part, ";")
+			token := strings.ToLower(strings.TrimSpace(fields[0]))
+			if token != "gzip" && token != "*" {
+				continue
+			}
+			q := 1.0
+			for _, param := range fields[1:] {
+				kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+				if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+					if v, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+						q = v
+					}
+				}
+			}
+			if token == "gzip" {
+				if q == 0 {
+					sawGzipRefused = true
+					continue
+				}
+				return true
+			}
+			if q != 0 {
+				sawWildcard = true
+			}
+		}
+	}
+	return sawWildcard && !sawGzipRefused
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz                 *gzip.Writer
+	isHead             bool
+	status             int
+	headerWritten      bool
+	passthroughWritten bool
+	started            bool
+}
+
+// Unwrap exposes the underlying writer so http.NewResponseController
+// (and middleware that probes for Flusher/Hijacker/etc.) works cleanly.
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+var gzipResponseWriterPool = sync.Pool{
+	New: func() any {
+		return &gzipResponseWriter{gz: gzipWriterPool.Get().(*gzip.Writer)}
+	},
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.headerWritten {
+		return
+	}
+	g.headerWritten = true
+	g.status = code
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.started {
+		status := g.status
+		if status == 0 {
+			status = http.StatusOK
+			g.status = status
+			g.headerWritten = true
+		}
+		if g.isHead || status == http.StatusNoContent || status == http.StatusNotModified {
+			if !g.passthroughWritten {
+				g.ResponseWriter.WriteHeader(status)
+				g.passthroughWritten = true
+			}
+			g.started = false
+			if g.isHead {
+				return len(b), nil
+			}
+			return g.ResponseWriter.Write(b)
+		}
+		h := g.ResponseWriter.Header()
+		h.Add("Vary", "Accept-Encoding")
+		h.Set("Content-Encoding", "gzip")
+		h.Del("Content-Length")
+		g.ResponseWriter.WriteHeader(status)
+		g.gz.Reset(g.ResponseWriter)
+		g.started = true
+	}
+	return g.gz.Write(b)
 }
 
 func isLoopbackHostHeader(hostHeader string) bool {
@@ -443,14 +766,36 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := uiFS.ReadFile("ui/index.html")
-	if err != nil {
+	loadUIIndex()
+	if uiIndexErr != nil || uiIndexRaw == nil {
 		writeJSONError(w, http.StatusInternalServerError, "embedded cockpit UI missing")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("ETag", uiIndexETag)
+	// no-cache forces revalidation: browsers revalidate with
+	// If-None-Match and get an instant 304, while new builds are picked
+	// up immediately after a restart changes the ETag.
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if strings.TrimSpace(r.Header.Get("If-None-Match")) == uiIndexETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if acceptsGzip(r) && uiIndexGzip != nil {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(uiIndexGzip)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(uiIndexGzip)
+		}
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(uiIndexRaw)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(uiIndexRaw)
+	}
 }
 
 // OverviewResponse backs the calm always-on strip and Tern footer widget.
@@ -487,17 +832,62 @@ type OverviewResponse struct {
 	GuardianHealth       GuardianHealthStatus          `json:"guardian_health"`
 }
 
+// buildOverview returns the cached overview when fresh (2s TTL via the
+// server clock, so fake-clock tests stay deterministic) and invalidates
+// immediately on mutations via invalidateOverviewCache.
 func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 	now := s.now()
-	cov, err := s.cfg.Store.Coverage(ctx, now)
+	s.mu.RLock()
+	if s.overviewValid && now.Before(s.overviewExpiresAt) {
+		cached := s.overviewCache
+		s.mu.RUnlock()
+		return cached, nil
+	}
+	gen := s.overviewGen
+	s.mu.RUnlock()
+	fresh, cacheable, err := s.buildOverviewFresh(ctx)
 	if err != nil {
 		return OverviewResponse{}, err
 	}
-	cacheStats, _ := s.cfg.Store.CacheStats(ctx)
-	alerts, _ := s.cfg.Store.ListAlerts(ctx, 200)
-	feedback, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 200)
-	gates, _ := s.cfg.Store.ListGateEvents(ctx, 200)
-	sessions, _ := s.cfg.Store.ListSessions(ctx, 200)
+	s.mu.Lock()
+	if cacheable && ctx.Err() == nil && s.overviewGen == gen {
+		s.overviewCache = fresh
+		s.overviewValid = true
+		s.overviewExpiresAt = s.now().Add(overviewCacheTTL)
+	}
+	s.mu.Unlock()
+	return fresh, nil
+}
+
+// buildOverviewFresh builds the overview without touching the cache. The
+// returned cacheable flag is false when any store call errored or ctx was
+// cancelled, so a partial/cancelled build can never poison the cache.
+func (s *Server) buildOverviewFresh(ctx context.Context) (OverviewResponse, bool, error) {
+	now := s.now()
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	cov, covErr := s.cfg.Store.Coverage(ctx, now)
+	recordErr(covErr)
+	cacheStats, cacheErr := s.cfg.Store.CacheStats(ctx)
+	recordErr(cacheErr)
+	alerts, alertsErr := s.cfg.Store.ListAlerts(ctx, 200)
+	recordErr(alertsErr)
+	feedback, fbErr := s.cfg.Store.ListAlertFeedback(ctx, "", 200)
+	recordErr(fbErr)
+	gates, gatesErr := s.cfg.Store.ListGateEvents(ctx, 200)
+	recordErr(gatesErr)
+	sessions, sessErr := s.cfg.Store.ListSessions(ctx, 200)
+	recordErr(sessErr)
+	if firstErr != nil {
+		return OverviewResponse{}, false, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return OverviewResponse{}, false, err
+	}
 
 	// Track which alerts were already dismissed as false_positive.
 	latestDisp := make(map[string]string)
@@ -526,7 +916,7 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 
 	// Active agent families = union of discovered host profiles and agents observed in telemetry.
 	activeAgentSet := make(map[string]struct{})
-	discovered, discPaths := agents.DiscoverInstalled(s.cfg.HomeDir, s.cfg.ProjectDir)
+	discovered, discPaths := s.discoveredInstalled()
 	for _, d := range discovered {
 		activeAgentSet[d.Profile.ID] = struct{}{}
 	}
@@ -606,7 +996,10 @@ func (s *Server) buildOverview(ctx context.Context) (OverviewResponse, error) {
 		}
 	}
 	s.mu.RUnlock()
-	return resp, nil
+	if err := ctx.Err(); err != nil {
+		return resp, false, err
+	}
+	return resp, true, nil
 }
 
 func (s *Server) triageHealth(now time.Time) []triage.ProviderHealthStatus {
@@ -668,6 +1061,7 @@ func (s *Server) handleTriageReset(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.invalidateOverviewCache()
 	if ov, err := s.buildOverview(r.Context()); err == nil {
 		s.hub.Broadcast("overview", ov)
 	}
@@ -778,10 +1172,81 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		fbByAlert[fb.AlertID] = append(fbByAlert[fb.AlertID], fb)
 	}
 
-	out := make([]EnrichedAlert, 0, len(alerts))
+	// Batched enrichment + triage-stage fetches: one query each for the
+	// whole page instead of two N+1 queries per alert. fetchLimit stays
+	// at max(limit, 500) because ordering below is by OccurredAt (derived
+	// from the session surface), so the newest-by-activity rows may sit
+	// beyond the first `limit` rows returned by ListAlerts.
+	alertIDs := make([]string, 0, len(alerts))
+	sessionKeys := make([]string, 0, len(alerts))
+	seenSession := make(map[string]struct{})
 	for _, a := range alerts {
-		ea := s.enrichAlert(ctx, a, fbByAlert[a.AlertID])
-		out = append(out, ea)
+		if a.AlertID != "" {
+			alertIDs = append(alertIDs, a.AlertID)
+		}
+		if a.SessionKey != "" {
+			if _, dup := seenSession[a.SessionKey]; !dup {
+				seenSession[a.SessionKey] = struct{}{}
+				sessionKeys = append(sessionKeys, a.SessionKey)
+			}
+		}
+	}
+	enrichments, _ := s.cfg.Store.LatestAlertEnrichments(ctx, alertIDs)
+	stagesBatch, _ := s.cfg.Store.GetTriageStagesBatch(ctx, sessionKeys)
+
+	out := make([]EnrichedAlert, len(alerts))
+	// Enrichment is CPU/DB-bound per alert, but its inputs (fbByAlert,
+	// enrichments, stagesBatch) are read-only maps here and
+	// sessionSurface is mutex-protected + single-flighted over the WAL
+	// reader pool, so alerts enrich safely in parallel into disjoint
+	// out[idx] slots. Small pages stay sequential (zero goroutine
+	// overhead).
+	enrichOne := func(idx int) {
+		a := alerts[idx]
+		preEnr := &store.AlertEnrichment{} // non-nil sentinel: no batched row
+		if enr, ok := enrichments[a.AlertID]; ok && enr != nil {
+			preEnr = enr
+		}
+		var preStages []store.TriageStage
+		if a.SessionKey != "" {
+			if st, ok := stagesBatch[a.SessionKey]; ok {
+				preStages = st
+				if preStages == nil {
+					preStages = []store.TriageStage{}
+				}
+			} else {
+				preStages = []store.TriageStage{}
+			}
+		}
+		var preSurf *sessionSurfaceSummary
+		if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
+			surf := s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
+			preSurf = &surf
+		}
+		out[idx] = s.enrichAlertWithData(ctx, a, fbByAlert[a.AlertID], preEnr, preStages, preSurf)
+	}
+	if len(alerts) >= 8 {
+		workers := min(4, len(alerts))
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := next.Add(1) - 1
+					if idx >= int64(len(alerts)) {
+						return
+					}
+					enrichOne(int(idx))
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		for idx := range alerts {
+			enrichOne(idx)
+		}
 	}
 	// Order alerts chronologically by when the activity actually occurred (newest first),
 	// not by when Nightjar scanned or re-triaged the SQLite row.
@@ -801,26 +1266,113 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID string) sessionSurfaceSummary {
-	cacheKey := sessionKey + "\x00" + sessionTreeID
-	now := s.now()
+	return s.sessionSurfaceInternal(ctx, sessionKey, sessionTreeID, nil, store.SessionRecord{}, false, false)
+}
 
-	s.mu.RLock()
-	curGen := s.ignoreGen
-	if cached, ok := s.surfaceCache[cacheKey]; ok && cached.ignoreGen == curGen && now.Before(cached.expiresAt) {
-		s.mu.RUnlock()
-		return cached
+// sessionSurfaceFromEvents computes (or reuses) the cached session surface
+// from events/session the caller already fetched, avoiding a second DB
+// round-trip. sess/hasSess carry the already-fetched session row.
+func (s *Server) sessionSurfaceFromEvents(ctx context.Context, sessionKey, sessionTreeID string, evs []normalize.AgentEvent, sess store.SessionRecord, hasSess bool) sessionSurfaceSummary {
+	return s.sessionSurfaceInternal(ctx, sessionKey, sessionTreeID, evs, sess, hasSess, true)
+}
+
+// sessionSurfaceWithEvents is an alias for sessionSurfaceFromEvents.
+func (s *Server) sessionSurfaceWithEvents(ctx context.Context, sessionKey, sessionTreeID string, evs []normalize.AgentEvent, sess store.SessionRecord, hasSess bool) sessionSurfaceSummary {
+	return s.sessionSurfaceFromEvents(ctx, sessionKey, sessionTreeID, evs, sess, hasSess)
+}
+
+func (s *Server) sessionSurfaceInternal(ctx context.Context, sessionKey, sessionTreeID string, evs []normalize.AgentEvent, sess store.SessionRecord, hasSess bool, evsProvided bool) sessionSurfaceSummary {
+	cacheKey := sessionKey + "\x00" + sessionTreeID
+	var (
+		now             time.Time
+		curGen          uint64
+		startSurfaceGen uint64
+		inflightKey     string
+		call            *surfaceCall
+		ign             []string
+	)
+	// Loop re-runs only when a waiter wakes to find the ignore generation
+	// or surface generation moved under it: the joined computation is
+	// stale and must not be returned.
+	for {
+		now = s.now()
+		s.mu.Lock()
+		curGen = s.ignoreGen
+		startSurfaceGen = s.surfaceGen
+		if cached, ok := s.surfaceCache[cacheKey]; ok && cached.ignoreGen == curGen && now.Before(cached.expiresAt) {
+			s.mu.Unlock()
+			return cached
+		}
+		if s.surfaceInflight == nil {
+			s.surfaceInflight = make(map[string]*surfaceCall)
+		}
+		// Key in-flight work by ignore generation so callers after an
+		// ignore-path change never join a pre-change computation.
+		inflightKey = cacheKey + "\x00" + strconv.FormatUint(curGen, 10)
+		if existing, ok := s.surfaceInflight[inflightKey]; ok {
+			s.mu.Unlock()
+			// Another goroutine is computing this exact surface; share
+			// its result instead of duplicating DB+CPU work, but never
+			// block past this caller's own cancellation.
+			select {
+			case <-existing.done:
+				s.mu.Lock()
+				stale := s.ignoreGen != curGen || s.surfaceGen != startSurfaceGen
+				callErr := existing.err
+				result := existing.result
+				s.mu.Unlock()
+				if stale {
+					continue
+				}
+				if callErr != nil {
+					return sessionSurfaceSummary{}
+				}
+				return result
+			case <-ctx.Done():
+				return sessionSurfaceSummary{}
+			}
+		}
+		call = &surfaceCall{done: make(chan struct{})}
+		call.wg.Add(1)
+		s.surfaceInflight[inflightKey] = call
+		ign = append([]string(nil), s.ignore...)
+		s.mu.Unlock()
+		break
 	}
-	ign := append([]string(nil), s.ignore...)
-	s.mu.RUnlock()
 
 	var summary sessionSurfaceSummary
 	summary.ignoreGen = curGen
 	summary.expiresAt = now.Add(sessionSurfaceCacheTTL)
-	if sess, ok, sessErr := s.cfg.Store.GetSession(ctx, sessionKey); sessErr == nil && ok {
+	// The leader's DB fetches run on a detached context: one client
+	// disconnecting must never kill or poison the shared computation
+	// other callers (and the cache) depend on.
+	var fetchErr error
+	if !evsProvided {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		fetched, ok, sessErr := s.cfg.Store.GetSession(fetchCtx, sessionKey)
+		if sessErr != nil {
+			fetchErr = sessErr
+		} else if ok {
+			sess = fetched
+			hasSess = true
+		}
+		fetchedEvs, evErr := s.cfg.Store.GetSessionTreeEvents(fetchCtx, sessionTreeID, sessionKey)
+		if evErr != nil {
+			if fetchErr == nil {
+				fetchErr = evErr
+			}
+		} else {
+			evs = fetchedEvs
+		}
+		if fetchErr == nil && fetchCtx.Err() != nil {
+			fetchErr = fetchCtx.Err()
+		}
+		cancel()
+	}
+	if hasSess {
 		summary.unscoredReason = sess.UnscoredReason
 	}
 
-	evs, _ := s.cfg.Store.GetSessionTreeEvents(ctx, sessionTreeID, sessionKey)
 	if len(evs) > 0 {
 		summary.eventCount = len(evs)
 		ruleSeen := make(map[string]struct{})
@@ -846,25 +1398,46 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 				}
 			}
 		}
-		slice := hunt.BuildEvidenceSlice(sessionKey, sessionTreeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
-		summary.trustedIntent = triage.SanitizeText(slice.Signals.TrustedIntent, 0)
-		if slice.Signals.LethalTrifecta {
+		signals, keptCount, ignoredCount := hunt.ExtractThreatSignals(evs, nil, ign)
+		summary.threatSignals = signals
+		summary.keptCount = keptCount
+		summary.ignoredCount = ignoredCount
+		summary.trustedIntent = triage.SanitizeText(signals.TrustedIntent, 0)
+		if signals.LethalTrifecta {
 			summary.badges = append(summary.badges, "Lethal Trifecta")
 		}
-		if slice.Signals.HiddenUnicodeCount > 0 {
-			summary.badges = append(summary.badges, fmt.Sprintf("Hidden Unicode (%d)", slice.Signals.HiddenUnicodeCount))
+		if signals.HiddenUnicodeCount > 0 {
+			summary.badges = append(summary.badges, fmt.Sprintf("Hidden Unicode (%d)", signals.HiddenUnicodeCount))
 		}
-		if slice.Signals.CrossSessionTree {
+		if signals.CrossSessionTree {
 			summary.badges = append(summary.badges, "Cross-Session Tree")
 		}
-		if slice.Signals.TouchedMCP || slice.Signals.TouchedRulesOrPersist {
+		if signals.TouchedMCP || signals.TouchedRulesOrPersist {
 			summary.badges = append(summary.badges, "MCP / Rules Surface")
 		}
-		if slice.Signals.TouchedSupplyChain {
+		if signals.TouchedSupplyChain {
 			summary.badges = append(summary.badges, "Supply Chain")
 		}
-		if slice.Signals.TouchedCredentialCloud {
+		if signals.TouchedCredentialCloud {
 			summary.badges = append(summary.badges, "Credential Access")
+		}
+		// Cheap token estimate from kept event bytes (no 28k formatting).
+		{
+			scrubber := redact.NewScrubber(ign)
+			total := 0
+			for _, ev := range evs {
+				if scrubber.ShouldIgnoreEvent(ev) {
+					continue
+				}
+				total += len(ev.Text) + len(ev.ToolInput) + len(ev.ToolResult) + len(ev.Target)
+				if total >= hunt.DefaultMaxSliceChars {
+					total = hunt.DefaultMaxSliceChars
+					break
+				}
+			}
+			if total > 0 {
+				summary.estimatedTokens = (total + 3) / 4
+			}
 		}
 		inputs := buildSessionStoryInputs(evs, ign)
 		summary.userAskedFull = inputs.userAskedFull
@@ -885,17 +1458,46 @@ func (s *Server) sessionSurface(ctx context.Context, sessionKey, sessionTreeID s
 	}
 
 	s.mu.Lock()
-	if s.ignoreGen == curGen {
-		if len(s.surfaceCache) > 512 {
-			clear(s.surfaceCache)
+	// Store only a clean, still-current computation: never cache a
+	// DB-errored result, and never overwrite an entry made stale by an
+	// ignore-path change or an explicit invalidation during the fetch.
+	if fetchErr == nil && s.ignoreGen == curGen && s.surfaceGen == startSurfaceGen {
+		if len(s.surfaceCache) >= maxSurfaceCacheEntries {
+			// Evict expired entries first; only clear wholesale when
+			// every cached entry is still live at the cap.
+			now2 := s.now()
+			for k, v := range s.surfaceCache {
+				if !v.expiresAt.After(now2) || v.ignoreGen != curGen {
+					delete(s.surfaceCache, k)
+				}
+			}
+			if len(s.surfaceCache) >= maxSurfaceCacheEntries {
+				clear(s.surfaceCache)
+			}
 		}
 		s.surfaceCache[cacheKey] = summary
 	}
+	if cur, ok := s.surfaceInflight[inflightKey]; ok && cur == call {
+		delete(s.surfaceInflight, inflightKey)
+	}
+	call.err = fetchErr
+	call.result = summary
+	close(call.done)
+	call.wg.Done()
 	s.mu.Unlock()
 	return summary
 }
 
 func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []store.AlertFeedback) EnrichedAlert {
+	return s.enrichAlertWithData(ctx, a, fbs, nil, nil, nil)
+}
+
+// enrichAlertWithData is enrichAlert with pre-fetched batch enrichment,
+// triage stages, and session surface. A nil preEnr/preStages/preSurf
+// means "not pre-fetched: fetch the single value"; the batch path passes
+// a non-nil empty sentinel (empty enrichment / empty stage slice) for
+// alerts with no batched row so no per-alert queries are issued.
+func (s *Server) enrichAlertWithData(ctx context.Context, a store.AlertRecord, fbs []store.AlertFeedback, preEnr *store.AlertEnrichment, preStages []store.TriageStage, preSurf *sessionSurfaceSummary) EnrichedAlert {
 	ea := EnrichedAlert{
 		AlertRecord:  a,
 		ThreatBadges: []string{},
@@ -936,8 +1538,15 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	// Derive redacted threat-surface badges and true activity timestamps from the session tree (cached).
 	ea.OccurredAt = a.CreatedAt
 	var surf sessionSurfaceSummary
-	if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
+	hasSurf := false
+	if preSurf != nil {
+		surf = *preSurf
+		hasSurf = true
+	} else if a.SessionKey != "" && !strings.HasPrefix(a.SessionKey, "tamper:") {
 		surf = s.sessionSurface(ctx, a.SessionKey, a.SessionTreeID)
+		hasSurf = true
+	}
+	if hasSurf {
 		ea.EventCount = surf.eventCount
 		if !surf.sessionFirstTS.IsZero() {
 			t := surf.sessionFirstTS
@@ -980,8 +1589,13 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	// touch ea.Guardian, PrimaryTactic, MaliciousProb, ThreatBadges, or
 	// Title computed above from the original alert. Loaded before the
 	// story is built so the narrative can credit the supplemental review.
-	if enr, err := s.cfg.Store.LatestAlertEnrichment(ctx, a.AlertID); err == nil && enr != nil &&
-		enr.ResponseJSON != "" && enr.ResponseJSON != "{}" {
+	enr := preEnr
+	if enr == nil {
+		if fetched, ferr := s.cfg.Store.LatestAlertEnrichment(ctx, a.AlertID); ferr == nil {
+			enr = fetched
+		}
+	}
+	if enr != nil && enr.ResponseJSON != "" && enr.ResponseJSON != "{}" {
 		ea.Backfilled = true
 		if !enr.CreatedAt.IsZero() {
 			t := enr.CreatedAt
@@ -1010,8 +1624,14 @@ func (s *Server) enrichAlert(ctx context.Context, a store.AlertRecord, fbs []sto
 	}
 	ea.Story = buildIncidentStory(ea, surf)
 	// Best-effort stage history: a lookup failure must not fail the alert list.
-	if a.SessionKey != "" {
-		if stages, err := s.cfg.Store.GetTriageStages(ctx, a.SessionKey); err == nil {
+	{
+		stages := preStages
+		if stages == nil && a.SessionKey != "" {
+			if fetched, ferr := s.cfg.Store.GetTriageStages(ctx, a.SessionKey); ferr == nil {
+				stages = fetched
+			}
+		}
+		if stages != nil {
 			ea.TriageStages = stages
 			var l2Stage, l3Stage *store.TriageStage
 			for i := range ea.TriageStages {
@@ -1083,7 +1703,8 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID); err != nil {
+	rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if !ok {
@@ -1102,6 +1723,8 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateOverviewCache()
+	s.invalidateSessionSurface(rec.SessionKey, rec.SessionTreeID)
 
 	if body.Disposition == "ignore_path" && cleanIgnorePath != "" {
 		s.mu.Lock()
@@ -1116,7 +1739,9 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		if !exists {
 			s.ignore = append(s.ignore, clean)
 			s.ignoreGen++
+			s.surfaceGen++
 			clear(s.surfaceCache)
+			clear(s.surfaceInflight)
 		}
 		s.mu.Unlock()
 	}
@@ -1184,6 +1809,8 @@ func (s *Server) handleAlertBackfill(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateOverviewCache()
+	s.invalidateSessionSurfaceForAlert(r.Context(), alertID)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1234,6 +1861,12 @@ func (s *Server) handleBackfillBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if results == nil {
 		results = []engine.BackfillResult{}
+	}
+	if !dryRun {
+		s.invalidateOverviewCache()
+		for _, res := range results {
+			s.invalidateSessionSurfaceForAlert(r.Context(), res.AlertID)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
@@ -1290,8 +1923,18 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	ign := append([]string(nil), s.ignore...)
 	s.mu.RUnlock()
 	sc := redact.NewScrubber(ign)
-	slice := hunt.BuildEvidenceSlice(sessionKey, treeID, evs, nil, ign, hunt.DefaultMaxSliceChars)
-	slice.Signals.TrustedIntent = triage.SanitizeText(slice.Signals.TrustedIntent, 0)
+	// One surface computation from the already-fetched events/session
+	// (populates the surface cache): threat signals, trusted intent and
+	// the story inputs (user_asked_full) all come from this single pass.
+	surf := s.sessionSurfaceFromEvents(ctx, sessionKey, treeID, evs, sess, hasSess)
+	signalsOut := surf.threatSignals
+	signalsOut.TrustedIntent = triage.SanitizeText(signalsOut.TrustedIntent, 0)
+	// Stage history fetched ONCE: reused for both the triage_stages
+	// response field and enrichAlertWithData below.
+	triageStages := []store.TriageStage{}
+	if stages, err := s.cfg.Store.GetTriageStages(ctx, sessionKey); err == nil && stages != nil {
+		triageStages = stages
+	}
 
 	kindFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
 	searchQ := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
@@ -1308,35 +1951,19 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	countsByKind := map[string]int{"command": 0, "file": 0, "mcp": 0, "prompt": 0, "network": 0, "other": 0}
-	filtered := make([]RedactedTimelineEvent, 0, len(evs))
 	totalEvents := 0
-	for _, rawEv := range evs {
-		if sc.ShouldIgnoreEvent(rawEv) {
-			continue
-		}
-		totalEvents++
-		// Scrub every field (Actor/MCPServer/MCPTool included) before
-		// encoding, then sanitize free text so raw URLs and HTML never
-		// leak through the session detail either.
-		ev := sc.Event(rawEv)
-		bucket := classifyEventBucket(ev)
-		countsByKind[bucket]++
-		if kindFilter != "" && kindFilter != "all" && bucket != kindFilter {
-			continue
-		}
+	filteredEvents := 0
+	timeline := make([]RedactedTimelineEvent, 0)
+	hasMore := false
+	redactedSecrets := 0
+	buildTimelineEvent := func(ev normalize.AgentEvent, ordinal int) RedactedTimelineEvent {
 		ev.Target = triage.SanitizeText(ev.Target, 0)
 		ev.ToolInput = triage.SanitizeText(ev.ToolInput, 0)
 		ev.ToolResult = triage.SanitizeText(ev.ToolResult, 0)
 		ev.Text = triage.SanitizeText(ev.Text, 0)
-		if searchQ != "" {
-			haystack := strings.ToLower(strings.Join([]string{ev.Target, ev.ToolInput, ev.ToolResult, ev.Text, ev.Kind, ev.MCPTool, ev.MCPServer}, "\n"))
-			if !strings.Contains(haystack, searchQ) {
-				continue
-			}
-		}
-		filtered = append(filtered, RedactedTimelineEvent{
+		return RedactedTimelineEvent{
 			EventID:      ev.EventID,
-			RecordKey:    fmt.Sprintf("%s#%d", ev.EventID, totalEvents),
+			RecordKey:    fmt.Sprintf("%s#%d", ev.EventID, ordinal),
 			SessionKey:   ev.SessionKey,
 			Agent:        agents.NormalizeAgentName(ev.Agent),
 			TS:           ev.TS,
@@ -1352,32 +1979,88 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 			Text:         ev.Text,
 			ToolInput:    ev.ToolInput,
 			ToolResult:   ev.ToolResult,
-		})
+		}
 	}
-	redactedSecrets := sc.RedactionCount()
-	filteredEvents := len(filtered)
-	start := offset
-	if start > filteredEvents {
-		start = filteredEvents
+	if searchQ == "" {
+		// Fast path (no search): scrub every non-ignored event once in
+		// pass 1 (preserving exact redaction aliases/counts and bucket
+		// classification), then SanitizeText x4 + timeline construction
+		// run ONLY for the requested page in pass 2.
+		type matchedEvent struct {
+			ev      normalize.AgentEvent
+			ordinal int
+		}
+		matched := make([]matchedEvent, 0, len(evs))
+		for _, rawEv := range evs {
+			if sc.ShouldIgnoreEvent(rawEv) {
+				continue
+			}
+			totalEvents++
+			ev := sc.Event(rawEv)
+			bucket := classifyEventBucket(ev)
+			countsByKind[bucket]++
+			if kindFilter != "" && kindFilter != "all" && bucket != kindFilter {
+				continue
+			}
+			matched = append(matched, matchedEvent{ev: ev, ordinal: totalEvents})
+		}
+		redactedSecrets = sc.RedactionCount()
+		filteredEvents = len(matched)
+		start := offset
+		if start > filteredEvents {
+			start = filteredEvents
+		}
+		end := start + limit
+		if end > filteredEvents {
+			end = filteredEvents
+		}
+		for _, m := range matched[start:end] {
+			timeline = append(timeline, buildTimelineEvent(m.ev, m.ordinal))
+		}
+		hasMore = filteredEvents > end
+	} else {
+		// Search path: original semantics (scrub + sanitize + haystack
+		// per event), then paginate the matched set.
+		filtered := make([]RedactedTimelineEvent, 0, len(evs))
+		for _, rawEv := range evs {
+			if sc.ShouldIgnoreEvent(rawEv) {
+				continue
+			}
+			totalEvents++
+			ev := sc.Event(rawEv)
+			bucket := classifyEventBucket(ev)
+			countsByKind[bucket]++
+			if kindFilter != "" && kindFilter != "all" && bucket != kindFilter {
+				continue
+			}
+			candidate := buildTimelineEvent(ev, totalEvents)
+			haystack := strings.ToLower(strings.Join([]string{candidate.Target, candidate.ToolInput, candidate.ToolResult, candidate.Text, candidate.Kind, candidate.MCPTool, candidate.MCPServer}, "\n"))
+			if !strings.Contains(haystack, searchQ) {
+				continue
+			}
+			filtered = append(filtered, candidate)
+		}
+		redactedSecrets = sc.RedactionCount()
+		filteredEvents = len(filtered)
+		start := offset
+		if start > filteredEvents {
+			start = filteredEvents
+		}
+		end := start + limit
+		if end > filteredEvents {
+			end = filteredEvents
+		}
+		timeline = filtered[start:end]
+		hasMore = filteredEvents > end
 	}
-	end := start + limit
-	if end > filteredEvents {
-		end = filteredEvents
-	}
-	timeline := filtered[start:end]
-	hasMore := filteredEvents > end
 
 	var enrichedAlert *EnrichedAlert
 	if hasAlert {
 		fbs, _ := s.cfg.Store.ListAlertFeedback(ctx, alert.AlertID, 50)
-		ea := s.enrichAlert(ctx, alert, fbs)
+		// Reuse the surface computed above (no second events fetch) and
+		// the stage history fetched once at the top of this handler.
+		ea := s.enrichAlertWithData(ctx, alert, fbs, nil, triageStages, &surf)
 		enrichedAlert = &ea
-	}
-
-	// Best-effort stage history by session key; always serialize as an array.
-	triageStages := []store.TriageStage{}
-	if stages, err := s.cfg.Store.GetTriageStages(ctx, sessionKey); err == nil && stages != nil {
-		triageStages = stages
 	}
 
 	// Scrub the session summary copy too: ignored workspaces are masked
@@ -1399,7 +2082,7 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 	if hasAlert {
 		alertID = alert.AlertID
 	}
-	userAskedFull := buildSessionStoryInputs(evs, ign).userAskedFull
+	userAskedFull := surf.userAskedFull
 	eventsCapped := len(evs) == 5000 || len(evs) > 5000
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1407,11 +2090,11 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 		"alert":            enrichedAlert,
 		"triage_stages":    triageStages,
 		"signals":          sigs,
-		"trusted_intent":   slice.Signals.TrustedIntent,
-		"threat_signals":   slice.Signals,
+		"trusted_intent":   signalsOut.TrustedIntent,
+		"threat_signals":   signalsOut,
 		"redacted_secrets": redactedSecrets,
-		"skipped_ignored":  slice.EventCount - slice.IncludedEvents,
-		"estimated_tokens": slice.EstimatedTokens,
+		"skipped_ignored":  surf.ignoredCount,
+		"estimated_tokens": surf.estimatedTokens,
 		"timeline":         timeline,
 		"events":           timeline,
 		"user_asked_full":  userAskedFull,
@@ -1429,7 +2112,7 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	profiles := agents.BuiltInProfiles()
-	discovered, discPaths := agents.DiscoverInstalled(s.cfg.HomeDir, s.cfg.ProjectDir)
+	discovered, discPaths := s.discoveredInstalled()
 	discMap := make(map[string][]string, len(discovered))
 	for _, d := range discovered {
 		discMap[d.Profile.ID] = d.ExistingPaths
@@ -1510,17 +2193,8 @@ func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Count custom Numbat YAML rules present in policy/rules/.
-	var customRules []string
-	rulesDir := filepath.Join(s.cfg.RepoRoot, "policy", "rules")
-	if entries, err := os.ReadDir(rulesDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
-				customRules = append(customRules, e.Name())
-			}
-		}
-	}
-	sort.Strings(customRules)
+	// Count custom Numbat YAML rules present in policy/rules/ (cached 30s).
+	customRules := s.customRuleNames()
 
 	s.mu.RLock()
 	ign := append([]string(nil), s.ignore...)
@@ -1626,6 +2300,7 @@ func (s *Server) handleGateTest(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     s.now(),
 	}
 	_ = s.cfg.Store.RecordGateEvent(r.Context(), ev)
+	s.invalidateOverviewCache()
 	s.hub.Broadcast("gate", ev)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1683,6 +2358,7 @@ func (s *Server) handleDemoScenario(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.invalidateOverviewCache()
 	s.hub.Broadcast("scenario", map[string]any{
 		"scenario": body.Scenario,
 		"message":  msg,
@@ -2049,6 +2725,7 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		recordStage(store.TriageStageStatusFailed, l3Start, nil, err)
 		// A failed L3 may have just tripped a provider quota/auth circuit;
 		// push a fresh overview so the Provider Health banner updates now.
+		s.invalidateOverviewCache()
 		if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
 			s.hub.Broadcast("overview", ov)
 		}
@@ -2115,6 +2792,7 @@ func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateSessionSurface(rec.SessionKey, rec.SessionTreeID)
+	s.invalidateOverviewCache()
 	fbs, _ := s.cfg.Store.ListAlertFeedback(ctx, alertID, 50)
 	enriched := s.enrichAlert(ctx, rec, fbs)
 	s.hub.Broadcast("alert", map[string]any{
@@ -2256,6 +2934,7 @@ func (s *Server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := s.cfg.Updater.Check(r.Context())
 	s.hub.Broadcast("updates", rep)
+	s.invalidateOverviewCache()
 	if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
 		s.hub.Broadcast("overview", ov)
 	}
@@ -2308,6 +2987,7 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Broadcast("updates", summary.Report)
+	s.invalidateOverviewCache()
 	if ov, ovErr := s.buildOverview(r.Context()); ovErr == nil {
 		s.hub.Broadcast("overview", ov)
 	}

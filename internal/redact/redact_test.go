@@ -236,3 +236,65 @@ func TestShouldIgnoreMatchesBackslashCandidatesOnUnix(t *testing.T) {
 		t.Fatal("ignore /vault must not match an unrelated backslash candidate")
 	}
 }
+
+// TestScrubberFastPrefilterEquivalence verifies every secret pattern still
+// redacts with the identical alias and count through the pre-filtered fast
+// path, including short URLs, mixed-case keywords, and base64 secrets.
+func TestScrubberFastPrefilterEquivalence(t *testing.T) {
+	tests := []struct {
+		name        string
+		in          string
+		alias       string
+		wantCount   int
+		notContains string
+	}{
+		{"pem", "start -----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY----- end", "[REDACTED:PEM_KEY_1]", 1, "abc123"},
+		{"aws key", "key AKIAIOSFODNN7EXAMPLE end", "[REDACTED:AWS_KEY_1]", 1, "AKIAIOSFODNN7EXAMPLE"},
+		{"aws secret", "aws_secret_access_key = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"", "[REDACTED:AWS_SECRET_1]", 1, "EXAMPLEKEY"},
+		{"github", "tok ghp_" + strings.Repeat("Ab1", 12), "[REDACTED:GITHUB_TOKEN_1]", 1, "ghp_"},
+		{"api sk", "k sk-" + strings.Repeat("a1B2", 6), "[REDACTED:API_KEY_1]", 1, "sk-a1B2"},
+		{"api pplx", "k pplx-" + strings.Repeat("x9", 10), "[REDACTED:API_KEY_1]", 1, "pplx-"},
+		{"slack", "s xoxb-" + strings.Repeat("1a", 6), "[REDACTED:SLACK_TOKEN_1]", 1, "xoxb-"},
+		{"google", "g AIza" + strings.Repeat("Sy", 17) + "Z end", "[REDACTED:GOOGLE_KEY_1]", 1, "AIza"},
+		{"jwt", "t eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwp", "[REDACTED:JWT_1]", 1, "eyJhbGci"},
+		{"bearer mixed", "Authorization: Bearer abcdef1234567890", "[REDACTED:AUTH_HEADER_1]", 1, "abcdef1234567890"},
+		{"basic mixed", "BaSiC Abcdef1234567890", "[REDACTED:AUTH_HEADER_1]", 1, "Abcdef1234567890"},
+		{"url short", "a://u:p@h", "[REDACTED:URL_CRED_1]", 1, "u:p"},
+		{"url postgres", "postgres://user:hunter2@db.internal/x", "[REDACTED:URL_CRED_1]", 1, "hunter2"},
+		{"generic", "password=supersecret99", "[REDACTED:GENERIC_SECRET_1]", 1, "supersecret99"},
+		{"generic mixed", "PaSsWoRd: abc12345xyz9", "[REDACTED:GENERIC_SECRET_1]", 1, "abc12345xyz9"},
+		{"b64 generic", base64.StdEncoding.EncodeToString([]byte("password=hunter2secret")), "[REDACTED:GENERIC_SECRET_1][B64]", 1, "cGFzc3dvcmQ9"},
+		// No-match inputs must pass through byte-identical with count 0.
+		{"short file kind", "file.read", "", 0, ""},
+		{"short agent", "codex", "", 0, ""},
+		{"short actor", "assistant", "", 0, ""},
+		{"url no password", "a://:@h", "", 0, ""},
+		{"prose keywords", "normal prose with key and token words but no assignment", "", 0, ""},
+		{"google too short", "AIzaTooShort", "", 0, ""},
+	}
+	for _, tc := range tests {
+		got, n := NewScrubber(nil).Text(tc.in)
+		if tc.alias == "" {
+			if n != 0 || got != tc.in {
+				t.Errorf("%s: Text(%q) = %q (%d), want unchanged with 0", tc.name, tc.in, got, n)
+			}
+			continue
+		}
+		if n != tc.wantCount || !strings.Contains(got, tc.alias) {
+			t.Errorf("%s: Text(%q) = %q (%d), want alias %q count %d", tc.name, tc.in, got, n, tc.alias, tc.wantCount)
+		}
+		if tc.notContains != "" && strings.Contains(got, tc.notContains) {
+			t.Errorf("%s: Text(%q) = %q still contains secret %q", tc.name, tc.in, got, tc.notContains)
+		}
+	}
+
+	// Short metadata fields must not bump the global redaction counter.
+	s := NewScrubber(nil)
+	out := s.Event(normalize.AgentEvent{SessionID: "ses_1", Agent: "codex", Kind: "file.read", Target: "/repo/main.go"})
+	if out.Kind != "file.read" || out.Agent != "codex" {
+		t.Fatalf("normal event altered: %+v", out)
+	}
+	if s.RedactionCount() != 0 {
+		t.Fatalf("RedactionCount = %d after clean event, want 0", s.RedactionCount())
+	}
+}

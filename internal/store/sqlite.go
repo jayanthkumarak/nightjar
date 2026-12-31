@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -243,11 +245,149 @@ CREATE TABLE IF NOT EXISTS alert_enrichments (
 	created_epoch  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_alert_enrichments_alert ON alert_enrichments(alert_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_events_parent_session ON events(parent_session_id) WHERE parent_session_id != '';
+CREATE INDEX IF NOT EXISTS idx_events_dev_session ON events(device_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);
+CREATE INDEX IF NOT EXISTS idx_events_ts_epoch ON events(ts_epoch) WHERE ts_epoch > 0;
+CREATE INDEX IF NOT EXISTS idx_events_session_kind_epoch ON events(session_key, kind, ts_epoch);
+CREATE INDEX IF NOT EXISTS idx_signals_session_ts ON signals(session_key, ts);
+CREATE INDEX IF NOT EXISTS idx_triage_stages_epoch ON triage_stages(created_epoch) WHERE created_epoch > 0;
+CREATE INDEX IF NOT EXISTS idx_investigations_epoch ON investigations(created_epoch) WHERE created_epoch > 0;
+CREATE INDEX IF NOT EXISTS idx_sessions_unscored ON sessions(unscored_reason) WHERE unscored_reason != '';
 `
+
+const currentSchemaVersion = 2
+
+// schemaV2Indexes are created for existing databases when the stored
+// user_version predates currentSchemaVersion (and, via sqliteSchema, for
+// fresh databases). All statements are IF NOT EXISTS, so re-running is a
+// no-op.
+var schemaV2Indexes = []string{
+	"CREATE INDEX IF NOT EXISTS idx_events_session_epoch ON events(session_key, ts_epoch)",
+	"CREATE INDEX IF NOT EXISTS idx_events_tree_epoch ON events(session_tree_id, ts_epoch)",
+	"CREATE INDEX IF NOT EXISTS idx_events_parent_session ON events(parent_session_id) WHERE parent_session_id != ''",
+	"CREATE INDEX IF NOT EXISTS idx_events_dev_session ON events(device_id, session_id)",
+	"CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)",
+	"CREATE INDEX IF NOT EXISTS idx_events_ts_epoch ON events(ts_epoch) WHERE ts_epoch > 0",
+	"CREATE INDEX IF NOT EXISTS idx_events_session_kind_epoch ON events(session_key, kind, ts_epoch)",
+	"CREATE INDEX IF NOT EXISTS idx_signals_session_ts ON signals(session_key, ts)",
+	"CREATE INDEX IF NOT EXISTS idx_triage_stages_epoch ON triage_stages(created_epoch) WHERE created_epoch > 0",
+	"CREATE INDEX IF NOT EXISTS idx_investigations_epoch ON investigations(created_epoch) WHERE created_epoch > 0",
+	"CREATE INDEX IF NOT EXISTS idx_sessions_unscored ON sessions(unscored_reason) WHERE unscored_reason != ''",
+}
 
 // SQLiteStore is the local embedded WAL SQLite implementation of Store.
 type SQLiteStore struct {
-	db *sql.DB
+	db  *sql.DB // writer pool (single connection, serializes writes)
+	rdb *sql.DB // reader pool (WAL reads); == db for :memory: databases
+}
+
+// isMemoryPath reports whether path denotes an in-memory database. Separate
+// connections to ":memory:" would create separate empty databases, so such
+// stores keep a single shared connection (rdb == db). Only a bare
+// ":memory:" or an actual "file:" URI denoting memory counts; a plain
+// filesystem path that merely contains "mode=memory" or ":memory:" as a
+// directory name is a real file database and gets the WAL reader pool.
+func isMemoryPath(path string) bool {
+	if path == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(strings.ToLower(path), "file:") {
+		return false
+	}
+	u, err := url.Parse(path)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Opaque, ":memory:") || strings.EqualFold(u.Path, ":memory:") || strings.EqualFold(u.Query().Get("mode"), "memory") {
+		return true
+	}
+	// A percent-encoded separator (mode%3Dmemory) decodes to a query key
+	// of "mode=memory" rather than a mode parameter.
+	for key := range u.Query() {
+		if strings.EqualFold(key, "mode=memory") {
+			return true
+		}
+	}
+	return false
+}
+
+// readerDSN builds the DSN for the read-only pool. Every pooled connection
+// receives the pragmas via _pragma query params so they apply per-connection
+// without a connector hook. Path handling uses url.URL escaping so spaces
+// and other special characters survive.
+func readerDSN(path string) string {
+	if strings.HasPrefix(path, "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return path
+		}
+		q := u.Query()
+		for _, p := range []string{"query_only(1)", "busy_timeout(5000)", "cache_size(-32000)", "temp_store(MEMORY)", "mmap_size(268435456)"} {
+			q.Add("_pragma", p)
+		}
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	abs := path
+	if a, err := filepath.Abs(path); err == nil {
+		abs = a
+	}
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	q := u.Query()
+	for _, p := range []string{"query_only(1)", "busy_timeout(5000)", "cache_size(-32000)", "temp_store(MEMORY)", "mmap_size(268435456)"} {
+		q.Add("_pragma", p)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// sqlPlaceholders returns a comma-separated list of n "?" placeholders
+// built without string formatting (SAST rule nightjar.go.sql-string-concat).
+func sqlPlaceholders(n int) string {
+	if n == 0 {
+		return ""
+	}
+	ph := make([]string, n)
+	for i := range ph {
+		ph[i] = "?"
+	}
+	return strings.Join(ph, ", ")
+}
+
+// dedupeStrings returns the input with duplicates removed, preserving
+// first-seen order.
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// chunkStrings splits keys into chunks of at most size so SQLite variable
+// limits are never exceeded.
+func chunkStrings(keys []string, size int) [][]string {
+	if size == 0 {
+		return nil
+	}
+	var chunks [][]string
+	for start := 0; ; start += size {
+		if start >= len(keys) {
+			break
+		}
+		end := start + size
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunks = append(chunks, keys[start:end])
+	}
+	return chunks
 }
 
 // isSharedDir reports whether dir is a shared or well-known directory
@@ -287,7 +427,7 @@ func isSharedDir(dir string) bool {
 // OpenSQLite opens (or creates) a WAL-mode SQLite database at path.
 // Pass ":memory:" for ephemeral tests.
 func OpenSQLite(path string) (*SQLiteStore, error) {
-	if path != ":memory:" {
+	if !isMemoryPath(path) {
 		if dir := filepath.Dir(path); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
@@ -311,11 +451,18 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	// synchronous=NORMAL is deliberate with WAL: commits stay atomic and
+	// crash-safe against an application crash, and the audit-trail WAL
+	// checkpoints cleanly on Close. The accepted trade-off is that the
+	// last WAL frame could be lost on a sudden OS power loss (FULL would
+	// fsync every commit); NORMAL avoids that per-commit fsync cost.
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL;",
-		"PRAGMA synchronous = FULL;",
+		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA foreign_keys = ON;",
+		"PRAGMA cache_size = -32000;",
+		"PRAGMA temp_store = MEMORY;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -323,51 +470,78 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("sqlite pragma %q: %w", p, err)
 		}
 	}
-	if _, err := db.Exec(sqliteSchema); err != nil {
+	// mmap is best-effort: unsupported on some filesystems/platforms.
+	_, _ = db.Exec("PRAGMA mmap_size = 268435456;")
+	var userVersion int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("sqlite migrate: %w", err)
+		return nil, fmt.Errorf("sqlite user_version: %w", err)
 	}
-	for _, stmt := range []string{
-		"ALTER TABLE checkpoints ADD COLUMN tail_hash TEXT",
-		"ALTER TABLE checkpoints ADD COLUMN tail_window INTEGER",
-	} {
-		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+	// Only migrate forward: a newer user_version (future schema) must
+	// never be downgraded back to currentSchemaVersion.
+	if userVersion < currentSchemaVersion {
+		if _, err := db.Exec(sqliteSchema); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
+			return nil, fmt.Errorf("sqlite migrate: %w", err)
 		}
-	}
-	if _, err := db.Exec("ALTER TABLE triage_stages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]'"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite triage_stages migrate: %w", err)
-	}
-	if _, err := db.Exec("ALTER TABLE alerts ADD COLUMN disagreement_reason TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite alerts migrate: %w", err)
-	}
-	if _, err := db.Exec("ALTER TABLE events ADD COLUMN ts_epoch INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite events migrate: %w", err)
-	}
-	// Best-effort backfill for rows predating ts_epoch.
-	_, _ = db.Exec(`UPDATE events SET ts_epoch = CAST(strftime('%s', ts) AS INTEGER)
-		WHERE ts_epoch = 0 AND strftime('%s', ts) IS NOT NULL`)
-	for _, stmt := range []string{
-		"CREATE INDEX IF NOT EXISTS idx_events_session_epoch ON events(session_key, ts_epoch)",
-		"CREATE INDEX IF NOT EXISTS idx_events_tree_epoch ON events(session_tree_id, ts_epoch)",
-	} {
-		if _, err := db.Exec(stmt); err != nil {
+		for _, stmt := range []string{
+			"ALTER TABLE checkpoints ADD COLUMN tail_hash TEXT",
+			"ALTER TABLE checkpoints ADD COLUMN tail_window INTEGER",
+		} {
+			if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				_ = db.Close()
+				return nil, fmt.Errorf("sqlite checkpoint migrate: %w", err)
+			}
+		}
+		if _, err := db.Exec("ALTER TABLE triage_stages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]'"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			_ = db.Close()
-			return nil, fmt.Errorf("sqlite events index migrate: %w", err)
+			return nil, fmt.Errorf("sqlite triage_stages migrate: %w", err)
+		}
+		if _, err := db.Exec("ALTER TABLE alerts ADD COLUMN disagreement_reason TEXT"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite alerts migrate: %w", err)
+		}
+		if _, err := db.Exec("ALTER TABLE events ADD COLUMN ts_epoch INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite events migrate: %w", err)
+		}
+		// Best-effort backfill for rows predating ts_epoch.
+		_, _ = db.Exec(`UPDATE events SET ts_epoch = CAST(strftime('%s', ts) AS INTEGER)
+		WHERE ts_epoch = 0 AND strftime('%s', ts) IS NOT NULL`)
+		for _, stmt := range schemaV2Indexes {
+			if _, err := db.Exec(stmt); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("sqlite events index migrate: %w", err)
+			}
+		}
+		if _, err := db.Exec("PRAGMA user_version = 2;"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite schema version: %w", err)
 		}
 	}
 	if err := chmodPrivateDBFiles(path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	st := &SQLiteStore{db: db}
-	// Opportunistic startup retention: prune events older than 90 days
-	// (best-effort; alerts are kept as an audit trail).
-	_, _ = st.PruneOldEvents(context.Background(), retentionMaxAge)
+	st := &SQLiteStore{db: db, rdb: db}
+	if !isMemoryPath(path) {
+		if rdb, err := sql.Open("sqlite", readerDSN(path)); err == nil {
+			rdb.SetMaxOpenConns(4)
+			rdb.SetMaxIdleConns(4)
+			if err := rdb.Ping(); err != nil {
+				_ = rdb.Close()
+			} else {
+				st.rdb = rdb
+			}
+		}
+	}
+	// Fast startup retention probe: idx_events_ts_epoch makes this O(log N).
+	// Only run the full prune when at least one expired event exists.
+	cutoff := time.Now().UTC().Add(-retentionMaxAge).Unix()
+	var expired int
+	if err := st.rdb.QueryRowContext(context.Background(), `SELECT 1 FROM events WHERE ts_epoch > 0 AND ? > ts_epoch LIMIT 1`, cutoff).Scan(&expired); err == nil {
+		_, _ = st.PruneOldEvents(context.Background(), retentionMaxAge)
+	}
 	return st, nil
 }
 
@@ -414,7 +588,7 @@ func (s *SQLiteStore) PruneOldEvents(ctx context.Context, maxAge time.Duration) 
 // chmodPrivateDBFiles tightens the database file (and its -wal/-shm
 // sidecars, when present) to 0600. A no-op for ":memory:".
 func chmodPrivateDBFiles(path string) error {
-	if path == "" || path == ":memory:" {
+	if path == "" || isMemoryPath(path) {
 		return nil
 	}
 	for i, p := range []string{path, path + "-wal", path + "-shm"} {
@@ -429,10 +603,19 @@ func chmodPrivateDBFiles(path string) error {
 }
 
 func (s *SQLiteStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var err error
+	if s.rdb != nil && s.rdb != s.db {
+		err = s.rdb.Close()
+	}
+	if s.db != nil {
+		if e := s.db.Close(); err == nil {
+			err = e
+		}
+	}
+	return err
 }
 
 func fmtTS(t time.Time) string {
@@ -587,7 +770,7 @@ func (s *SQLiteStore) AppendBatch(ctx context.Context, batch normalize.Batch) (A
 }
 
 func (s *SQLiteStore) GetSession(ctx context.Context, sessionKey string) (SessionRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT session_key, session_id, session_tree_id, parent_session_id, device_id,
 		       agent, project_path, first_ts, last_ts, event_count, last_scored_hash,
 		       last_verdict, last_severity, unscored_reason
@@ -606,7 +789,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]SessionRec
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT session_key, session_id, session_tree_id, parent_session_id, device_id,
 		       agent, project_path, first_ts, last_ts, event_count, last_scored_hash,
 		       last_verdict, last_severity, unscored_reason
@@ -680,7 +863,7 @@ func (s *SQLiteStore) QuerySessions(ctx context.Context, q SessionQuery) (Sessio
 		n = 200
 	}
 	off := max(q.Offset, 0)
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return SessionPage{}, err
 	}
@@ -788,8 +971,8 @@ func (s *SQLiteStore) GetSessionPromptPreviews(ctx context.Context, sessionKeys 
 		placeholders[i] = "?"
 		args[i] = keys[i]
 	}
-	query := "SELECT session_key, text FROM events WHERE session_key IN (" + strings.Join(placeholders, ", ") + ") AND (kind = 'prompt.user' OR (LOWER(actor) = 'user' AND kind IN ('user.prompt', 'prompt'))) AND text != '' ORDER BY ts_epoch ASC, rowid ASC"
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	query := "SELECT session_key, text FROM events WHERE session_key IN (" + strings.Join(placeholders, ", ") + ") AND kind IN ('prompt.user', 'user.prompt', 'prompt') AND (kind = 'prompt.user' OR LOWER(actor) = 'user') AND text != '' ORDER BY ts_epoch ASC, rowid ASC"
+	rows, err := s.rdb.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -845,15 +1028,23 @@ const eventSelectCols = `
 	tool_input, tool_result, numbat_rule_id, severity, expire_at`
 
 func scanEvent(sc scanner) (normalize.AgentEvent, error) {
+	return scanEventInto(sc)
+}
+
+// scanEventInto scans the eventSelectCols columns plus any extra trailing
+// columns (e.g. ts_epoch and rowid) into extra destinations, in order.
+func scanEventInto(sc scanner, extra ...any) (normalize.AgentEvent, error) {
 	var ev normalize.AgentEvent
 	var ts, receivedAt, expireAt string
-	if err := sc.Scan(
+	dest := []any{
 		&ev.DedupeKey, &ev.DeviceID, &ev.UserRef, &ev.SessionKey, &ev.SessionID, &ev.SessionTreeID,
 		&ev.ParentSessionID, &ev.RunID, &ts, &receivedAt, &ev.EventID, &ev.Agent, &ev.Capture,
 		&ev.Kind, &ev.Actor, &ev.Target, &ev.MCPServer, &ev.MCPTool, &ev.Decision, &ev.ApprovalStatus,
 		&ev.ApprovalActor, &ev.ExitCode, &ev.Model, &ev.ModelProvider, &ev.ProjectPath, &ev.Text,
 		&ev.ToolInput, &ev.ToolResult, &ev.NumbatRuleID, &ev.Severity, &expireAt,
-	); err != nil {
+	}
+	dest = append(dest, extra...)
+	if err := sc.Scan(dest...); err != nil {
 		return normalize.AgentEvent{}, err
 	}
 	ev.TS = parseTS(ts)
@@ -863,7 +1054,7 @@ func scanEvent(sc scanner) (normalize.AgentEvent, error) {
 }
 
 func (s *SQLiteStore) GetSessionEvents(ctx context.Context, sessionKey string) ([]normalize.AgentEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+eventSelectCols+` FROM events WHERE session_key = ? ORDER BY ts_epoch ASC, rowid ASC`, sessionKey)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT `+eventSelectCols+` FROM events WHERE session_key = ? ORDER BY ts_epoch ASC, rowid ASC`, sessionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -880,47 +1071,224 @@ func (s *SQLiteStore) GetSessionEvents(ctx context.Context, sessionKey string) (
 }
 
 func (s *SQLiteStore) GetSessionTreeEvents(ctx context.Context, sessionTreeID, fallbackSessionKey string) ([]normalize.AgentEvent, error) {
-	// Recursive CTE stitches parent/child sessions in both directions,
-	// including when session_tree_id is empty everywhere: seeds are the
-	// fallback session plus any session sharing sessionTreeID, then
-	// descendants (parent_session_id = seed session_key/session_id) and
-	// ancestors (seed parent_session_id = candidate session_key, or
-	// candidate session_id on the same device) are pulled in.
-	// parent_session_id holds the parent's session_id in normalized
-	// records (and its session_key in some producers), so match either.
-	// UNION (not UNION ALL) dedupes tree tuples and guarantees the
-	// recursion terminates on cyclic/self references.
-	rows, err := s.db.QueryContext(ctx, `
-		WITH RECURSIVE tree(sk, sid, psid, dev) AS (
-			SELECT DISTINCT session_key, session_id, parent_session_id, device_id FROM events
-			WHERE session_key = ? OR (? != '' AND session_tree_id = ?)
-			UNION
-			SELECT e.session_key, e.session_id, e.parent_session_id, e.device_id FROM events e
-			JOIN tree t ON (
-				(e.parent_session_id != '' AND (e.parent_session_id = t.sk OR e.parent_session_id = t.sid))
-				OR (t.psid != '' AND (e.session_key = t.psid OR (t.dev != '' AND e.device_id = t.dev AND e.session_id = t.psid)))
-			)
-		)
-		SELECT `+eventSelectCols+` FROM events
-		WHERE session_key IN (SELECT sk FROM tree)
-		ORDER BY ts_epoch ASC, rowid ASC LIMIT 5000`, fallbackSessionKey, sessionTreeID, sessionTreeID)
-	if err != nil {
-		return nil, err
+	// Iterative indexed expansion matching the former recursive CTE
+	// semantics exactly, but with every branch served by an index instead
+	// of a full-table scan: seeds are the fallback session_key plus any
+	// session sharing sessionTreeID; then descendants (events whose
+	// parent_session_id equals a frontier session_key/session_id) and
+	// ancestors (frontier parent_session_id equals a candidate
+	// session_key, or candidate session_id on the same device) are pulled
+	// in level by level. parent_session_id holds the parent's session_id
+	// in normalized records (and its session_key in some producers), so
+	// match either. Tuples are deduped in a visited set, guaranteeing
+	// termination on cyclic/self references (each level consumes only
+	// fresh tuples from a finite row set), so no arbitrary depth cap
+	// is needed: arbitrarily deep chains stitch completely.
+	type treeTuple struct {
+		sk   string
+		sid  string
+		psid string
+		dev  string
 	}
-	defer rows.Close()
-	var out []normalize.AgentEvent
-	for rows.Next() {
-		ev, err := scanEvent(rows)
+	const tupleCols = "session_key, session_id, parent_session_id, device_id"
+	queryTuples := func(query string, args ...any) ([]treeTuple, error) {
+		rows, err := s.rdb.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ev)
+		defer rows.Close()
+		var out []treeTuple
+		for rows.Next() {
+			var t treeTuple
+			if err := rows.Scan(&t.sk, &t.sid, &t.psid, &t.dev); err != nil {
+				return nil, err
+			}
+			out = append(out, t)
+		}
+		return out, rows.Err()
 	}
-	return out, rows.Err()
+	visited := make(map[treeTuple]bool)
+	sessionKeys := make(map[string]bool)
+	addTuples := func(ts []treeTuple) []treeTuple {
+		var fresh []treeTuple
+		for _, t := range ts {
+			if visited[t] {
+				continue
+			}
+			visited[t] = true
+			sessionKeys[t.sk] = true
+			fresh = append(fresh, t)
+		}
+		return fresh
+	}
+	seed, err := queryTuples("SELECT DISTINCT "+tupleCols+" FROM events WHERE session_key = ?", fallbackSessionKey)
+	if err != nil {
+		return nil, err
+	}
+	frontier := addTuples(seed)
+	if sessionTreeID != "" {
+		seeded, err := queryTuples("SELECT DISTINCT "+tupleCols+" FROM events WHERE session_tree_id = ?", sessionTreeID)
+		if err != nil {
+			return nil, err
+		}
+		frontier = append(frontier, addTuples(seeded)...)
+	}
+	type devPair struct {
+		dev string
+		sid string
+	}
+	for len(frontier) != 0 {
+		parentSeen := make(map[string]bool)
+		var parentVals []string
+		ancestorSeen := make(map[string]bool)
+		var ancestorKeys []string
+		pairSeen := make(map[devPair]bool)
+		var pairs []devPair
+		for _, t := range frontier {
+			for _, v := range []string{t.sk, t.sid} {
+				if v != "" && !parentSeen[v] {
+					parentSeen[v] = true
+					parentVals = append(parentVals, v)
+				}
+			}
+			if t.psid != "" && !ancestorSeen[t.psid] {
+				ancestorSeen[t.psid] = true
+				ancestorKeys = append(ancestorKeys, t.psid)
+			}
+			if t.psid != "" && t.dev != "" {
+				p := devPair{dev: t.dev, sid: t.psid}
+				if !pairSeen[p] {
+					pairSeen[p] = true
+					pairs = append(pairs, p)
+				}
+			}
+		}
+		var next []treeTuple
+		collect := func(ts []treeTuple) {
+			next = append(next, addTuples(ts)...)
+		}
+		for _, chunk := range chunkStrings(parentVals, 400) {
+			args := make([]any, len(chunk))
+			for i, v := range chunk {
+				args[i] = v
+			}
+			ts, err := queryTuples("SELECT DISTINCT "+tupleCols+" FROM events WHERE parent_session_id != '' AND parent_session_id IN ("+sqlPlaceholders(len(chunk))+")", args...)
+			if err != nil {
+				return nil, err
+			}
+			collect(ts)
+		}
+		for _, chunk := range chunkStrings(ancestorKeys, 400) {
+			args := make([]any, len(chunk))
+			for i, v := range chunk {
+				args[i] = v
+			}
+			ts, err := queryTuples("SELECT DISTINCT "+tupleCols+" FROM events WHERE session_key IN ("+sqlPlaceholders(len(chunk))+")", args...)
+			if err != nil {
+				return nil, err
+			}
+			collect(ts)
+		}
+		for _, p := range pairs {
+			ts, err := queryTuples("SELECT DISTINCT "+tupleCols+" FROM events WHERE device_id = ? AND session_id = ?", p.dev, p.sid)
+			if err != nil {
+				return nil, err
+			}
+			collect(ts)
+		}
+		frontier = next
+	}
+	if len(sessionKeys) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(sessionKeys))
+	for k := range sessionKeys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fetch := func(chunk []string) ([]normalize.AgentEvent, error) {
+		args := make([]any, len(chunk))
+		for i, v := range chunk {
+			args[i] = v
+		}
+		rows, err := s.rdb.QueryContext(ctx, "SELECT "+eventSelectCols+" FROM events WHERE session_key IN ("+sqlPlaceholders(len(chunk))+") ORDER BY ts_epoch ASC, rowid ASC LIMIT 5000", args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []normalize.AgentEvent
+		for rows.Next() {
+			ev, err := scanEvent(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ev)
+		}
+		return out, rows.Err()
+	}
+	chunks := chunkStrings(keys, 400)
+	if len(chunks) == 1 {
+		return fetch(keys)
+	}
+	// Multi-chunk merge parity with the single-query path: select the
+	// hidden sort columns alongside every event, re-sort globally by
+	// (ts_epoch, rowid), then truncate. Any event in the global top
+	// 5000 is necessarily in its chunk's top 5000, so per-chunk LIMIT
+	// 5000 plus global truncation matches ORDER BY ts_epoch, rowid
+	// LIMIT 5000 exactly.
+	type timedEvent struct {
+		ev      normalize.AgentEvent
+		tsEpoch int64
+		rowid   int64
+	}
+	fetchTimed := func(chunk []string) ([]timedEvent, error) {
+		args := make([]any, len(chunk))
+		for i, v := range chunk {
+			args[i] = v
+		}
+		rows, err := s.rdb.QueryContext(ctx, "SELECT "+eventSelectCols+", ts_epoch, rowid FROM events WHERE session_key IN ("+sqlPlaceholders(len(chunk))+") ORDER BY ts_epoch ASC, rowid ASC LIMIT 5000", args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []timedEvent
+		for rows.Next() {
+			var te timedEvent
+			ev, err := scanEventInto(rows, &te.tsEpoch, &te.rowid)
+			if err != nil {
+				return nil, err
+			}
+			te.ev = ev
+			out = append(out, te)
+		}
+		return out, rows.Err()
+	}
+	var mergedTimed []timedEvent
+	for _, chunk := range chunks {
+		evs, err := fetchTimed(chunk)
+		if err != nil {
+			return nil, err
+		}
+		mergedTimed = append(mergedTimed, evs...)
+	}
+	sort.Slice(mergedTimed, func(i, j int) bool {
+		if mergedTimed[i].tsEpoch != mergedTimed[j].tsEpoch {
+			return mergedTimed[i].tsEpoch < mergedTimed[j].tsEpoch
+		}
+		return mergedTimed[i].rowid < mergedTimed[j].rowid
+	})
+	if len(mergedTimed) > 5000 {
+		mergedTimed = mergedTimed[:5000]
+	}
+	merged := make([]normalize.AgentEvent, len(mergedTimed))
+	for i, te := range mergedTimed {
+		merged[i] = te.ev
+	}
+	return merged, nil
 }
 
 func (s *SQLiteStore) GetSessionSignals(ctx context.Context, sessionKey string) ([]normalize.Signal, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT signal_id, session_key, ts, event_id, source, score, category, severity
 		FROM signals WHERE session_key = ? ORDER BY ts ASC`, sessionKey)
 	if err != nil {
@@ -942,7 +1310,7 @@ func (s *SQLiteStore) GetSessionSignals(ctx context.Context, sessionKey string) 
 
 func (s *SQLiteStore) HasIndicator(ctx context.Context, kind, value string) (bool, error) {
 	var c int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM indicators WHERE type = ? AND value = ?`, kind, value).Scan(&c)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM indicators WHERE type = ? AND value = ?`, kind, value).Scan(&c)
 	return c > 0, err
 }
 
@@ -972,7 +1340,7 @@ func (s *SQLiteStore) RecordIndicator(ctx context.Context, ind normalize.Indicat
 func (s *SQLiteStore) GetDeciderCache(ctx context.Context, contentHash string) (DeciderCacheEntry, bool, error) {
 	var e DeciderCacheEntry
 	var created string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT content_hash, model, rubric_version, response_json, input_tokens, created_at
 		FROM decider_cache WHERE content_hash = ?`, contentHash).
 		Scan(&e.ContentHash, &e.Model, &e.RubricVersion, &e.ResponseJSON, &e.InputTokens, &created)
@@ -1057,7 +1425,7 @@ func (s *SQLiteStore) ListAlerts(ctx context.Context, limit int) ([]AlertRecord,
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
 		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
@@ -1078,7 +1446,7 @@ func (s *SQLiteStore) ListAlerts(ctx context.Context, limit int) ([]AlertRecord,
 }
 
 func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) (AlertRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
 		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
@@ -1094,7 +1462,7 @@ func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) 
 }
 
 func (s *SQLiteStore) GetAlertByID(ctx context.Context, alertID string) (AlertRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
 		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
@@ -1132,11 +1500,11 @@ func (s *SQLiteStore) ListAlertFeedback(ctx context.Context, alertID string, lim
 		err  error
 	)
 	if alertID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, alert_id, disposition, note, actor, created_at
 			FROM alert_feedback WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, alert_id, disposition, note, actor, created_at
 			FROM alert_feedback ORDER BY id DESC LIMIT ?`, limit)
 	}
@@ -1158,7 +1526,7 @@ func (s *SQLiteStore) ListAlertFeedback(ctx context.Context, alertID string, lim
 }
 
 func (s *SQLiteStore) ListIgnorePathFeedback(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT note FROM alert_feedback
 		WHERE disposition = 'ignore_path' AND note != ''
 		GROUP BY note ORDER BY MIN(id)`)
@@ -1200,7 +1568,7 @@ func (s *SQLiteStore) ListInvestigations(ctx context.Context, alertID string, li
 	} else {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, alert_id, session_key, query, answer, citations_json, created_at
 		FROM investigations WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
 	if err != nil {
@@ -1399,7 +1767,7 @@ func (s *SQLiteStore) ReleaseAlertEnrichment(ctx context.Context, id int64) erro
 }
 
 func (s *SQLiteStore) LatestAlertEnrichment(ctx context.Context, alertID string) (*AlertEnrichment, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT `+alertEnrichmentCols+`
 		FROM alert_enrichments WHERE alert_id = ? AND kind = 'guardian_backfill' AND response_json != '{}' ORDER BY id DESC LIMIT 1`, alertID)
 	e, err := scanAlertEnrichment(row)
@@ -1412,12 +1780,50 @@ func (s *SQLiteStore) LatestAlertEnrichment(ctx context.Context, alertID string)
 	return &e, nil
 }
 
+// LatestAlertEnrichments returns the latest completed guardian_backfill
+// enrichment per alert_id for alertIDs, matching LatestAlertEnrichment
+// semantics per key (max id where kind = 'guardian_backfill' and
+// response_json != '{}'). Missing IDs are absent from the result.
+func (s *SQLiteStore) LatestAlertEnrichments(ctx context.Context, alertIDs []string) (map[string]*AlertEnrichment, error) {
+	out := make(map[string]*AlertEnrichment)
+	if len(alertIDs) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(dedupeStrings(alertIDs), 400) {
+		args := make([]any, len(chunk))
+		for i, v := range chunk {
+			args[i] = v
+		}
+		rows, err := s.rdb.QueryContext(ctx, "SELECT "+alertEnrichmentCols+" FROM alert_enrichments WHERE alert_id IN ("+sqlPlaceholders(len(chunk))+") AND kind = 'guardian_backfill' AND response_json != '{}' ORDER BY alert_id ASC, id DESC", args...)
+		if err != nil {
+			return nil, fmt.Errorf("latest alert enrichments: %w", err)
+		}
+		for rows.Next() {
+			e, err := scanAlertEnrichment(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("latest alert enrichments: %w", err)
+			}
+			if _, seen := out[e.AlertID]; !seen {
+				enrichment := e
+				out[e.AlertID] = &enrichment
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("latest alert enrichments: %w", err)
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 func (s *SQLiteStore) ListAlertEnrichments(ctx context.Context, alertID string, limit int) ([]AlertEnrichment, error) {
 	if limit > 0 {
 	} else {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+alertEnrichmentCols+`
 		FROM alert_enrichments WHERE alert_id = ? ORDER BY id DESC LIMIT ?`, alertID, limit)
 	if err != nil {
@@ -1446,7 +1852,7 @@ func (s *SQLiteStore) BackfillCandidates(ctx context.Context, limit int) ([]Aler
 	} else {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT a.alert_id, a.session_key, a.session_tree_id, a.agent, a.verdict, a.severity, a.severity_floor,
 		       a.reason, a.hunt_ids_json, a.decider_json, a.triage_l2_json, a.triage_l3_json,
 		       a.triage_disagreement, COALESCE(a.disagreement_reason, ''), a.created_at, a.updated_at
@@ -1496,7 +1902,7 @@ func (s *SQLiteStore) ListGateEvents(ctx context.Context, limit int) ([]GateEven
 	if limit <= 0 {
 		limit = 40
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, agent, action_summary, target, decision, malicious_prob, web_grounded, reason, created_at
 		FROM gate_events ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
@@ -1538,11 +1944,11 @@ func (s *SQLiteStore) ListToolUpdates(ctx context.Context, tool string, limit in
 		err  error
 	)
 	if tool != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, tool, from_version, to_version, sha256, channel, status, install_path, message, created_at
 			FROM tool_updates WHERE tool = ? ORDER BY id DESC LIMIT ?`, tool, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, tool, from_version, to_version, sha256, channel, status, install_path, message, created_at
 			FROM tool_updates ORDER BY id DESC LIMIT ?`, limit)
 	}
@@ -1567,7 +1973,7 @@ func (s *SQLiteStore) ListIndicators(ctx context.Context, limit int) ([]Indicato
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT type, value, count, first_seen, last_seen, sample_event_id
 		FROM indicators ORDER BY last_seen DESC, count DESC LIMIT ?`, limit)
 	if err != nil {
@@ -1590,7 +1996,7 @@ func (s *SQLiteStore) ListIndicators(ctx context.Context, limit int) ([]Indicato
 
 func (s *SQLiteStore) CacheStats(ctx context.Context) (CacheSummary, error) {
 	var cs CacheSummary
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT COUNT(1), COALESCE(SUM(input_tokens), 0)
 		FROM decider_cache`).Scan(&cs.Entries, &cs.TotalInputTokens)
 	return cs, err
@@ -1609,7 +2015,7 @@ func (s *SQLiteStore) RecordUsage(ctx context.Context, rec UsageRecord) error {
 
 func (s *SQLiteStore) UsageSince(ctx context.Context, provider string, since time.Time) (UsageSummary, error) {
 	var sum UsageSummary
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT COUNT(1), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0)
 		FROM usage_log WHERE provider = ? AND created_at >= ?`,
 		provider, fmtTS(since)).
@@ -1685,9 +2091,28 @@ func (s *SQLiteStore) UpdateTriageStage(ctx context.Context, id int64, st Triage
 	return nil
 }
 
+const triageStageCols = `
+	id, session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, citations_json, error_class, started_at, completed_at`
+
+func scanTriageStage(sc scanner) (TriageStage, error) {
+	var st TriageStage
+	var confidence sql.NullFloat64
+	var started, completed string
+	if err := sc.Scan(&st.ID, &st.SessionKey, &st.Tier, &st.Provider, &st.Model, &st.Status, &st.Disposition, &st.Severity, &confidence, &st.Headline, &st.Summary, &st.CitationsJSON, &st.ErrorClass, &started, &completed); err != nil {
+		return TriageStage{}, err
+	}
+	if confidence.Valid {
+		v := confidence.Float64
+		st.Confidence = &v
+	}
+	st.StartedAt = parseTS(started)
+	st.CompletedAt = parseTS(completed)
+	return st, nil
+}
+
 func (s *SQLiteStore) GetTriageStages(ctx context.Context, sessionKey string) ([]TriageStage, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_key, tier, provider, model, status, disposition, severity, confidence, headline, summary, citations_json, error_class, started_at, completed_at
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT `+triageStageCols+`
 		FROM triage_stages WHERE session_key = ? ORDER BY id ASC`, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("get triage stages: %w", err)
@@ -1695,22 +2120,48 @@ func (s *SQLiteStore) GetTriageStages(ctx context.Context, sessionKey string) ([
 	defer rows.Close()
 	var out []TriageStage
 	for rows.Next() {
-		var st TriageStage
-		var confidence sql.NullFloat64
-		var started, completed string
-		if err := rows.Scan(&st.ID, &st.SessionKey, &st.Tier, &st.Provider, &st.Model, &st.Status, &st.Disposition, &st.Severity, &confidence, &st.Headline, &st.Summary, &st.CitationsJSON, &st.ErrorClass, &started, &completed); err != nil {
+		st, err := scanTriageStage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan triage stage: %w", err)
 		}
-		if confidence.Valid {
-			v := confidence.Float64
-			st.Confidence = &v
-		}
-		st.StartedAt = parseTS(started)
-		st.CompletedAt = parseTS(completed)
 		out = append(out, st)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("get triage stages: %w", err)
+	}
+	return out, nil
+}
+
+// GetTriageStagesBatch returns all triage stages keyed by session_key,
+// ordered by id ASC within each key, matching GetTriageStages semantics
+// per key. Missing keys are absent from the result.
+func (s *SQLiteStore) GetTriageStagesBatch(ctx context.Context, sessionKeys []string) (map[string][]TriageStage, error) {
+	out := make(map[string][]TriageStage)
+	if len(sessionKeys) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(dedupeStrings(sessionKeys), 400) {
+		args := make([]any, len(chunk))
+		for i, v := range chunk {
+			args[i] = v
+		}
+		rows, err := s.rdb.QueryContext(ctx, "SELECT "+triageStageCols+" FROM triage_stages WHERE session_key IN ("+sqlPlaceholders(len(chunk))+") ORDER BY session_key ASC, id ASC", args...)
+		if err != nil {
+			return nil, fmt.Errorf("get triage stages batch: %w", err)
+		}
+		for rows.Next() {
+			st, err := scanTriageStage(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan triage stage: %w", err)
+			}
+			out[st.SessionKey] = append(out[st.SessionKey], st)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("get triage stages batch: %w", err)
+		}
+		rows.Close()
 	}
 	return out, nil
 }
@@ -1733,7 +2184,7 @@ func (s *SQLiteStore) IncrTriageExecs(day string) (int, error) {
 // (0 when no exec has been charged that day).
 func (s *SQLiteStore) GetTriageExecs(day string) (int, error) {
 	var execs int
-	err := s.db.QueryRow(`SELECT execs FROM triage_exec_counters WHERE day = ?`, day).Scan(&execs)
+	err := s.rdb.QueryRow(`SELECT execs FROM triage_exec_counters WHERE day = ?`, day).Scan(&execs)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1747,7 +2198,7 @@ func (s *SQLiteStore) GetCheckpoint(ctx context.Context, sourcePath string) (Che
 	var cp Checkpoint
 	var inode int64
 	var updated string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.rdb.QueryRowContext(ctx, `
 		SELECT source_path, inode, byte_offset, file_size, COALESCE(tail_hash, ''), COALESCE(tail_window, 0), updated_at
 		FROM checkpoints WHERE source_path = ?`, sourcePath).
 		Scan(&cp.SourcePath, &inode, &cp.ByteOffset, &cp.FileSize, &cp.TailHash, &cp.TailWindow, &updated)
@@ -1788,7 +2239,7 @@ func (s *SQLiteStore) ListTamperEvents(ctx context.Context, limit int) ([]Tamper
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, kind, target, detail, created_at
 		FROM tamper_events ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
@@ -1813,25 +2264,25 @@ func (s *SQLiteStore) Coverage(ctx context.Context, now time.Time) (CoverageStat
 		now = time.Now().UTC()
 	}
 	stats := CoverageStats{UnscoredByReason: make(map[string]int)}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM events`).Scan(&stats.TotalEvents); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM events`).Scan(&stats.TotalEvents); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions`).Scan(&stats.TotalSessions); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions`).Scan(&stats.TotalSessions); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE last_verdict != ''`).Scan(&stats.ScoredSessions); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE last_verdict != ''`).Scan(&stats.ScoredSessions); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts`).Scan(&stats.TotalAlerts); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts`).Scan(&stats.TotalAlerts); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts WHERE triage_disagreement != 0`).Scan(&stats.Disagreements); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM alerts WHERE triage_disagreement != 0`).Scan(&stats.Disagreements); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tamper_events`).Scan(&stats.TamperEvents); err != nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM tamper_events`).Scan(&stats.TamperEvents); err != nil {
 		return stats, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT unscored_reason, COUNT(1) FROM sessions WHERE unscored_reason != '' GROUP BY unscored_reason`)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT unscored_reason, COUNT(1) FROM sessions WHERE unscored_reason != '' GROUP BY unscored_reason`)
 	if err != nil {
 		return stats, err
 	}

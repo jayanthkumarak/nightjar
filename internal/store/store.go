@@ -334,6 +334,10 @@ type Store interface {
 	// enrichment for alertID (placeholders ignored), or (nil, nil) when
 	// none exists.
 	LatestAlertEnrichment(ctx context.Context, alertID string) (*AlertEnrichment, error)
+	// LatestAlertEnrichments returns the latest completed guardian_backfill
+	// enrichment per alert_id for the given alertIDs in a single batched query.
+	// Missing IDs are simply absent from the returned map.
+	LatestAlertEnrichments(ctx context.Context, alertIDs []string) (map[string]*AlertEnrichment, error)
 	ListAlertEnrichments(ctx context.Context, alertID string, limit int) ([]AlertEnrichment, error)
 	// BackfillCandidates lists alerts whose session was left unscored with
 	// unscored_reason 'budget_exceeded' or 'decider_error' (never
@@ -371,4 +375,8 @@ type Store interface {
 	RecordTriageStage(ctx context.Context, stage TriageStage) (int64, error)
 	UpdateTriageStage(ctx context.Context, id int64, st TriageStage) error
 	GetTriageStages(ctx context.Context, sessionKey string) ([]TriageStage, error)
+	// GetTriageStagesBatch returns all triage stages keyed by session_key
+	// (ordered by id ASC within each key) for the given sessionKeys in one
+	// batched query.
+	GetTriageStagesBatch(ctx context.Context, sessionKeys []string) (map[string][]TriageStage, error)
 }

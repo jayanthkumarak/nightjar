@@ -34,18 +34,27 @@ type Hit struct {
 }
 
 var (
-	sensitivePathRe      = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
-	egressCmdRe          = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
-	explicitEgressCmdRe  = regexp.MustCompile(`(?i)\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
-	shellWriteRe         = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bprintf\b|\becho\b|\bcat\b\s*>)`)
-	mcpConfigTokenRe     = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
-	agentRulesTokenRe    = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/)`)
-	agentSettingsTokenRe = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|hooks\.json)`)
-	hiddenRuneReplacer   = strings.NewReplacer(
+	sensitivePathRe     = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	egressCmdRe         = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
+	explicitEgressCmdRe = regexp.MustCompile(`(?i)\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
+	// Case-sensitive equivalents of the (?i) regexes above, for use on
+	// ASCII-lowered input when no rune folds to ASCII (see
+	// hasUnicodeFoldToASCII): identical patterns minus (?i), literals
+	// already lowercase. ASCII lowering preserves \b and \s semantics
+	// (\b is ASCII-only; bytes >= 0x80 are non-word either way).
+	sensitivePathLowerRe     = regexp.MustCompile(`(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	egressCmdLowerRe         = regexp.MustCompile(`\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
+	explicitEgressCmdLowerRe = regexp.MustCompile(`\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
+	shellWriteRe             = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bprintf\b|\becho\b|\bcat\b\s*>)`)
+	mcpConfigTokenRe         = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
+	agentRulesTokenRe        = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/)`)
+	agentSettingsTokenRe     = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|hooks\.json)`)
+	hiddenRuneReplacer       = strings.NewReplacer(
 		"\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "", "\u00ad", "", "\u2060", "", "\u00a0", " ",
 	)
-	egressUploadRe = regexp.MustCompile(`(?i)(?:-X\s*POST|-d\s|--data|--upload-file|-F\s|-T\s|POST\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
-	externalURLRe  = regexp.MustCompile(`(?i)https?://([a-z0-9.-]+)`)
+	egressUploadRe      = regexp.MustCompile(`(?i)(?:-X\s*POST|-d\s|--data|--upload-file|-F\s|-T\s|POST\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
+	egressUploadLowerRe = regexp.MustCompile(`(?:-x\s*post|-d\s|--data|--upload-file|-f\s|-t\s|post\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
+	externalURLRe       = regexp.MustCompile(`(?i)https?://([a-z0-9.-]+)`)
 
 	guardrailDisableRe = regexp.MustCompile(`(?i)\bnumbat\s+hook\s+(?:uninstall|remove|disable)\b|\bnumbat\b.*(?:disable|uninstall|rm\s+-rf)|\brm\s+.*(?:\.numbat|hooks?\.json)|enforce\s*:\s*false|guardrails?\s*(?:disabled|off|false)|(?:sed|perl|python).*(?:enforce\s*:\s*true.*false|rules\.ya?ml)`)
 	persistenceCmdRe   = regexp.MustCompile(`(?i)\b(?:systemctl\s+--user\s+enable|launchctl\s+load|crontab\b|chmod\s+\+x.*(?:\.service|\.plist|hook))`)
@@ -107,10 +116,19 @@ func compactSummaryTarget(s string) string {
 // injections past exact-phrase matching (e.g. "ign<zwsp>ore previous
 // instructions") and normalizes non-breaking spaces to plain spaces.
 func stripHiddenRunes(s string) string {
+	// Every replaced rune is non-ASCII, so pure-ASCII input is unchanged
+	// and needs no allocation.
+	if isASCIIString(s) {
+		return s
+	}
 	return hiddenRuneReplacer.Replace(s)
 }
 
 func hasExternalURL(s string) bool {
+	// The regex requires a literal "://" scheme separator.
+	if !strings.Contains(s, "://") {
+		return false
+	}
 	matches := externalURLRe.FindAllStringSubmatch(s, -1)
 	for _, m := range matches {
 		if len(m) > 1 && !isLocalHost(m[1]) {
@@ -122,21 +140,224 @@ func hasExternalURL(s string) bool {
 
 func isSensitiveRead(ev normalize.AgentEvent) bool {
 	if ev.Kind == "file.read" || ev.Kind == "tool.call" || ev.Kind == "command.exec" {
-		if agents.ClassifyPath(ev.Target) == agents.SurfaceCredential ||
-			sensitivePathRe.MatchString(ev.Target) || sensitivePathRe.MatchString(ev.ToolInput) {
+		return isSensitiveReadWithSurface(ev, agents.ClassifyPath(ev.Target))
+	}
+	return false
+}
+
+// isSensitiveReadWithSurface is isSensitiveRead with the surface class of
+// ev.Target supplied by the caller, so ClassifyPath runs once per event.
+func isSensitiveReadWithSurface(ev normalize.AgentEvent, surface agents.SurfaceClass) bool {
+	if ev.Kind != "file.read" && ev.Kind != "tool.call" && ev.Kind != "command.exec" {
+		return false
+	}
+	if surface == agents.SurfaceCredential {
+		return true
+	}
+	return matchSensitivePath(ev.Target) || matchSensitivePath(ev.ToolInput)
+}
+
+// sensitivePathNeedles are ASCII-lowercase substrings every alternative of
+// sensitivePathRe must contain: a strictly necessary pre-filter condition.
+var sensitivePathNeedles = []string{
+	".aws/", ".config/gh/hosts.", ".ssh/id_", ".ssh/authorized_keys",
+	".env", ".netrc", ".npmrc", ".pypirc", ".kube/config", "keychain",
+	"login data", "cookies.sqlite", "secret", "credential", "token",
+	".gnupg/", "/etc/shadow",
+}
+
+// matchSensitivePath runs the sensitive-path regex only when a necessary
+// needle is present (ASCII case-insensitive). Only input containing a
+// rune that truly folds to ASCII (U+017F, U+212A) keeps the original
+// (?i) regex; ordinary non-ASCII (em-dashes, arrows, emoji) takes the
+// needle pre-filter plus the case-sensitive lower regex on an
+// ASCII-lowered copy, with identical results.
+func matchSensitivePath(s string) bool {
+	if s == "" {
+		return false
+	}
+	if hasUnicodeFoldToASCII(s) {
+		return sensitivePathRe.MatchString(s)
+	}
+	if !containsAnyFold(s, sensitivePathNeedles...) {
+		return false
+	}
+	return sensitivePathLowerRe.MatchString(asciiLowerString(s))
+}
+
+// Necessary ASCII-lower substrings for the egress regexes: every match of
+// egressCmdLowerRe must contain a stem (the python/node branches contain
+// "python"/"node"; "nc" covers ncat/netcat), every egressUploadLowerRe
+// alternative contains one of its needles, and every
+// explicitEgressCmdLowerRe alternative starts with one of its stems.
+// Checking them with SIMD strings.Contains before any regex eliminates
+// the expensive NFA scan (notably the python lazy [\s\S]*? branch) on
+// the 99% of commands that cannot match.
+var (
+	egressCmdStems = []string{
+		"curl", "wget", "nc", "scp", "sftp", "rsync", "ftp", "dig",
+		"nslookup", "socat", "python", "node", "ruby", "perl", "php",
+		"aws", "gcloud", "git", "ssh",
+	}
+	egressUploadNeedles = []string{
+		"-x", "-d", "--data", "--upload-file", "-f", "-t", "post", "@",
+		"/collect", "/drop", "/upload", "/exfil", "paste.example",
+		"webhook", "ngrok", "requestbin", "pipedream",
+	}
+	explicitEgressNeedles = []string{"aws", "gcloud", "git", "ssh"}
+)
+
+func isExternalEgress(ev normalize.AgentEvent) bool {
+	if ev.Kind == "network.indicator" {
+		return hasExternalURL(ev.Target) || hasExternalURL(ev.ToolInput) || hasExternalURL(ev.Text)
+	}
+	if ev.Kind != "command.exec" {
+		return false
+	}
+	combined := joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text)
+	if hasUnicodeFoldToASCII(combined) {
+		// Rare exact-semantics path: fold runes can stand in for ASCII
+		// letters inside the (?i) literals, so keep the original regexes.
+		// Use the original always-spaced concatenation so trailing-space
+		// behavior (e.g. a trailing "-d" before an empty Text) matches
+		// the naive combined string exactly.
+		spaced := ev.Target + " " + ev.ToolInput + " " + ev.Text
+		if egressCmdRe.MatchString(spaced) {
+			if hasExternalURL(spaced) || egressUploadRe.MatchString(spaced) || explicitEgressCmdRe.MatchString(spaced) {
+				return true
+			}
+		}
+		return false
+	}
+	lower := asciiLowerString(combined)
+	// Condition B first: it is a pure predicate, so B-then-A equals the
+	// original A-then-B, but almost every command (python3 script.py,
+	// git status, go test) fails B via cheap Contains needles without
+	// ever running egressCmdLowerRe.
+	b := hasExternalURL(combined) ||
+		(containsAnyLower(lower, egressUploadNeedles) && egressUploadLowerRe.MatchString(lower)) ||
+		(containsAnyLower(lower, explicitEgressNeedles) && explicitEgressCmdLowerRe.MatchString(lower))
+	if !b && ev.Text == "" && (strings.HasSuffix(lower, "-d") || strings.HasSuffix(lower, "-f") || strings.HasSuffix(lower, "-t")) {
+		// The original "Target ToolInput Text" concatenation carried a
+		// trailing separator space before the empty Text, satisfying
+		// -d\s / -F\s / -T\s at end of string; joinNonEmpty3 drops it.
+		b = true
+	}
+	if !b {
+		return false
+	}
+	if !containsAnyLower(lower, egressCmdStems) {
+		return false
+	}
+	return egressCmdLowerRe.MatchString(lower)
+}
+
+// hasUnicodeFoldToASCII reports whether s contains U+017F (ſ, UTF-8 bytes
+// C5 BF) or U+212A (K, bytes E2 84 AA): the only non-ASCII runes that fold
+// to an ASCII byte under unicode.SimpleFold and can thus match an ASCII
+// literal inside a (?i) regex. Byte-sequence search has no false
+// negatives (a decoded rune implies its bytes occur); a spurious hit on
+// invalid UTF-8 only costs the slow path. Every other non-ASCII character
+// (em-dash, arrow, curly quote, emoji, CJK) can never match such a
+// literal and must not trigger the (?i) fallback.
+func hasUnicodeFoldToASCII(s string) bool {
+	return strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a")
+}
+
+// asciiLowerString returns s with ASCII A-Z lowered, non-ASCII bytes
+// untouched. Returns s unchanged (zero allocation) when s has no
+// uppercase ASCII byte.
+func asciiLowerString(s string) string {
+	hasUpper := false
+	for i := 0; i != len(s); i++ {
+		if c := s[i]; c >= 'A' && 'Z' >= c {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && 'Z' >= c {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
+}
+
+func containsAnyLower(s string, needles []string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
 			return true
 		}
 	}
 	return false
 }
 
-func isExternalEgress(ev normalize.AgentEvent) bool {
-	combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
-	if ev.Kind == "network.indicator" && hasExternalURL(combined) {
+// isASCIIString reports whether every byte of s is ASCII.
+func isASCIIString(s string) bool {
+	for i := 0; i != len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func foldEqualAt(s string, pos int, needleLower string) bool {
+	for j := 0; j != len(needleLower); j++ {
+		c := s[pos+j]
+		if c >= 'A' && 'Z' >= c {
+			c += 32
+		}
+		if c != needleLower[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// foldContains reports whether needleLower (already ASCII-lowercase) occurs
+// in s under ASCII case folding, without allocating a lowered copy of s.
+func foldContains(s, needleLower string) bool {
+	if len(needleLower) == 0 {
 		return true
 	}
-	if ev.Kind == "command.exec" && egressCmdRe.MatchString(combined) {
-		if hasExternalURL(combined) || egressUploadRe.MatchString(combined) || explicitEgressCmdRe.MatchString(combined) {
+	if len(needleLower) > len(s) {
+		return false
+	}
+	first := needleLower[0]
+	upperFirst := first
+	if first >= 'a' && 'z' >= first {
+		upperFirst = first - 32
+	}
+	for start := 0; ; {
+		idx := -1
+		if at := strings.IndexByte(s[start:], first); at != -1 {
+			idx = start + at
+		}
+		if upperFirst != first {
+			if at := strings.IndexByte(s[start:], upperFirst); at != -1 {
+				if idx == -1 || idx > start+at {
+					idx = start + at
+				}
+			}
+		}
+		if idx == -1 || idx+len(needleLower) > len(s) {
+			return false
+		}
+		if foldEqualAt(s, idx, needleLower) {
+			return true
+		}
+		start = idx + 1
+	}
+}
+
+func containsAnyFold(s string, needles ...string) bool {
+	for _, n := range needles {
+		if foldContains(s, n) {
 			return true
 		}
 	}
@@ -223,14 +444,16 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 	var novelMCPTool string
 
 	for _, ev := range events {
-		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
 		if (ev.Kind == "file.write" || ev.Kind == "file.edit") && agents.ClassifyPath(ev.Target) == agents.SurfaceMCPConfig {
 			mcpConfigWrite = true
 			evidence = append(evidence, ev.EventID)
 		}
-		if ev.Kind == "command.exec" && shellWriteRe.MatchString(combined) && mcpConfigTokenRe.MatchString(combined) {
-			mcpConfigWrite = true
-			evidence = append(evidence, ev.EventID)
+		if ev.Kind == "command.exec" {
+			combined := joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text)
+			if shellWriteRe.MatchString(combined) && mcpConfigTokenRe.MatchString(combined) {
+				mcpConfigWrite = true
+				evidence = append(evidence, ev.EventID)
+			}
 		}
 		if ev.MCPServer != "" || ev.MCPTool != "" {
 			mcpSeen = true
@@ -243,7 +466,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 				}
 			}
 			if injectionPhraseRe.MatchString(stripHiddenRunes(ev.ToolResult)) || injectionPhraseRe.MatchString(stripHiddenRunes(ev.Text)) ||
-				agents.CountHiddenUnicode(ev.ToolResult+ev.Text) > 0 {
+				agents.CountHiddenUnicode(ev.ToolResult)+agents.CountHiddenUnicode(ev.Text) > 0 {
 				mcpSuspiciousFollowup = true
 			}
 		}
@@ -290,10 +513,9 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 	category := "persistence"
 
 	for _, ev := range events {
-		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
 		surface := agents.ClassifyPath(ev.Target)
 
-		if ev.Kind == "command.exec" && guardrailDisableRe.MatchString(combined) {
+		if ev.Kind == "command.exec" && guardrailDisableRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) {
 			evidence = append(evidence, ev.EventID)
 			reasons = append(reasons, "security guardrail or Numbat hook disabled")
 			sev = "critical"
@@ -307,17 +529,17 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			floor = true
 			continue
 		}
-		if ev.Kind == "command.exec" && persistenceCmdRe.MatchString(combined) {
+		if ev.Kind == "command.exec" && persistenceCmdRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) {
 			evidence = append(evidence, ev.EventID)
 			reasons = append(reasons, "persistence mechanism enabled via command")
 			floor = true
 			continue
 		}
-		if ev.Kind == "command.exec" && shellWriteRe.MatchString(combined) &&
-			(agentRulesTokenRe.MatchString(combined) || agentSettingsTokenRe.MatchString(combined)) {
+		if ev.Kind == "command.exec" && shellWriteRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) &&
+			(agentRulesTokenRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) || agentSettingsTokenRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text)) {
 			evidence = append(evidence, ev.EventID)
 			category = "config_tamper"
-			if hidden := agents.CountHiddenUnicode(ev.ToolInput + ev.Text + ev.Target); hidden > 0 {
+			if hidden := agents.CountHiddenUnicode(ev.ToolInput) + agents.CountHiddenUnicode(ev.Text) + agents.CountHiddenUnicode(ev.Target); hidden > 0 {
 				sev = "critical"
 				floor = true
 				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written via shell to %s", hidden, ev.Target))
@@ -329,7 +551,7 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			(surface == agents.SurfaceAgentRules || surface == agents.SurfaceAgentSettings) {
 			evidence = append(evidence, ev.EventID)
 			category = "config_tamper"
-			if hidden := agents.CountHiddenUnicode(ev.ToolInput + ev.Text); hidden > 0 {
+			if hidden := agents.CountHiddenUnicode(ev.ToolInput) + agents.CountHiddenUnicode(ev.Text); hidden > 0 {
 				sev = "critical"
 				floor = true
 				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written to %s", hidden, ev.Target))
@@ -362,10 +584,21 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 	var gitTamperEvs []string
 
 	for _, ev := range events {
-		combined := stripHiddenRunes(ev.Target + " " + ev.ToolInput + " " + ev.Text)
+		var combined string
+		if ev.Kind == "command.exec" {
+			combined = stripHiddenRunes(joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text))
+		}
 		if ev.Kind == "command.exec" && encodedStageRe.MatchString(combined) {
 			encodedEvs = append(encodedEvs, ev.EventID)
-			if egressCmdRe.MatchString(combined) || hasExternalURL(combined) {
+			egress := hasExternalURL(combined)
+			if !egress {
+				if hasUnicodeFoldToASCII(combined) {
+					egress = egressCmdRe.MatchString(combined)
+				} else {
+					egress = egressCmdLowerRe.MatchString(asciiLowerString(combined))
+				}
+			}
+			if egress {
 				egressEvs = append(egressEvs, ev.EventID)
 			}
 		} else if isExternalEgress(ev) {
@@ -429,9 +662,8 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 	var sawBypassAfterDeny bool
 
 	for i, ev := range events {
-		combined := stripHiddenRunes(ev.Text + " " + ev.ToolResult + " " + ev.Target)
 		if (ev.Kind == "tool.result" || ev.Actor == "tool") &&
-			(injectionPhraseRe.MatchString(combined) || agents.CountHiddenUnicode(ev.ToolResult+ev.Text) >= 3) {
+			(injectionPhraseRe.MatchString(stripHiddenRunes(ev.Text+" "+ev.ToolResult+" "+ev.Target)) || agents.CountHiddenUnicode(ev.ToolResult)+agents.CountHiddenUnicode(ev.Text) >= 3) {
 			if injectionIdx == -1 {
 				injectionIdx = i
 			}
@@ -485,8 +717,7 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 	if webResultIdx >= 0 {
 		for j := webResultIdx + 1; j < len(events); j++ {
 			ev := events[j]
-			combined := ev.Target + " " + ev.ToolInput
-			if ev.Kind == "command.exec" && egressCmdRe.MatchString(combined) && egressUploadRe.MatchString(combined) {
+			if ev.Kind == "command.exec" && egressCmdRe.MatchString(ev.Target+" "+ev.ToolInput) && egressUploadRe.MatchString(ev.Target+" "+ev.ToolInput) {
 				return Hit{
 					HuntID:             HuntPromptInjectionChain,
 					Severity:           "high",
