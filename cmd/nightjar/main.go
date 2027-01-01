@@ -12,6 +12,7 @@
 //	nightjar alerts  - list recent alerts from the local SQLite ledger
 //	nightjar inspect - show redacted session timeline, triggered lenses, and triage reports
 //	nightjar purple  - run the 5-suite local purple-team pentest harness
+//	nightjar ioc     - IOC threat-intel provider status & single-IOC reputation check
 //	nightjar version - print version and exit
 package main
 
@@ -35,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
@@ -49,6 +51,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
+	"github.com/jayanthkumarak/nightjar/internal/threatintel"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
 	"github.com/jayanthkumarak/nightjar/policy"
@@ -200,6 +203,8 @@ func main() {
 		err = cmdInspect(args)
 	case "purple":
 		err = cmdPurple(args)
+	case "ioc":
+		err = cmdIOC(args)
 	case "version", "--version", "-version":
 		os.Exit(runVersion(os.Stdout))
 	case "-h", "--help", "help":
@@ -238,8 +243,10 @@ Usage:
   nightjar status  [--db PATH] [--json]  Show coverage, spend, and tamper health
   nightjar alerts  [--db PATH] [--json]  List recent alerts
   nightjar inspect [--db PATH] <session> Inspect a session's timeline, triggered lenses, and triage
-  nightjar purple  [--repo DIR] [--json] Run the 5-suite purple-team pentest harness
-  nightjar version                       Print version and exit
+  nightjar purple  [--repo DIR] [--json] Run the 5-suite local purple-team pentest harness
+  nightjar ioc status [--db PATH] [--json]  Show IOC threat-intel providers, key wiring & SQLite cache counts
+  nightjar ioc check IOCVALUE --db PATH --json   Check one IP, domain, URL, or hash reputation
+  nightjar version                 Print version and exit
 `)
 }
 
@@ -877,11 +884,13 @@ func cmdWatch(args []string) error {
 	var ckServer *cockpit.Server
 	if *enableCockpit {
 		home, _ := os.UserHomeDir()
+		tiSvc := threatintel.NewService(threatintel.LoadConfigFromDefault(home), st)
 		ck, err := cockpit.New(cockpit.Config{
 			Store:            st,
 			Gate:             gateCli,
 			AgentAPI:         agentCli,
 			Triage:           tri,
+			ThreatIntel:      tiSvc,
 			Updater:          updMgr,
 			Budget:           decider.BudgetPolicy{MaxCallsPerHour: *maxHr, MaxCallsPerDay: *maxDay, MaxUSDPerDay: *maxUSD, PricePer1MInput: decider.DefaultPricePer1MInput},
 			IgnorePaths:      splitCSV(*ignoreCSV),
@@ -1556,6 +1565,201 @@ func cmdAgents(args []string) error {
 	return nil
 }
 
+func printIOCUsage() {
+	fmt.Print("Usage:\n  nightjar ioc status [--db PATH] [--json]\n  nightjar ioc check (ip|domain|url|hash) [--db PATH] [--json]\n")
+}
+
+func cmdIOC(args []string) error {
+	if len(args) == 0 {
+		printIOCUsage()
+		return fmt.Errorf("usage: nightjar ioc status|check ...")
+	}
+	switch args[0] {
+	case "status":
+		return cmdIOCStatus(args[1:])
+	case "check":
+		return cmdIOCCheck(args[1:])
+	case "-h", "--help", "help":
+		printIOCUsage()
+		return nil
+	default:
+		printIOCUsage()
+		return fmt.Errorf("unknown ioc subcommand %q (want status or check)", args[0])
+	}
+}
+
+func argAt(args []string, i int) string {
+	if len(args) > i && i >= 0 {
+		return args[i]
+	}
+	return ""
+}
+
+func parseIOCFlags(args []string) (dbPath string, asJSON bool, positional []string, help bool, err error) {
+	_, defDB, _ := defaultPaths()
+	dbPath = defDB
+	skipNext := false
+	for idx, tok := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		switch {
+		case tok == "-h" || tok == "--help" || tok == "-help":
+			help = true
+		case tok == "--json" || tok == "-json":
+			asJSON = true
+		case tok == "--db" || tok == "-db":
+			v := argAt(args, idx+1)
+			if v == "" {
+				return dbPath, asJSON, positional, help, fmt.Errorf("flag %s requires a value", tok)
+			}
+			dbPath = v
+			skipNext = true
+		case strings.HasPrefix(tok, "--db="):
+			dbPath = strings.TrimPrefix(tok, "--db=")
+		case strings.HasPrefix(tok, "-db="):
+			dbPath = strings.TrimPrefix(tok, "-db=")
+		case strings.HasPrefix(tok, "-") && tok != "-":
+			return dbPath, asJSON, positional, help, fmt.Errorf("unknown flag %q", tok)
+		default:
+			positional = append(positional, tok)
+		}
+	}
+	return dbPath, asJSON, positional, help, nil
+}
+
+func openIOCService(dbPath string) (*store.SQLiteStore, *threatintel.Service, error) {
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	home, _ := os.UserHomeDir()
+	svc := threatintel.NewService(threatintel.LoadConfigFromDefault(home), st)
+	return st, svc, nil
+}
+
+func cmdIOCStatus(args []string) error {
+	dbPath, asJSON, positional, help, err := parseIOCFlags(args)
+	if err != nil {
+		return err
+	}
+	if help {
+		printIOCUsage()
+		return nil
+	}
+	if len(positional) > 0 {
+		return fmt.Errorf("nightjar ioc status takes no arguments (got %q)", positional[0])
+	}
+	st, svc, err := openIOCService(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	rep := svc.Status(context.Background())
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(rep)
+	}
+	fmt.Printf("IOC Threat Intel (%s)\n", dbPath)
+	fmt.Printf("  Enabled: %v\n", rep.Enabled)
+	fmt.Printf("  Cache: active=%d malicious=%d\n", rep.CacheActive, rep.CacheMalicious)
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PROVIDER\tTIER\tCONFIGURED\tKEY SOURCE / ENV VAR\tIOC TYPES\tROLE")
+	for _, p := range rep.Providers {
+		configured := "no"
+		if p.Configured {
+			configured = "yes"
+		}
+		keySrc := p.KeySource
+		if keySrc == "" {
+			keySrc = "not_configured"
+		}
+		if p.EnvVar != "" && !strings.Contains(keySrc, p.EnvVar) {
+			keySrc = keySrc + " (" + p.EnvVar + ")"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.Tier, configured, keySrc, strings.Join(p.IOCTypes, ","), p.Role)
+	}
+	return w.Flush()
+}
+
+func cmdIOCCheck(args []string) error {
+	dbPath, asJSON, positional, help, err := parseIOCFlags(args)
+	if err != nil {
+		return err
+	}
+	if help {
+		printIOCUsage()
+		return nil
+	}
+	if len(positional) == 0 {
+		printIOCUsage()
+		return fmt.Errorf("usage: nightjar ioc check (ip|domain|url|hash) [--db PATH] [--json]")
+	}
+	if len(positional) > 1 {
+		return fmt.Errorf("nightjar ioc check takes exactly one IOC argument (got %d)", len(positional))
+	}
+	raw := positional[0]
+	ioc, ok := threatintel.ParseSingleIOC(raw)
+	if !ok {
+		return fmt.Errorf("could not parse %q as an IOC (expected IP address, domain, URL, or MD5/SHA1/SHA256 hash)", raw)
+	}
+	st, svc, err := openIOCService(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rep := svc.CheckIOC(ctx, ioc)
+	// CLI-01: strip terminal escapes from every provider-derived string
+	// before printing (defense in depth; providers already sanitize).
+	rep.Summary = threatintel.SanitizeProviderText(rep.Summary)
+	rep.IOC.Value = threatintel.SanitizeProviderText(rep.IOC.Value)
+	for i := range rep.Providers {
+		rep.Providers[i].Summary = threatintel.SanitizeProviderText(rep.Providers[i].Summary)
+		rep.Providers[i].Error = threatintel.SanitizeProviderText(rep.Providers[i].Error)
+		rep.Providers[i].Reference = threatintel.SanitizeProviderText(rep.Providers[i].Reference)
+	}
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(rep)
+	}
+	fmt.Printf("IOC: %s (%s)\n", rep.IOC.Value, rep.IOC.Type)
+	if rep.IOC.URLRedacted {
+		fmt.Println("Note: URL query/fragment stripped before lookup (privacy).")
+	}
+	fmt.Printf("Verdict: %s\n", rep.Verdict)
+	if rep.Summary != "" {
+		fmt.Printf("Summary: %s\n", rep.Summary)
+	}
+	if len(rep.Providers) > 0 {
+		fmt.Println("Providers:")
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "PROVIDER\tVERDICT\tSCORE\tDETAIL")
+		for _, pr := range rep.Providers {
+			detail := pr.Summary
+			if pr.Error != "" {
+				detail = "error: " + pr.Error
+			}
+			if pr.Reference != "" {
+				if detail != "" {
+					detail = detail + " "
+				}
+				detail = detail + pr.Reference
+			}
+			if pr.Cached {
+				detail = detail + " (cached)"
+			}
+			score := ""
+			if pr.Score > 0 {
+				score = fmt.Sprintf("%.2f", pr.Score)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", pr.Provider, pr.Verdict, score, detail)
+		}
+		return w.Flush()
+	}
+	return nil
+}
+
 func cmdStatus(args []string) error {
 	_, defDB, _ := defaultPaths()
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
@@ -1895,11 +2099,13 @@ func cmdCockpit(args []string) error {
 		backfiller = pipe
 	}
 
+	tiSvc := threatintel.NewService(threatintel.LoadConfigFromDefault(home), st)
 	ck, err := cockpit.New(cockpit.Config{
 		Store:            st,
 		Gate:             gateCli,
 		AgentAPI:         agentCli,
 		Triage:           tri,
+		ThreatIntel:      tiSvc,
 		Backfiller:       backfiller,
 		Updater:          updMgr,
 		Budget:           decider.DefaultBudgetPolicy(),
@@ -2016,6 +2222,12 @@ func cmdDoctor(args []string) error {
 		"nightjar-agent-rules.yaml",
 		"nightjar-agent-settings.yaml",
 		"nightjar-credential-egress.yaml",
+		"nightjar-reverse-shell.yaml",
+		"nightjar-download-exec.yaml",
+		"nightjar-obfuscated-exec.yaml",
+		"nightjar-credential-store-dump.yaml",
+		"nightjar-defense-impairment.yaml",
+		"nightjar-persistence-backdoor.yaml",
 	}
 	found := 0
 	var missing []string
