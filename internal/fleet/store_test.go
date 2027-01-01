@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,15 +81,17 @@ func TestOpenFleetStoreFilePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("db file perm = %o, want 0600", perm)
-	}
-	dirInfo, err := os.Stat(filepath.Dir(dbPath))
-	if err != nil {
-		t.Fatalf("stat dir: %v", err)
-	}
-	if perm := dirInfo.Mode().Perm(); perm&0o077 != 0 {
-		t.Fatalf("db dir perm = %o, want no group/other bits", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("db file perm = %o, want 0600", perm)
+		}
+		dirInfo, err := os.Stat(filepath.Dir(dbPath))
+		if err != nil {
+			t.Fatalf("stat dir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("db dir perm = %o, want no group/other bits", perm)
+		}
 	}
 
 	// Reopening the same path must succeed (idempotent schema).
