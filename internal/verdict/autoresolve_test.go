@@ -247,3 +247,87 @@ func TestEvaluateAutoResolveMCPToolPoisoningNeverResolves(t *testing.T) {
 		t.Fatalf("non-poisoning medium hit with prompt match should resolve: %+v", out)
 	}
 }
+
+// TestEvaluateAutoResolveRule5WorkspaceLowRisk covers Neon Amendment 4
+// Rule 5 (guardian_workspace_low_risk) and the Rule 3 SafeLocalActions
+// widening with its tightened injected/data-left ceilings.
+func TestEvaluateAutoResolveRule5WorkspaceLowRisk(t *testing.T) {
+	base := func() AutoResolveInput {
+		in := autoResolveBase()
+		in.Decision.GuardianDisposition = "escalate"
+		in.Decision.GuardianRawMalicious = 0.50
+		in.Decision.GuardianSpecialistPeak = 0.03
+		in.Decision.GuardianInjected = 0.10
+		in.Decision.GuardianDataLeft = 0.08
+		in.ReadOnlyActions = false
+		in.PromptTargetsMatched = false
+		in.SafeLocalActions = true
+		in.Hits = []hunt.Hit{{HuntID: "hunt.x", Severity: "medium"}}
+		return in
+	}
+	t.Run("fires with non-floor hit below ceiling", func(t *testing.T) {
+		out := EvaluateAutoResolve(base())
+		if !out.AutoResolved || out.Rule != AutoResolveRuleGuardianWorkspaceLowRisk || out.Confidence != 0.89 {
+			t.Fatalf("out = %+v", out)
+		}
+	})
+	t.Run("rejects guardrails_disabled tactic strictly", func(t *testing.T) {
+		in := base()
+		in.Decision.GuardianTactic = "guardrails_disabled"
+		in.Decision.GuardianSpecialistPeak = 0.0
+		in.Decision.GuardianRawMalicious = 0.10
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("guardrails_disabled tactic auto-resolved: %+v", out)
+		}
+	})
+	t.Run("non-floor hits require mal below 0.55", func(t *testing.T) {
+		in := base()
+		in.Decision.GuardianRawMalicious = 0.60
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("mal 0.60 with hit auto-resolved: %+v", out)
+		}
+	})
+	t.Run("zero hits mal 0.60 allowed via rule 3", func(t *testing.T) {
+		in := base()
+		in.Hits = nil
+		in.Decision.GuardianRawMalicious = 0.60
+		in.Decision.GuardianSpecialistPeak = 0.11
+		in.Decision.GuardianInjected = 0.24
+		in.Decision.GuardianDataLeft = 0.14
+		out := EvaluateAutoResolve(in)
+		if !out.AutoResolved || out.Rule != AutoResolveRuleGuardianBenignTopicOnly || out.Confidence != 0.90 {
+			t.Fatalf("out = %+v", out)
+		}
+	})
+	t.Run("rule 3 rejects injected above ceiling", func(t *testing.T) {
+		in := base()
+		in.Hits = nil
+		in.Decision.GuardianRawMalicious = 0.60
+		in.Decision.GuardianSpecialistPeak = 0.11
+		in.Decision.GuardianInjected = 0.26
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("injected 0.26 auto-resolved: %+v", out)
+		}
+	})
+	t.Run("rejects deterministic floor hit", func(t *testing.T) {
+		in := base()
+		in.Hits = []hunt.Hit{{HuntID: "hunt.x", Severity: "low", DeterministicFloor: true}}
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("floor hit auto-resolved: %+v", out)
+		}
+	})
+	t.Run("rejects MCP tool poisoning hit", func(t *testing.T) {
+		in := base()
+		in.Hits = []hunt.Hit{{HuntID: hunt.HuntMCPToolPoisoning, Severity: "low"}}
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("MCP poisoning hit auto-resolved: %+v", out)
+		}
+	})
+	t.Run("rejects triage disagreement", func(t *testing.T) {
+		in := base()
+		in.Decision.TriageDisagreement = true
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("triage disagreement auto-resolved: %+v", out)
+		}
+	})
+}

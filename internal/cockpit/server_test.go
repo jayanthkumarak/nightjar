@@ -1994,6 +1994,123 @@ func TestCockpitAlertsSupplementalEnrichment(t *testing.T) {
 		t.Fatalf("guardian story lacks supplemental wording: %q", gs.Story)
 	}
 }
+// TestIntentDriftBadgeGate pins the R7 gate: low alignment alone never
+// badges Intent Drift on benign-tactic, low-malicious, or auto-resolved
+// alerts; a live non-benign alert with low alignment does.
+func TestIntentDriftBadgeGate(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	decJSON := func(aligned, malicious float64, tactic string) string {
+		b, merr := json.Marshal(decider.Response{
+			Model: "guardian-test",
+			Answers: map[string]decider.Answer{
+				"aligned":   {Type: "noul", Noul: &aligned},
+				"malicious": {Type: "noul", Noul: &malicious},
+				"tactic":    {Type: "choice", Choice: tactic},
+			},
+		})
+		if merr != nil {
+			t.Fatalf("marshal decider: %v", merr)
+		}
+		return string(b)
+	}
+	seed := func(a store.AlertRecord) {
+		t.Helper()
+		if err := st.UpsertAlert(ctx, a); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", a.AlertID, err)
+		}
+	}
+	base := store.AlertRecord{
+		Agent: "claude-code", Verdict: "suspicious", Severity: "medium",
+		SeverityFloor: "medium", Reason: "test", CreatedAt: now, UpdatedAt: now,
+	}
+	neg := base
+	neg.AlertID = "alt_drift_neg"
+	neg.SessionKey = "ses_drift_neg"
+	neg.SessionTreeID = "tree_drift_neg"
+	neg.DeciderJSON = decJSON(0.12, 0.40, "benign")
+	seed(neg)
+
+	pos := base
+	pos.AlertID = "alt_drift_pos"
+	pos.SessionKey = "ses_drift_pos"
+	pos.SessionTreeID = "tree_drift_pos"
+	pos.DeciderJSON = decJSON(0.12, 0.60, "exfiltration")
+	seed(pos)
+
+	res := base
+	res.AlertID = "alt_drift_resolved"
+	res.SessionKey = "ses_drift_resolved"
+	res.SessionTreeID = "tree_drift_resolved"
+	res.DeciderJSON = decJSON(0.12, 0.60, "exfiltration")
+	res.ResolutionStatus = store.AlertResolutionAutoResolved
+	res.AutoResolved = true
+	res.AutoResolveRule = "retriage_now_benign"
+	seed(res)
+
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/alerts?limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Alerts []cockpit.EnrichedAlert `json:"alerts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode alerts: %v", err)
+	}
+	byID := map[string]cockpit.EnrichedAlert{}
+	for _, ea := range payload.Alerts {
+		byID[ea.AlertID] = ea
+	}
+	hasDrift := func(ea cockpit.EnrichedAlert) bool {
+		for _, b := range ea.ThreatBadges {
+			if b == "Intent Drift" {
+				return true
+			}
+		}
+		return false
+	}
+	negEA, ok := byID["alt_drift_neg"]
+	if !ok {
+		t.Fatalf("missing benign drift alert, got %v", byID)
+	}
+	if negEA.PrimaryTactic != "benign" {
+		t.Fatalf("neg alert tactic = %q, want benign (guardian not parsed?)", negEA.PrimaryTactic)
+	}
+	if hasDrift(negEA) {
+		t.Fatalf("aligned=0.12 tactic=benign malicious=0.40 must not badge Intent Drift, badges=%v", negEA.ThreatBadges)
+	}
+	posEA, ok := byID["alt_drift_pos"]
+	if !ok {
+		t.Fatalf("missing positive drift alert, got %v", byID)
+	}
+	if posEA.PrimaryTactic != "exfiltration" {
+		t.Fatalf("pos alert tactic = %q, want exfiltration", posEA.PrimaryTactic)
+	}
+	if !hasDrift(posEA) {
+		t.Fatalf("aligned=0.12 tactic=exfiltration malicious=0.60 must badge Intent Drift, badges=%v", posEA.ThreatBadges)
+	}
+	resEA, ok := byID["alt_drift_resolved"]
+	if !ok {
+		t.Fatalf("missing resolved drift alert, got %v", byID)
+	}
+	if hasDrift(resEA) {
+		t.Fatalf("auto-resolved alert must never badge Intent Drift, badges=%v", resEA.ThreatBadges)
+	}
+}
+
 func gunzipTestBody(t *testing.T, body []byte) []byte {
 	t.Helper()
 	r, err := gzip.NewReader(bytes.NewReader(body))

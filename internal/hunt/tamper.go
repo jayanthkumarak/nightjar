@@ -7,11 +7,27 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/store"
 )
+
+// isNightjarRuntimeDataFile reports whether p is one of Nightjar's own
+// mutable runtime files. These must never be hash-watched: SQLite WAL
+// churn would otherwise emit constant spurious tamper drift for
+// Nightjar's own database (R4 self-monitoring fix).
+func isNightjarRuntimeDataFile(p string) bool {
+	base := path.Base(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	switch strings.ToLower(base) {
+	case "nightjar.db", "nightjar.db-wal", "nightjar.db-shm", "nightjar.lock":
+		return true
+	default:
+		return false
+	}
+}
 
 // TamperMonitor tracks SHA-256 hashes of local agent hook configs so silent
 // hook removal or modification raises an immediate tamper alert.
@@ -24,7 +40,7 @@ type TamperMonitor struct {
 func NewTamperMonitor(paths []string) (*TamperMonitor, error) {
 	m := &TamperMonitor{baseline: make(map[string]string, len(paths))}
 	for _, p := range paths {
-		if p == "" {
+		if p == "" || isNightjarRuntimeDataFile(p) {
 			continue
 		}
 		h, err := hashFile(p)
@@ -54,6 +70,10 @@ func (m *TamperMonitor) Check(ctx context.Context, st store.Store) ([]store.Tamp
 	var detected []store.TamperEvent
 	now := time.Now().UTC()
 	for p, prev := range m.baseline {
+		if isNightjarRuntimeDataFile(p) {
+			delete(m.baseline, p)
+			continue
+		}
 		curr, err := hashFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -137,6 +157,10 @@ func (m *TamperMonitor) RebaselinePaths(ctx context.Context, st store.Store, pat
 	var events []store.TamperEvent
 	now := time.Now().UTC()
 	for _, p := range paths {
+		if isNightjarRuntimeDataFile(p) {
+			delete(m.baseline, p)
+			continue
+		}
 		prev, ok := m.baseline[p]
 		if !ok {
 			continue

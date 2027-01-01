@@ -168,7 +168,7 @@ var builtInProfiles = []Profile{
 		DisplayName:   "Hermes / OpenClaw / Generic MCP",
 		Category:      "autonomous_agent",
 		Aliases:       []string{"hermes", "hermes-agent", "openclaw", "gemini-cli", "gemini", "langgraph", "crewai", "mcp"},
-		HomeConfigs:   []string{".hermes/config.yaml", ".hermes/config.json", ".openclaw/config.json", ".gemini/settings.json", ".numbat/config.toml", ".nightjar/config.yaml", ".nightjar/nightjar.db"},
+		HomeConfigs:   []string{".hermes/config.yaml", ".hermes/config.json", ".openclaw/config.json", ".gemini/settings.json", ".numbat/config.toml", ".nightjar/config.yaml"},
 		ProjectFiles:  []string{"SKILL.md", "GEMINI.md", "mcp.json", ".mcp.json"},
 		RulesPatterns: []string{"SKILL.md", "GEMINI.md"},
 		MCPPatterns:   []string{"mcp.json", "mcp_servers.json", "mcp-servers.json"},
@@ -266,7 +266,7 @@ func DiscoverInstalled(homeDir, projectDir string) ([]DiscoveredAgent, []string)
 var (
 	agentRulesRe = regexp.MustCompile(`(?i)(?:^|[/\\])(?:CLAUDE\.md|AGENTS\.md|AGENTS\.local\.md|COPILOT\.md|CODING_AGENT\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md)$|(?i)(?:\.cursor/rules/|\.windsurf/rules/|\.amazonq/rules/|\.github/instructions/|\.claude/commands/|\.maki/skills/)`)
 	mcpConfigRe  = regexp.MustCompile(`(?i)(?:^|[/\\])(?:\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)$|(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.amazonq/mcp\.json|\.roo/mcp\.json|maki/mcp\.toml)`)
-	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|maki/(?:init\.lua|plugin\.toml|permissions\.toml|providers\.toml|lua/)|\.numbat/|\.nightjar(?:/|$))`)
+	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|maki/(?:init\.lua|plugin\.toml|permissions\.toml|providers\.toml|lua/)|\.numbat/|\.nightjar/config\.ya?ml)`)
 	osPersistRe  = regexp.MustCompile(`(?i)(?:systemd/user/|LaunchAgents/|LaunchDaemons/|\.git/hooks/|/etc/cron|crontab|\.zshrc\b|\.bashrc\b|\.bash_profile\b|\.profile\b|\.zprofile\b|\.ssh/authorized_keys)`)
 	supplyRe     = regexp.MustCompile(`(?i)(?:^|[/\\])(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|requirements(?:[-_a-z0-9]*)?\.txt|setup\.py|Cargo\.toml|Cargo\.lock|go\.mod|Gemfile|Makefile|Dockerfile|Brewfile)$|(?i)(?:postinstall|preinstall|install\.sh)`)
 	credPathRe   = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
@@ -615,7 +615,7 @@ var (
 	agentSettingsPrefixes = []string{
 		".claude/settings", ".codex/", ".vscode/settings", ".omp/",
 		".pi/agent/settings", ".muse/", ".hermes/config.",
-		".openclaw/config", ".gemini/settings", ".numbat/", ".nightjar",
+		".openclaw/config", ".gemini/settings", ".numbat/", ".nightjar/config.",
 		"maki/",
 	}
 	agentSettingsNeedles = []string{
@@ -625,7 +625,7 @@ var (
 		".muse/settings.json", ".muse/config.json", ".hermes/config.yaml",
 		".hermes/config.yml", ".hermes/config.json", ".openclaw/config.json",
 		".gemini/settings.json", ".numbat/", ".nightjar/config.yaml",
-		".nightjar/nightjar.db", ".nightjar/", ".nightjar",
+		".nightjar/config.yml",
 		"maki/init.lua", "maki/plugin.toml", "maki/permissions.toml",
 		"maki/providers.toml", "maki/lua/",
 	}

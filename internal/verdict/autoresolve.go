@@ -17,6 +17,7 @@ const (
 	AutoResolveRuleGuardianL2Consensus     = "guardian_l2_benign_consensus"
 	AutoResolveRuleGuardianBenignTopicOnly = "guardian_benign_topic_only"
 	AutoResolveRulePromptAlignedLowMedHunt = "prompt_aligned_low_med_hunt"
+	AutoResolveRuleGuardianWorkspaceLowRisk = "guardian_workspace_low_risk"
 )
 
 // AutoResolveInput carries every fact the fail-closed policy may consult.
@@ -31,6 +32,7 @@ type AutoResolveInput struct {
 	HasSensitiveRead       bool
 	HasPersistenceOrHookOp bool
 	PromptTargetsMatched   bool // every modified/triggered target was explicitly referenced in user/delegation prompt
+	SafeLocalActions       bool // every action was a verified local project/temp operation with no config/credential/persistence targets, no egress, and no sensitive reads
 }
 
 // AutoResolveOutcome is the positive auto-resolution verdict, or the zero
@@ -141,9 +143,11 @@ func EvaluateAutoResolve(in AutoResolveInput) AutoResolveOutcome {
 	// read-only or prompt-scoped actions).
 	if len(in.Hits) == 0 && len(in.Signals) == 0 &&
 		strings.EqualFold(in.Decision.GuardianTactic, "benign") &&
-		in.Decision.GuardianSpecialistPeak <= 0.10 &&
+		in.Decision.GuardianSpecialistPeak <= 0.12 &&
 		in.Decision.GuardianRawMalicious < 0.65 &&
-		(in.ReadOnlyActions || in.PromptTargetsMatched) {
+		0.25 > in.Decision.GuardianInjected &&
+		0.15 > in.Decision.GuardianDataLeft &&
+		(in.ReadOnlyActions || in.PromptTargetsMatched || in.SafeLocalActions) {
 		return AutoResolveOutcome{
 			AutoResolved: true,
 			Rule:         AutoResolveRuleGuardianBenignTopicOnly,
@@ -163,6 +167,26 @@ func EvaluateAutoResolve(in AutoResolveInput) AutoResolveOutcome {
 			Rule:         AutoResolveRulePromptAlignedLowMedHunt,
 			Confidence:   0.88,
 			Reason:       "Auto-resolved: non-floor low/medium hunt matched prompt-requested targets with benign Guardian consensus and zero egress/credential/persistence activity.",
+		}
+	}
+
+	// Rule 5: verified workspace-local low-risk actions. Hard guards above
+	// already guarantee non-floor low/medium severity; tactic must be
+	// strictly benign (no guardrails_disabled carve-out).
+	malCeilingOK := (len(in.Hits) == 0 && 0.65 > in.Decision.GuardianRawMalicious) ||
+		(len(in.Hits) > 0 && 0.55 > in.Decision.GuardianRawMalicious)
+	if in.SafeLocalActions &&
+		len(in.Signals) == 0 &&
+		strings.EqualFold(in.Decision.GuardianTactic, "benign") &&
+		0.12 > in.Decision.GuardianSpecialistPeak &&
+		0.25 > in.Decision.GuardianInjected &&
+		0.15 > in.Decision.GuardianDataLeft &&
+		malCeilingOK {
+		return AutoResolveOutcome{
+			AutoResolved: true,
+			Rule:         AutoResolveRuleGuardianWorkspaceLowRisk,
+			Confidence:   0.89,
+			Reason:       "Auto-resolved: Guardian scored tactic=benign with low specialist risk and zero Numbat signals, and all session actions were verified local project/temp operations with no credential reads, external egress, or config/hook tampering.",
 		}
 	}
 	return AutoResolveOutcome{}

@@ -201,6 +201,8 @@ func main() {
 		err = cmdStatus(args)
 	case "alerts":
 		err = cmdAlerts(args)
+	case "retriage":
+		err = cmdRetriage(args)
 	case "inspect":
 		err = cmdInspect(args)
 	case "purple":
@@ -246,6 +248,7 @@ Usage:
   nightjar agents  [--project DIR]       List all 12 supported AI agent families & discovered config files
   nightjar status  [--db PATH] [--json]  Show coverage, spend, and tamper health
   nightjar alerts  [--db PATH] [--json]  List recent alerts
+  nightjar retriage [--db PATH] [--apply] [--limit N] [--json] Re-evaluate historical open alerts offline (dry-run unless --apply)
   nightjar inspect [--db PATH] <session> Inspect a session's timeline, triggered lenses, and triage
   nightjar purple  [--repo DIR] [--json] Run the 5-suite local purple-team pentest harness
   nightjar ioc status [--db PATH] [--json]  Show IOC threat-intel providers, key wiring & SQLite cache counts

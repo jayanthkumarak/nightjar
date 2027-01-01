@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1408,5 +1409,112 @@ func TestBuildAlertRecordNamespacesTamperSessionKey(t *testing.T) {
 	}
 	if got := alertSessionKey("tamper:file:/x"); got != "ingested:tamper:file:/x" {
 		t.Fatalf("alertSessionKey(tamper:...) = %q", got)
+	}
+}
+
+// TestComputeAutoResolveContextIgnoresWrittenCodeStrings verifies that
+// source code written to a file mentioning guardrail disabling or
+// credential paths never sets the sensitive/persistence flags: only
+// targets and clean commands are scanned, never file bodies.
+func TestComputeAutoResolveContextIgnoresWrittenCodeStrings(t *testing.T) {
+	prompt := func(text string) normalize.AgentEvent {
+		return normalize.AgentEvent{Kind: "prompt.user", Text: text}
+	}
+	body := "var guardrailDisableRe = guardrails_disabled // disable guardrail\nconst cred = ~/.aws/credentials // auth.json secrets/\n"
+	_, egress, sens, persist, _ := computeAutoResolveContext([]normalize.AgentEvent{
+		prompt("write the detector code"),
+		{Kind: "file.write", Target: "/work/detector.go", ToolInput: `{"file_path":"/work/detector.go"}`, Text: body},
+	}, nil)
+	if egress || sens || persist {
+		t.Fatalf("written code strings set flags: egress=%v sens=%v persist=%v", egress, sens, persist)
+	}
+	for _, cmd := range []string{
+		"numbat hook disable",
+		"numbat hook uninstall",
+		"launchctl unload com.example.numbat",
+	} {
+		_, _, _, persist, _ = computeAutoResolveContext([]normalize.AgentEvent{
+			prompt("run it"),
+			{Kind: "command.exec", Target: cmd},
+		}, nil)
+		if !persist {
+			t.Fatalf("command %q not reported persistence", cmd)
+		}
+	}
+	heredoc := "cat > /work/notes.txt \x3c\x3c'EOF'\nguardrail disable .aws/credentials auth.json\nEOF"
+	_, _, sens, persist, _ = computeAutoResolveContext([]normalize.AgentEvent{
+		prompt("write notes"),
+		{Kind: "command.exec", Target: heredoc},
+	}, nil)
+	if sens || persist {
+		t.Fatalf("static heredoc body set flags: sens=%v persist=%v", sens, persist)
+	}
+}
+
+// TestComputeSafeLocalActions covers computeSafeLocalActions degenerate
+// project paths, sensitive in-project surfaces, escapes, and the
+// allowed project/temp writes.
+func TestComputeSafeLocalActions(t *testing.T) {
+	proj := t.TempDir()
+	write := func(target string) []normalize.AgentEvent {
+		return []normalize.AgentEvent{
+			{Kind: "prompt.user", Text: "edit the file"},
+			{Kind: "file.write", Target: target},
+		}
+	}
+	good := write(filepath.Join(proj, "internal", "foo.go"))
+	if !computeSafeLocalActions(good, false, false, false, proj) {
+		t.Fatal("project-internal write not safe local")
+	}
+	if !computeSafeLocalActions(write("/tmp/maki-test-123/tmp.go"), false, false, false, proj) {
+		t.Fatal("temp write not safe local")
+	}
+	if computeSafeLocalActions(good, true, false, false, proj) {
+		t.Fatal("egress gate not enforced")
+	}
+	home, herr := os.UserHomeDir()
+	if herr == nil && home != "" {
+		for _, badProj := range []string{"", "/", home, filepath.Dir(home), filepath.Join(proj, "does-not-exist")} {
+			if computeSafeLocalActions(good, false, false, false, badProj) {
+				t.Fatalf("degenerate projectPath %q allowed safe local", badProj)
+			}
+		}
+	}
+	for _, rel := range []string{
+		filepath.Join(".claude", "settings.json"),
+		".mcp.json",
+		"CLAUDE.md",
+		filepath.Join(".git", "hooks", "pre-commit"),
+		".cursorrules",
+		filepath.Join(".nightjar", "config.yaml"),
+	} {
+		if computeSafeLocalActions(write(filepath.Join(proj, rel)), false, false, false, proj) {
+			t.Fatalf("sensitive surface %q allowed safe local", rel)
+		}
+	}
+	for _, target := range []string{"../outside.go", "/etc/cron.d/x"} {
+		if computeSafeLocalActions(write(target), false, false, false, proj) {
+			t.Fatalf("escape target %q allowed safe local", target)
+		}
+	}
+	if computeSafeLocalActions([]normalize.AgentEvent{
+		{Kind: "file.delete", Target: proj},
+	}, false, false, false, proj) {
+		t.Fatal("deleting project root allowed safe local")
+	}
+	if computeSafeLocalActions([]normalize.AgentEvent{
+		{Kind: "command.exec", Target: "rm -rf ."},
+	}, false, false, false, proj) {
+		t.Fatal("rm of project root allowed safe local")
+	}
+	if !computeSafeLocalActions([]normalize.AgentEvent{
+		{Kind: "command.exec", Target: "go test ./..."},
+	}, false, false, false, proj) {
+		t.Fatal("go test in project not safe local")
+	}
+	if computeSafeLocalActions([]normalize.AgentEvent{
+		{Kind: "prompt.user", Text: "hi"},
+	}, false, false, false, proj) {
+		t.Fatal("meta-only session allowed safe local")
 	}
 }

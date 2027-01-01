@@ -259,18 +259,19 @@ func TestClassifyPathOrdinaryUnicodeFastPath(t *testing.T) {
 	}
 }
 
-// TestClassifyPathNightjarSurfaceAndTraversal pins TI-02 (~/.nightjar/
-// is an agent-settings surface) and M3 (path.Clean before classifying,
-// credential before memory so ~/.codex/memories/../auth.json resolves
-// to SurfaceCredential).
+// TestClassifyPathNightjarSurfaceAndTraversal pins that only Nightjar's
+// real config file (~/.nightjar/config.yaml|yml) is an agent-settings
+// surface — never its own mutable runtime DB or the ~/.nightjar/ dir —
+// and M3 (path.Clean before classifying, credential before memory so
+// ~/.codex/memories/../auth.json resolves to SurfaceCredential).
 func TestClassifyPathNightjarSurfaceAndTraversal(t *testing.T) {
 	tests := []struct {
 		path string
 		want SurfaceClass
 	}{
 		{"~/.nightjar/config.yaml", SurfaceAgentSettings},
-		{"/home/u/.nightjar/nightjar.db", SurfaceAgentSettings},
-		{"~/.nightjar/", SurfaceAgentSettings},
+		{"/home/u/.nightjar/nightjar.db", SurfaceNone},
+		{"~/.nightjar/", SurfaceNone},
 		{"~/.codex/memories/../auth.json", SurfaceCredential},
 		{"/home/u/.codex/memories/../auth.json", SurfaceCredential},
 		{"cat ~/.config/gcloud/application_default_credentials.json", SurfaceCredential},
@@ -280,6 +281,50 @@ func TestClassifyPathNightjarSurfaceAndTraversal(t *testing.T) {
 	for _, tc := range tests {
 		if got := ClassifyPath(tc.path); got != tc.want {
 			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyPathNightjarDBNotSettings pins R4: Nightjar must never
+// classify its own runtime DB (or sibling runtime files) as agent
+// settings, the (?i) regex path and ASCII fast path must agree on every
+// .nightjar/... path, and no profile may discover nightjar.db for
+// tamper monitoring.
+func TestClassifyPathNightjarDBNotSettings(t *testing.T) {
+	if got := ClassifyPath("/Users/alice/.nightjar/nightjar.db"); got == SurfaceAgentSettings {
+		t.Fatalf("ClassifyPath(nightjar.db) = %q, must not be SurfaceAgentSettings", got)
+	}
+	if got := ClassifyPath("/Users/alice/.nightjar/config.yaml"); got != SurfaceAgentSettings {
+		t.Fatalf("ClassifyPath(config.yaml) = %q, want %q", got, SurfaceAgentSettings)
+	}
+	paths := []string{
+		"/Users/alice/.nightjar/nightjar.db",
+		"/Users/alice/.nightjar/nightjar.db-wal",
+		"/Users/alice/.nightjar/nightjar.db-shm",
+		"/Users/alice/.nightjar/nightjar.lock",
+		"/Users/alice/.nightjar/config.yaml",
+		"/Users/alice/.nightjar/config.yml",
+		"/Users/alice/.nightjar/config.yaml.bak",
+		"/Users/alice/.nightjar/other.txt",
+		"/Users/alice/.nightjar/",
+		"/Users/alice/.nightjar",
+		"~/.nightjar/config.yaml",
+		"~/.nightjar/nightjar.db",
+		"/home/u/.NIGHTJAR/CONFIG.YAML",
+		"/home/u/.Nightjar/Nightjar.DB",
+		"/repo/.nightjar/config.yml",
+	}
+	for _, p := range paths {
+		regexSettings := agentCfgRe.MatchString(p)
+		if got := ClassifyPath(p) == SurfaceAgentSettings; got != regexSettings {
+			t.Errorf("ClassifyPath(%q) settings=%v, agentCfgRe=%v: fast path and regex path disagree", p, got, regexSettings)
+		}
+	}
+	for _, prof := range BuiltInProfiles() {
+		for _, hc := range prof.HomeConfigs {
+			if strings.HasSuffix(hc, "nightjar.db") {
+				t.Errorf("profile %q HomeConfigs contains runtime DB %q; Nightjar must not self-monitor its DB", prof.ID, hc)
+			}
 		}
 	}
 }

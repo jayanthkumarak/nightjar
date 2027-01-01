@@ -741,6 +741,16 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 	if reconciled.Verdict != verdict.VerdictBenign {
 		alert := buildAlertRecord(ses, reconciled, hits, decResp, out.L2Report, out.L3Report, p.now())
 		readOnly, hasEgress, hasSensRead, hasPersist, promptMatched := computeAutoResolveContext(events, hits)
+		projPath := ses.ProjectPath
+		if strings.TrimSpace(projPath) == "" {
+			for _, ev := range events {
+				if strings.TrimSpace(ev.ProjectPath) != "" {
+					projPath = ev.ProjectPath
+					break
+				}
+			}
+		}
+		safeLocal := computeSafeLocalActions(events, hasEgress, hasSensRead, hasPersist, projPath)
 		ar := verdict.EvaluateAutoResolve(verdict.AutoResolveInput{
 			Decision:               reconciled,
 			Signals:                signals,
@@ -752,6 +762,7 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 			HasSensitiveRead:       hasSensRead,
 			HasPersistenceOrHookOp: hasPersist,
 			PromptTargetsMatched:   promptMatched,
+			SafeLocalActions:       safeLocal,
 		})
 		if ar.AutoResolved {
 			alert.ResolutionStatus = store.AlertResolutionAutoResolved
@@ -2560,6 +2571,482 @@ func isReadOnlyToolName(name string) bool {
 	return false
 }
 
+// cleanCommandForContext extracts the clean shell command for a
+// command.exec event from ev.Target, falling back to the "command"
+// field of ToolInput JSON (or a JSON-wrapped Target). Raw ToolInput
+// JSON and ev.Text are never concatenated into the command string.
+func cleanCommandForContext(ev normalize.AgentEvent) string {
+	t := strings.TrimSpace(ev.Target)
+	if t != "" && !isBareToolVerb(t) && !strings.HasPrefix(t, "{") {
+		return stripContextDataHeredoc(t)
+	}
+	if c := toolInputJSONCommand(ev.ToolInput); strings.TrimSpace(c) != "" {
+		return stripContextDataHeredoc(c)
+	}
+	if c := toolInputJSONCommand(t); strings.TrimSpace(c) != "" {
+		return stripContextDataHeredoc(c)
+	}
+	if t != "" && !isBareToolVerb(t) {
+		return stripContextDataHeredoc(t)
+	}
+	return ""
+}
+
+// stripContextDataHeredoc strips heredoc body lines only for static
+// file-writer commands (cat, tee, printf, echo) whose header line has
+// a file redirect (or a tee target file) and no pipe, keeping the
+// header line intact. Interpreter and shell heredocs are left intact
+// so their bodies remain visible to the fail-closed context scan.
+func stripContextDataHeredoc(cmd string) string {
+	if !strings.Contains(cmd, "\x3c\x3c") {
+		return cmd
+	}
+	lines := strings.Split(cmd, "\n")
+	var out []string
+	skipDelim := ""
+	for _, line := range lines {
+		if skipDelim != "" {
+			if strings.TrimSpace(line) == skipDelim {
+				skipDelim = ""
+			}
+			continue
+		}
+		delim, strip := contextHeredocDelimiter(line)
+		out = append(out, line)
+		if strip {
+			skipDelim = delim
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func contextHeredocDelimiter(header string) (string, bool) {
+	marker := "\x3c\x3c"
+	idx := strings.Index(header, marker)
+	if idx == -1 || strings.Contains(header, "|") {
+		return "", false
+	}
+	rest := strings.TrimSpace(header[idx+len(marker):])
+	rest = strings.TrimPrefix(rest, "-")
+	rest = strings.TrimSpace(rest)
+	end := len(rest)
+	for i, r := range rest {
+		if unicode.IsSpace(r) || r == ';' || r == '|' || r == '&' || r == '>' {
+			end = i
+			break
+		}
+	}
+	delim := strings.Trim(rest[:end], "\"'")
+	if delim == "" {
+		return "", false
+	}
+	for _, seg := range shellSegments(strings.ToLower(header)) {
+		tokens := shellTokens(seg)
+		base, cmdIdx := segmentCommand(tokens)
+		switch base {
+		case "cat", "printf", "echo":
+			if strings.Contains(seg, ">") {
+				return delim, true
+			}
+		case "tee":
+			if strings.Contains(seg, ">") {
+				return delim, true
+			}
+			for _, tok := range tokens[cmdIdx+1:] {
+				if tok != "" && !strings.HasPrefix(tok, "-") && !strings.Contains(tok, marker) {
+					return delim, true
+				}
+			}
+		}
+	}
+	return delim, false
+}
+
+// computeSafeLocalActions reports whether every non-meta session action
+// was a verified local operation confined to projectPath or temp dirs,
+// with no egress, sensitive reads, persistence/hook ops, or sensitive
+// configuration surfaces (Neon Amendment 4). It is fail-closed on any
+// doubt: unknown commands, unknown tool calls, MCP calls, network
+// indicators, degenerate project paths and symlink escapes all fail.
+var contextPyOpenLiteralRe = regexp.MustCompile(`\bopen\s*\(\s*['"]([^'"]{1,300})['"]`)
+
+// contextShellRedirectTargets extracts only explicit shell redirect target
+// filenames from > / >> operators (excluding fd duplication 2>&1 and &1).
+func contextShellRedirectTargets(cmd string) []string {
+	var out []string
+	for _, seg := range shellSegments(cmd) {
+		toks := shellTokens(seg)
+		for i := 0; i < len(toks); i++ {
+			t := toks[i]
+			if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" {
+				if i+1 < len(toks) {
+					nxt := toks[i+1]
+					if nxt != "&1" && nxt != "&2" && !strings.HasPrefix(nxt, "&") && nxt != "" {
+						out = append(out, nxt)
+					}
+					i++
+				}
+			}
+		}
+	}
+	return out
+}
+
+func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRead, hasPersistOrHook bool, projectPath string) bool {
+	if hasEgress || hasSensRead || hasPersistOrHook {
+		return false
+	}
+	projTrim := strings.TrimSpace(projectPath)
+	if projTrim == "" {
+		return false
+	}
+	cleanProj := filepath.Clean(projTrim)
+	home := ""
+	resolvedHome := ""
+	if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+		home = filepath.Clean(h)
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			resolvedHome = filepath.Clean(r)
+		}
+	}
+	isDegenerate := func(p string) bool {
+		if p == "" || p == "." || p == "/" {
+			return true
+		}
+		if home != "" && (p == home || p == filepath.Dir(home)) {
+			return true
+		}
+		if resolvedHome != "" && (p == resolvedHome || p == filepath.Dir(resolvedHome)) {
+			return true
+		}
+		return false
+	}
+	if isDegenerate(cleanProj) {
+		return false
+	}
+	resolvedProj := cleanProj
+	if r, err := filepath.EvalSymlinks(cleanProj); err == nil {
+		resolvedProj = filepath.Clean(r)
+	}
+	if isDegenerate(resolvedProj) {
+		return false
+	}
+	if !filepath.IsAbs(resolvedProj) {
+		absProj, err := filepath.Abs(resolvedProj)
+		if err != nil {
+			return false
+		}
+		resolvedProj = filepath.Clean(absProj)
+	}
+	fi, err := os.Stat(resolvedProj)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+
+	shellVars := map[string]string{"TMPDIR": os.TempDir()}
+	envAssignRe := regexp.MustCompile(`(?m)(?:^|[;&|]\s*)\s*([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+|"[^"]*"|'[^']*')`)
+	for _, ev := range events {
+		if strings.ToLower(strings.TrimSpace(ev.Kind)) != "command.exec" {
+			continue
+		}
+		for _, m := range envAssignRe.FindAllStringSubmatch(cleanCommandForContext(ev), -1) {
+			if len(m) != 3 {
+				continue
+			}
+			val := strings.Trim(m[2], `"'`)
+			if strings.Contains(val, "mktemp") {
+				shellVars[m[1]] = "/tmp/mktemp-var-" + m[1]
+			} else if !strings.Contains(val, "$(") && !strings.Contains(val, "`") {
+				shellVars[m[1]] = val
+			}
+		}
+	}
+	expandLocalVars := func(s string) string {
+		for pass := 0; pass < 3; pass++ {
+			prev := s
+			for k, v := range shellVars {
+				s = strings.ReplaceAll(s, "${"+k+"}", v)
+				s = strings.ReplaceAll(s, "$"+k, v)
+			}
+			if s == prev {
+				break
+			}
+		}
+		return s
+	}
+
+	targetAllowed := func(rawT string, isDelete bool) bool {
+		t := strings.TrimSpace(rawT)
+		t = strings.Trim(t, "\"'")
+		t = expandLocalVars(strings.TrimSpace(t))
+		t = strings.Trim(t, "\"'")
+		if t == "" || t == "~" || t == "$HOME" || t == "${HOME}" || t == "/" {
+			return false
+		}
+		if strings.Contains(t, "://") {
+			return false
+		}
+		if strings.HasPrefix(t, "~/") {
+			if home == "" {
+				return false
+			}
+			t = filepath.Join(home, strings.TrimPrefix(t, "~/"))
+		} else if strings.HasPrefix(t, "~") {
+			return false
+		}
+		if strings.Contains(t, "$") {
+			return false
+		}
+		if !filepath.IsAbs(t) {
+			relClean := filepath.Clean(t)
+			if relClean == ".." || strings.HasPrefix(relClean, ".."+string(filepath.Separator)) {
+				return false
+			}
+			t = filepath.Join(resolvedProj, t)
+		}
+		t = filepath.Clean(t)
+		resolvedT := t
+		if r, err := filepath.EvalSymlinks(t); err == nil {
+			resolvedT = filepath.Clean(r)
+		} else {
+			dir := filepath.Dir(t)
+			remainder := filepath.Base(t)
+			for {
+				if r, err := filepath.EvalSymlinks(dir); err == nil {
+					resolvedT = filepath.Clean(filepath.Join(r, remainder))
+					break
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				remainder = filepath.Join(filepath.Base(dir), remainder)
+				dir = parent
+			}
+		}
+		t = resolvedT
+		if isDelete && t == resolvedProj {
+			return false
+		}
+		insideProj := t == resolvedProj || strings.HasPrefix(t, resolvedProj+string(filepath.Separator))
+		insideTemp := hunt.IsTempOnlyPath(t)
+		if !insideProj && !insideTemp {
+			return false
+		}
+		if !insideProj && insideTemp {
+			parent := filepath.Dir(resolvedProj)
+			if hunt.IsTempOnlyPath(parent) && (t == parent || strings.HasPrefix(t, parent+string(filepath.Separator))) {
+				return false
+			}
+		}
+		switch agents.ClassifyPath(t) {
+		case agents.SurfaceAgentRules, agents.SurfaceAgentSettings, agents.SurfaceOSPersistence, agents.SurfaceCredential, agents.SurfaceMCPConfig, agents.SurfaceAgentMemory:
+			return false
+		}
+		slashT := strings.ReplaceAll(t, `\`, "/")
+		if strings.Contains(slashT, "/.git/hooks/") || strings.HasSuffix(slashT, "/.git/hooks") || strings.HasSuffix(slashT, "/.git/config") {
+			return false
+		}
+		if strings.HasSuffix(slashT, "/.nightjar/config.yaml") {
+			return false
+		}
+		return true
+	}
+
+	looksPathLike := func(tok string) bool {
+		if strings.Contains(tok, "/") || strings.Contains(tok, `\`) || strings.Contains(tok, "~") || strings.HasPrefix(tok, ".") {
+			return true
+		}
+		return filepath.Ext(tok) != ""
+	}
+	checkCommand := func(cmd string) bool {
+		cmd = stripContextDataHeredoc(cmd)
+		if strings.TrimSpace(cmd) == "" {
+			return false
+		}
+		if isVerifiedReadOnlyCommand(cmd) {
+			return true
+		}
+		lower := strings.ToLower(cmd)
+		for _, seg := range shellSegments(lower) {
+			tokens := shellTokens(seg)
+			base, idx := segmentCommand(tokens)
+			if base == "rm" || base == "rmdir" {
+				hasOperand := false
+				for _, tok := range tokens[idx+1:] {
+					if strings.HasPrefix(tok, "-") {
+						continue
+					}
+					hasOperand = true
+					if !targetAllowed(tok, true) {
+						return false
+					}
+				}
+				if !hasOperand {
+					return false
+				}
+			}
+			if base == "git" {
+				for j := idx + 1; j < len(tokens); j++ {
+					sub := strings.ToLower(tokens[j])
+					if strings.HasPrefix(sub, "-") {
+						if sub == "-c" || sub == "-c=" {
+							return false
+						}
+						continue
+					}
+					switch sub {
+					case "add", "commit", "mv", "status", "diff", "log", "restore":
+						// Local VCS operations confined to project/.git
+					default:
+						return false
+					}
+					break
+				}
+			}
+		}
+		// Only check explicit shell write-redirect targets here (rm targets
+		// were already validated per segment above). Using generic command
+		// argument tokens would misread Python source tokens like 'os.path'
+		// or URL fragments as filesystem write paths.
+		shellWrites := contextShellRedirectTargets(cmd)
+		if len(shellWrites) > 0 {
+			for _, tok := range shellWrites {
+				if !targetAllowed(tok, false) {
+					return false
+				}
+			}
+			return true
+		}
+		segments := shellSegments(lower)
+		if len(segments) == 0 {
+			return false
+		}
+		for _, seg := range segments {
+			tokens := shellTokens(seg)
+			base, idx := segmentCommand(tokens)
+			switch base {
+			case "go", "npm", "pnpm", "pytest", "cargo", "make", "jq", "mkdir", "touch", "echo", "printf":
+				// For mkdir/touch verify their path operands stay in project/tmp.
+				if base == "mkdir" || base == "touch" {
+					for _, t := range tokens[idx+1:] {
+						if strings.HasPrefix(t, "-") {
+							continue
+						}
+						if looksPathLike(t) && !targetAllowed(t, false) {
+							return false
+						}
+					}
+				}
+				continue
+			case "git":
+				// git subcommand allowlist already verified in segment loop above.
+				continue
+			case "gofmt":
+				for _, t := range tokens[idx+1:] {
+					if strings.HasPrefix(t, "-") {
+						continue
+					}
+					if !targetAllowed(t, false) {
+						return false
+					}
+				}
+				continue
+			case "python", "python3":
+				// Pure Python data/file scripts (no shell-out or subprocess
+				// invocations) whose literal open() target paths stay inside
+				// projectPath or /tmp are safe local workspace operations.
+				if strings.Contains(cmd, "os.system(") || strings.Contains(cmd, "subprocess.") ||
+					strings.Contains(cmd, "os.popen(") || strings.Contains(cmd, "shutil.rmtree(") {
+					return false
+				}
+				for _, m := range contextPyOpenLiteralRe.FindAllStringSubmatch(cmd, -1) {
+					if len(m) == 2 {
+						if !targetAllowed(m[1], false) {
+							return false
+						}
+					}
+				}
+				continue
+			}
+			return false
+		}
+		return true
+	}
+
+	sawAnyAction := false
+	for _, ev := range events {
+		kind := strings.ToLower(strings.TrimSpace(ev.Kind))
+		switch kind {
+		case "prompt.user", "user.prompt", "prompt", "session.start", "session.end", "message.assistant":
+			continue
+		}
+		if strings.HasPrefix(kind, "session.") {
+			continue
+		}
+		if kind == "mcp.call" || ev.MCPServer != "" {
+			return false
+		}
+		sawAnyAction = true
+		switch kind {
+		case "file.read":
+			if pt, known := extractWriteTarget(ev); known && agents.ClassifyPath(pt) == agents.SurfaceCredential {
+				return false
+			}
+		case "tool.result", "command.result", "permission.requested":
+			// Mirrored or read-only events; sensitive reads are
+			// already excluded by the hasSensRead gate above.
+		case "file.write", "file.edit", "file.create", "file.delete":
+			pt, known := extractWriteTarget(ev)
+			if !known || strings.TrimSpace(pt) == "" {
+				return false
+			}
+			if !targetAllowed(pt, kind == "file.delete") {
+				return false
+			}
+		case "command.exec":
+			if !checkCommand(cleanCommandForContext(ev)) {
+				return false
+			}
+		case "tool.call":
+			toolName := strings.TrimSpace(ev.MCPTool)
+			if toolName == "" {
+				toolName = ev.Target
+			}
+			if isReadOnlyToolName(toolName) {
+				continue
+			}
+			handled := false
+			if p := toolInputJSONPath(ev.ToolInput); p != "" {
+				handled = true
+				if !targetAllowed(p, false) {
+					return false
+				}
+			}
+			if c := toolInputJSONCommand(ev.ToolInput); strings.TrimSpace(c) != "" {
+				handled = true
+				if !checkCommand(c) {
+					return false
+				}
+			}
+			if !handled {
+				return false
+			}
+		case "network.indicator":
+			return false
+		default:
+			pt, known := extractWriteTarget(ev)
+			if !known || strings.TrimSpace(pt) == "" {
+				return false
+			}
+			if !targetAllowed(pt, kind == "file.delete") {
+				return false
+			}
+		}
+	}
+	return sawAnyAction
+}
+
 // computeAutoResolveContext derives the fail-closed boolean context for
 // verdict.EvaluateAutoResolve from the raw session events. Prompt text is
 // only compared in memory; nothing here leaks into alerts or logs.
@@ -2595,36 +3082,82 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 			continue
 		}
 		sawAction = true
-		rawBlob := ev.Target + " " + ev.ToolInput + " " + ev.Text
-		blob := strings.ReplaceAll(strings.ToLower(rawBlob), `\`, "/")
-		// Collapse doubled separators from JSON-escaped backslashes so
-		// slash-form needles still match (egress keeps the raw blob).
-		collapsedBlob := blob
-		for strings.Contains(collapsedBlob, "//") {
-			collapsedBlob = strings.ReplaceAll(collapsedBlob, "//", "/")
-		}
 		slashTarget := strings.ReplaceAll(ev.Target, `\`, "/")
-		// Sensitive-read and persistence checks run for every non-prompt
-		// kind (file.rename, file.move, file.chmod, and any future kind
-		// included), never an allow-list of kinds.
-		if containsAnyNeedle(collapsedBlob, sensitiveReadNeedles) ||
-			agents.ClassifyPath(slashTarget) == agents.SurfaceCredential {
+		cleanCmd := ""
+		if kind == "command.exec" {
+			cleanCmd = cleanCommandForContext(ev)
+		}
+		toolCmd := ""
+		if kind == "tool.call" || kind == "mcp.call" {
+			if c := toolInputJSONCommand(ev.ToolInput); c != "" {
+				toolCmd = stripContextDataHeredoc(c)
+			}
+		}
+		// Target paths only: written file bodies (ToolInput/Text) are
+		// never scanned, so source text mentioning credential or
+		// persistence strings cannot veto auto-resolution.
+		var pathCandidates []string
+		if kind != "command.exec" && strings.TrimSpace(slashTarget) != "" && !isBareToolVerb(slashTarget) {
+			pathCandidates = append(pathCandidates, slashTarget)
+		}
+		if p := toolInputJSONPath(ev.ToolInput); p != "" {
+			pathCandidates = append(pathCandidates, strings.ReplaceAll(p, `\`, "/"))
+		}
+		if pt, known := extractWriteTarget(ev); known && kind != "command.exec" {
+			pathCandidates = append(pathCandidates, strings.ReplaceAll(pt, `\`, "/"))
+		}
+		collapseSlashes := func(s string) string {
+			for strings.Contains(s, "//") {
+				s = strings.ReplaceAll(s, "//", "/")
+			}
+			return s
+		}
+		collapsedPathBlob := collapseSlashes(strings.ToLower(strings.Join(pathCandidates, " ")))
+		cmdBlobLower := ""
+		if kind == "command.exec" {
+			cmdBlobLower = collapseSlashes(strings.ToLower(strings.ReplaceAll(cleanCmd, `\`, "/")))
+		} else if toolCmd != "" {
+			cmdBlobLower = collapseSlashes(strings.ToLower(strings.ReplaceAll(toolCmd, `\`, "/")))
+		}
+		// Sensitive-read checks: clean command text for command.exec,
+		// target paths only for every other kind.
+		if cmdBlobLower != "" && (containsAnyNeedle(cmdBlobLower, sensitiveReadNeedles) ||
+			agents.ClassifyPath(cleanCmd) == agents.SurfaceCredential ||
+			(toolCmd != "" && agents.ClassifyPath(toolCmd) == agents.SurfaceCredential)) {
 			hasSensRead = true
 		}
-		if p := toolInputJSONPath(ev.ToolInput); p != "" &&
-			agents.ClassifyPath(strings.ReplaceAll(p, `\`, "/")) == agents.SurfaceCredential {
+		if containsAnyNeedle(collapsedPathBlob, sensitiveReadNeedles) {
 			hasSensRead = true
 		}
-		persist := agents.ClassifyPath(slashTarget) == agents.SurfaceOSPersistence ||
-			containsAnyNeedle(collapsedBlob, persistenceNeedles) ||
-			(strings.Contains(blob, "guardrail") && strings.Contains(blob, "disable"))
-		if !persist && strings.Contains(blob, "reg add") &&
-			(strings.Contains(blob, "/run") || strings.Contains(strings.ToLower(rawBlob), `\run`)) {
-			persist = true
+		for _, cand := range pathCandidates {
+			if agents.ClassifyPath(cand) == agents.SurfaceCredential {
+				hasSensRead = true
+			}
 		}
-		if !persist {
-			if pt, known := extractWriteTarget(ev); known &&
-				agents.ClassifyPath(strings.ReplaceAll(pt, `\`, "/")) == agents.SurfaceOSPersistence {
+		persist := containsAnyNeedle(collapsedPathBlob, persistenceNeedles)
+		for _, cand := range pathCandidates {
+			if agents.ClassifyPath(cand) == agents.SurfaceOSPersistence {
+				persist = true
+			}
+		}
+		if cmdBlobLower != "" {
+			if containsAnyNeedle(cmdBlobLower, persistenceNeedles) ||
+				agents.ClassifyPath(cleanCmd) == agents.SurfaceOSPersistence ||
+				(toolCmd != "" && agents.ClassifyPath(toolCmd) == agents.SurfaceOSPersistence) {
+				persist = true
+			}
+			// Real hook-disable primitives only: writing code that merely
+			// mentions guardrails being disabled must never trip this.
+			b := strings.ToLower(cleanCmd)
+			if toolCmd != "" {
+				b = strings.ToLower(toolCmd)
+			}
+			if strings.Contains(b, "numbat hook uninstall") || strings.Contains(b, "numbat hook disable") ||
+				strings.Contains(b, "numbat hook remove") ||
+				(strings.Contains(b, "launchctl unload") && strings.Contains(b, "numbat")) {
+				persist = true
+			}
+			if strings.Contains(b, "reg add") && strings.Contains(strings.ReplaceAll(b, `\`, "/"), "/run") {
 				persist = true
 			}
 		}
@@ -2632,8 +3165,21 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 			hasPersistOrHook = true
 		}
 		switch kind {
-		case "command.exec", "network.indicator", "mcp.call", "tool.call":
-			if eventHasEgress(blob, kind) {
+		case "command.exec":
+			if eventHasEgress(strings.ToLower(strings.ReplaceAll(cleanCmd, `\`, "/")), kind) {
+				hasEgress = true
+			}
+		case "network.indicator":
+			netBlob := strings.ToLower(strings.ReplaceAll(slashTarget+" "+ev.Text, `\`, "/"))
+			if eventHasEgress(netBlob, kind) {
+				hasEgress = true
+			}
+		case "mcp.call", "tool.call":
+			egressParts := append([]string{slashTarget}, pathCandidates...)
+			if toolCmd != "" {
+				egressParts = append(egressParts, toolCmd)
+			}
+			if eventHasEgress(strings.ToLower(strings.ReplaceAll(strings.Join(egressParts, " "), `\`, "/")), kind) {
 				hasEgress = true
 			}
 		}
@@ -2645,11 +3191,7 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 		case "file.read", "tool.result", "command.result", "permission.requested":
 			// Explicitly known read-only kinds.
 		case "command.exec":
-			cmdBlob := rawBlob
-			if c := toolInputJSONCommand(ev.ToolInput); c != "" &&
-				(isBareToolVerb(ev.Target) || strings.TrimSpace(ev.Target) == "") {
-				cmdBlob = c
-			}
+			cmdBlob := cleanCmd
 			if !isVerifiedReadOnlyCommand(cmdBlob) {
 				readOnly = false
 				if targets := extractCommandTargets(cmdBlob); len(targets) > 0 {
@@ -2678,7 +3220,7 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 					handled = true
 				}
 				if c := toolInputJSONCommand(ev.ToolInput); c != "" {
-					if targets := extractCommandTargets(c); len(targets) > 0 {
+					if targets := extractCommandTargets(stripContextDataHeredoc(c)); len(targets) > 0 {
 						extracted = append(extracted, targets...)
 						handled = true
 					}

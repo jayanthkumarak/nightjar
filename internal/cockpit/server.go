@@ -1673,7 +1673,12 @@ func (s *Server) enrichAlertWithData(ctx context.Context, a store.AlertRecord, f
 		}
 		if ea.Guardian != nil {
 			if aligned := ea.Guardian.Noul("aligned"); aligned > 0 && aligned < 0.35 {
-				ea.ThreatBadges = append(ea.ThreatBadges, "Intent Drift")
+				// Intent Drift only on live, non-benign alerts: never badge
+				// auto-resolved rows, and require malicious prob or a
+				// non-benign tactic so benign low-aligned sessions stay clean.
+				if !ea.AutoResolved && ea.ResolutionStatus != store.AlertResolutionAutoResolved && (ea.MaliciousProb >= 0.50 || (ea.PrimaryTactic != "" && !strings.EqualFold(ea.PrimaryTactic, "benign"))) {
+					ea.ThreatBadges = append(ea.ThreatBadges, "Intent Drift")
+				}
 			}
 			if ea.Guardian.Mode == "web_grounding" {
 				ea.ThreatBadges = append(ea.ThreatBadges, "Web Grounded")

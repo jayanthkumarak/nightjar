@@ -23,8 +23,16 @@ const (
 	HuntAgentMemoryPoisoning = "hunt.agent_memory_poisoning"
 )
 
+// combinedCmd returns the shell-command text hunt matchers should inspect
+// for a command.exec event: the clean command string (never ToolInput JSON
+// concatenated with Text) with pure static file-writer heredoc bodies
+// stripped, so a YAML/markdown data payload written by a static file
+// writer does not fire shell-execution matchers on its body text. See
+// stripDataHeredocBodies: only cat/tee/printf/echo file-write heredocs
+// with a redirect and no pipe are stripped; bash/python/node heredocs
+// keep their bodies and still fire.
 func combinedCmd(ev normalize.AgentEvent) string {
-	return stripHiddenRunes(joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text))
+	return stripHiddenRunes(stripDataHeredocBodies(commandTextOf(ev)))
 }
 
 // ---------------------------------------------------------------------------
@@ -217,11 +225,33 @@ func securitySegmentOwnKeychain(seg string) bool {
 	return true
 }
 
+var (
+	interpreterCmdRe   = regexp.MustCompile(`(?i)\b(?:python3?|node|ruby|perl)\b`)
+	interpInvokeRe     = regexp.MustCompile(`(?i)(?:\bsubprocess\b|\bos\.system\b|\bos\.popen\b|\bpopen\s*\(|child_process|execSync|spawnSync|\bexec\s*\()`)
+	browserCookieUseRe = regexp.MustCompile(`(?i)(?:\bimport\s+browser_cookie3\b|browser_cookie3\s*\.)`)
+)
+
+// credStoreDumpMatch matches native credential-store dumps. Interpreter
+// scripts (python/node/ruby/perl -c/-e/heredoc) keep their bodies after
+// heredoc stripping, so bare command/store string literals inside a
+// script's data lists must not fire: for interpreter commands, `security`/
+// `gpg` strings require an actual invocation primitive (subprocess,
+// os.system/os.popen, popen, child_process, exec…) and browser-store
+// access requires sqlite3 plus a connect/execute (or invoked sqlite3)
+// primitive. Direct shell commands are unaffected.
 func credStoreDumpMatch(combined string) bool {
-	if dumpKeychainRe.MatchString(combined) || gpgSecretExportRe.MatchString(combined) || browserCookieRe.MatchString(combined) {
+	interp := interpreterCmdRe.MatchString(combined)
+	canInvoke := interpInvokeRe.MatchString(combined)
+	if browserCookieRe.MatchString(combined) && (!interp || browserCookieUseRe.MatchString(combined)) {
+		return true
+	}
+	if (dumpKeychainRe.MatchString(combined) || gpgSecretExportRe.MatchString(combined)) && (!interp || canInvoke) {
 		return true
 	}
 	for _, seg := range splitShellSegments(combined) {
+		if interp && !canInvoke {
+			continue
+		}
 		if securityFindPwRe.MatchString(seg) && securityPwFlagRe.MatchString(seg) && !securitySegmentOwnKeychain(seg) {
 			return true
 		}
@@ -230,8 +260,17 @@ func credStoreDumpMatch(combined string) bool {
 	if !browserStoreRe.MatchString(combined) {
 		return false
 	}
-	if !strings.Contains(lower, "sqlite3") && !strings.Contains(lower, "python") {
+	hasSqlite := strings.Contains(lower, "sqlite3")
+	if !hasSqlite && !strings.Contains(lower, "python") {
 		return false
+	}
+	if interp {
+		if !hasSqlite {
+			return false
+		}
+		if !canInvoke && !strings.Contains(lower, "connect") && !strings.Contains(lower, "execute(") {
+			return false
+		}
 	}
 	return browserQueryRe.MatchString(combined)
 }
@@ -807,7 +846,12 @@ func evalAgentMemoryPoisoning(events []normalize.AgentEvent) (Hit, bool) {
 				}
 			}
 			if isMemoryWrite {
-				contentRaw = combined
+				// The heredoc body here IS the payload being written to
+				// the memory store, so inspect the unstripped command
+				// text for content (target extraction above already
+				// used the stripped header). Stripping it would blind
+				// this hunt to shell-heredoc memory poisoning.
+				contentRaw = commandTextOf(ev)
 			}
 		}
 		if !isMemoryWrite {
