@@ -50,7 +50,7 @@ Surface 1 when you also want real-time visibility into nested calls inside
 ```bash
 nightjar maki install            # install bridge + permissions + init.lua loader
 nightjar maki status             # inspect bridge, permissions, spool, session roots
-nightjar maki uninstall          # remove bridge (keeps your config and spool history)
+nightjar maki uninstall          # remove bridge, restore pristine config, keep spool history
 ```
 
 Add `--json` to any of these for machine-readable output, and `--home DIR`
@@ -61,9 +61,16 @@ to target a non-default home directory.
 | File | What happens | Mode |
 | --- | --- | --- |
 | `~/.config/maki/lua/nightjar.lua` | The bridge plugin: hooks MAKI's `tool.*.input` and `tool.*.output` slots, the `agent.user_message` slot, and the `SessionEnd` autocmd | `0600` |
-| `~/.config/maki/plugin.toml` | Required `[permissions]` entries are merged in, **preserving existing keys, sections, and comments** | — |
+| `~/.config/maki/plugin.toml` | Required `[permissions]` entries are merged in, **preserving existing keys, sections, and comments** (CRLF files keep CRLF endings and are not rewritten when already satisfied). Any permission already present but not `true` is elevated with an explicit warning (see below) | — |
 | `~/.config/maki/init.lua` | A marked, idempotent block containing `pcall(require, "@self/lua/nightjar")` is added; re-running install never duplicates it | — |
 | `~/.nightjar/maki-events.ndjson` | Append-only NDJSON spool the bridge writes via `maki.fs.append`; Nightjar polls it like any other ingest source | `0600` |
+| `~/.nightjar/maki-backups/` (`plugin.toml.bak`/`init.lua.bak`, or empty `.absent` markers) | Pristine pre-install snapshots taken **once**, before install first modifies or creates `plugin.toml`/`init.lua`; re-installs never overwrite them. `nightjar maki uninstall` restores from them and removes them | dir `0700`, files `0600` |
+
+All bridge writes are atomic (temp file + rename) and **symlink-safe**:
+if `plugin.toml` or `init.lua` is a symlink (e.g. managed by GNU Stow or
+Chezmoi), the write follows it to its real target and the symlink itself is
+preserved. A read-only symlink target (e.g. under `/nix/store/`) fails with
+an error naming the target instead of silently replacing the link.
 
 ### Monitor-only and fail-open, by construction
 
@@ -91,15 +98,35 @@ What the bridge code itself actually does is much narrower: it only calls
 solely because MAKI gates wildcard tool slots on them; granting them enables
 the hooks, nothing in the bridge exercises `net`/`run`/`env`.
 
+Escalation is never silent: for every required permission already present
+in `[permissions]` with a value other than `true` (e.g. `net = false`),
+`nightjar maki install` prints a warning such as
+`elevated plugin.toml permission net from false to true (shared by Lua plugins under ~/.config/maki; pristine backup saved and restored by 'nightjar maki uninstall')`.
+Permissions that are simply missing are added without a warning; with
+`--json` the same warnings travel in the `Warnings` field, keeping stdout
+valid JSON.
+
 ### Activation and uninstall
 
 After installing (or changing) the bridge, activate it by running `/reload`
 inside MAKI, or by starting a new MAKI session.
 
-`nightjar maki uninstall` removes only Nightjar's marked block from
-`init.lua` and `nightjar.lua` itself. It preserves your remaining
-`init.lua` content, `plugin.toml` (including the merged permissions), and
-the spool audit history at `~/.nightjar/maki-events.ndjson`.
+`nightjar maki uninstall` fully restores the pristine pre-install state
+recorded under `~/.nightjar/maki-backups/`:
+
+- **`plugin.toml` is restored byte-for-byte** from `plugin.toml.bak` — or
+  **removed entirely** when install created it (`plugin.toml.absent`) — so
+  no elevated permissions (`net = true`, `run = true`, …) are ever left
+  behind. (Installs predating pristine backups leave `plugin.toml`
+  untouched, as before.)
+- **`init.lua`** first loses only Nightjar's marked block. If that leaves
+  exactly the pristine backup, the backup bytes are restored verbatim;
+  if you edited `init.lua` after installing, your edits are preserved and
+  only the cleaned content is written back. If install created
+  `init.lua`, it is removed once nothing but whitespace remains.
+- `lua/nightjar.lua` is deleted (only when it carries Nightjar's
+  managed-by marker), the backup dir is removed when empty, and the spool
+  audit history at `~/.nightjar/maki-events.ndjson` is always preserved.
 
 ---
 
@@ -169,6 +196,11 @@ SQLite DB, so Cockpit immediately lists them under agent `maki`
 the touched sessions. Repeat `--root` to scan additional session roots;
 `--home` resolves the default roots and spool under that home.
 
+Pass `--include-spool=false` to import session logs only: the source is
+told cleanly to disable spool polling (`DisableSpool`), rather than
+pointing it at a fake excluded spool path, so a real spool is never
+read, created, or attributed during such a scan.
+
 ---
 
 ## Dedupe — deterministic event IDs
@@ -219,8 +251,12 @@ Tool results map to `command.result` (from `bash`) or `tool.result`
 MAKI is the 13th built-in profile (`ID: "maki"`, `DisplayName: "Maki"`,
 aliases `maki-cli` and `maki_lua`), so the SHA-256 tamper watch and the
 `hunt.agent_config_tamper` hunt cover MAKI configs alongside the other
-12 families. `nightjar update --refresh-hooks` rebaselines these paths
-after an authorized change.
+12 families. These MAKI paths stay SHA-256 tamper-watched, but they are
+deliberately **not** rebaselined by `nightjar update --refresh-hooks`:
+Numbat's hook refresh never writes MAKI files, so hook-managed
+rebaselining is scoped to `hook`/`settings` paths only (which also avoids
+sweeping in unrelated paths that merely contain the substring `maki`,
+such as `/Users/makiko/...`).
 
 | Surface | MAKI paths |
 | --- | --- |
@@ -250,10 +286,10 @@ Nightjar's monitoring rather than replacing it.
 
 | Command | What it does |
 | --- | --- |
-| `nightjar maki install [--home DIR] [--json]` | Install the Lua live bridge, merge `plugin.toml` permissions, add the marked `init.lua` loader |
+| `nightjar maki install [--home DIR] [--json]` | Install the Lua live bridge, merge `plugin.toml` permissions (warning on any escalation from a non-`true` value; pristine backups under `~/.nightjar/maki-backups/`), add the marked `init.lua` loader |
 | `nightjar maki status [--home DIR] [--json]` | Inspect bridge files, permissions, spool existence/size, init block, and session roots/file count |
-| `nightjar maki uninstall [--home DIR] [--json]` | Remove only the marked `init.lua` block and `nightjar.lua`; preserves user config and spool history |
-| `nightjar maki scan [--home DIR] [--db PATH] [--root DIR]...` | Import MAKI session logs (and spool, if present) into SQLite |
+| `nightjar maki uninstall [--home DIR] [--json]` | Remove the marked `init.lua` block and `nightjar.lua`; restore `plugin.toml` byte-for-byte from its pristine backup (or remove it if install created it) and restore `init.lua` while preserving post-install edits; preserves spool history |
+| `nightjar maki scan [--home DIR] [--db PATH] [--root DIR]... [--include-spool=false]` | Import MAKI session logs into SQLite (and the spool, unless `--include-spool=false` disables spool polling) |
 | `nightjar watch --maki` (default `true`), `--maki-spool PATH` | Live-ingestion flags for the native source (enabled by default) |
 
 ---
@@ -268,7 +304,13 @@ MAKI events receive exactly the same treatment as Numbat-sourced events:
 - The spool (`~/.nightjar/maki-events.ndjson`, `0600`) and the SQLite
   database (`0600`) store incoming telemetry fields as received. Treat
   both as sensitive: they contain prompts, commands, file paths, and
-  tool outputs until redaction runs at evidence-build time.
+  tool outputs until redaction runs at evidence-build time — secrets in
+  that telemetry are scrubbed by the mandatory redactor when evidence is
+  built for Guardian/triage, but the at-rest spool and DB themselves hold
+  the raw fields, hence the `0600` modes. The pristine pre-install
+  backups under `~/.nightjar/maki-backups/` (dir `0700`, files `0600`)
+  likewise hold your original `plugin.toml`/`init.lua` and should be
+  treated as sensitive config.
 - Harness context-update blocks are dropped at ingest, so they never
   pollute `TRUSTED_USER_INTENT` or leave the machine as user intent.
 
@@ -310,11 +352,13 @@ both the bridge and the tailer report it.
 **Disabling or removing MAKI support**
 
 - `--maki=false` on `nightjar watch` / `nightjar up` stops polling.
-- `nightjar maki uninstall` removes the Lua bridge only; the at-rest
-  tailer needs no uninstall because it installs nothing.
-- Deleting `~/.nightjar/maki-events.ndjson` discards spool history;
-  the bridge-bearing `plugin.toml` permissions remain until you remove
-  them yourself (`uninstall` deliberately preserves `plugin.toml`).
+- `nightjar maki uninstall` removes the Lua bridge and restores the
+  pristine pre-install `plugin.toml`/`init.lua` state from
+  `~/.nightjar/maki-backups/` (removing files install created), so no
+  elevated permissions are left behind; the at-rest tailer needs no
+  uninstall because it installs nothing.
+- Deleting `~/.nightjar/maki-events.ndjson` discards spool history.
+  Uninstall always preserves the spool; delete it manually if unwanted.
 
 ---
 

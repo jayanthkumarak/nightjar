@@ -2,6 +2,7 @@ package maki
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,8 +110,18 @@ func bridgeEscapeLuaString(s string) string {
 }
 
 // bridgeWriteFileAtomic writes content to a temp file in the same directory
-// and renames it over path, so readers never see a partial file.
+// and renames it over path, so readers never see a partial file. If path is
+// a symlink, the write follows it to its real target (preserving the symlink
+// itself, e.g. for GNU Stow / Chezmoi managed configs) and the temp file is
+// created in the target's directory.
 func bridgeWriteFileAtomic(path string, content []byte, perm os.FileMode) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("maki: resolve symlink %s: %w", path, err)
+		}
+		return bridgeWriteFileAtomic(target, content, perm)
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".nightjar-*.tmp")
 	if err != nil {
@@ -135,7 +146,7 @@ func bridgeWriteFileAtomic(path string, content []byte, perm os.FileMode) error 
 // bridgeTOMLSectionName returns the section name for a header line such as
 // "[permissions]" (optionally followed by a comment), if line is one.
 func bridgeTOMLSectionName(line string) (string, bool) {
-	t := strings.TrimSpace(line)
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 	if !strings.HasPrefix(t, "[") || strings.HasPrefix(t, "[[") {
 		return "", false
 	}
@@ -150,7 +161,7 @@ func bridgeTOMLSectionName(line string) (string, bool) {
 // lines without '=' report ok=false. A trailing comment is stripped from
 // bare (unquoted) values.
 func bridgeTOMLKeyValue(line string) (key, value string, ok bool) {
-	t := strings.TrimSpace(line)
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 	if t == "" || strings.HasPrefix(t, "#") {
 		return "", "", false
 	}
@@ -159,10 +170,10 @@ func bridgeTOMLKeyValue(line string) (key, value string, ok bool) {
 		return "", "", false
 	}
 	key = strings.Trim(strings.TrimSpace(t[:eq]), "\"'")
-	value = strings.TrimSpace(t[eq+1:])
+	value = strings.TrimSuffix(strings.TrimSpace(t[eq+1:]), "\r")
 	if !strings.HasPrefix(value, "\"") {
 		if hash := strings.Index(value, "#"); hash >= 0 {
-			value = strings.TrimSpace(value[:hash])
+			value = strings.TrimSuffix(strings.TrimSpace(value[:hash]), "\r")
 		}
 	}
 	return key, value, true
@@ -180,6 +191,7 @@ func bridgeRequiredPermission(key string) bool {
 // bridgeReplacementPermissionLine rewrites a permission assignment to
 // `key = true`, preserving any trailing comment.
 func bridgeReplacementPermissionLine(line, key string) string {
+	line = strings.TrimSuffix(line, "\r")
 	suffix := ""
 	if hash := strings.Index(line, "#"); hash >= 0 {
 		suffix = " " + strings.TrimSpace(line[hash:])
@@ -191,7 +203,19 @@ func bridgeReplacementPermissionLine(line, key string) string {
 // [permissions] section of content, preserving every other line verbatim.
 // It is idempotent: applying it to its own output returns that output.
 func bridgeUpdatePermissionsTOML(content string) string {
-	lines := strings.Split(content, "\n")
+	// Preserve CRLF line endings: strip the trailing \r from each line for
+	// parsing, then re-join with the detected separator so a CRLF file
+	// round-trips byte-identically when no change is needed.
+	hasCRLF := strings.Contains(content, "\r\n")
+	sep := "\n"
+	if hasCRLF {
+		sep = "\r\n"
+	}
+	rawLines := strings.Split(content, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		lines = append(lines, strings.TrimSuffix(l, "\r"))
+	}
 
 	present := map[string]bool{}
 	permFound := false
@@ -224,7 +248,7 @@ func bridgeUpdatePermissionsTOML(content string) string {
 		}
 	}
 	if permFound && len(missing) == 0 {
-		return strings.Join(lines, "\n")
+		return strings.Join(lines, sep)
 	}
 
 	if !permFound {
@@ -241,7 +265,7 @@ func bridgeUpdatePermissionsTOML(content string) string {
 		for _, key := range missing {
 			lines = append(lines, key+" = true")
 		}
-		return strings.Join(lines, "\n") + "\n"
+		return strings.Join(lines, sep) + sep
 	}
 
 	// [permissions] exists: insert missing keys before the next section
@@ -271,9 +295,9 @@ func bridgeUpdatePermissionsTOML(content string) string {
 	merged = append(merged, lines[:insertAt]...)
 	merged = append(merged, insert...)
 	merged = append(merged, lines[insertAt:]...)
-	result := strings.Join(merged, "\n")
+	result := strings.Join(merged, sep)
 	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
+		result += sep
 	}
 	return result
 }
@@ -370,6 +394,78 @@ func bridgeExistingMode(path string) os.FileMode {
 	return 0o600
 }
 
+// bridgeBackupDir is the pristine pre-install backup directory. InstallBridge
+// snapshots plugin.toml/init.lua here (or records their absence) exactly
+// once, so UninstallBridge can restore the pre-install state byte-for-byte
+// with no leftover elevated permissions.
+func bridgeBackupDir(homeDir string) string {
+	return filepath.Join(homeDir, ".nightjar", "maki-backups")
+}
+
+func bridgePathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// bridgeSavePristineBackup records the pre-install state of targetPath under
+// base ("plugin.toml" or "init.lua") in the backup dir, unless a snapshot
+// or absence marker already exists (re-installs never overwrite the pristine
+// copy): existing files are copied byte-for-byte to base+".bak" (0600);
+// absent files get an empty base+".absent" marker (0600).
+func bridgeSavePristineBackup(homeDir, targetPath, base string) error {
+	dir := bridgeBackupDir(homeDir)
+	bakPath := filepath.Join(dir, base+".bak")
+	absentPath := filepath.Join(dir, base+".absent")
+	if _, err := os.Stat(bakPath); err == nil {
+		return nil
+	}
+	if _, err := os.Stat(absentPath); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(targetPath)
+	if err == nil {
+		return bridgeWriteFileAtomic(bakPath, data, 0o600)
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	return bridgeWriteFileAtomic(absentPath, nil, 0o600)
+}
+
+// bridgeEscalatedPermissionWarnings reports every required permission that
+// is already present in [permissions] with a value other than true, so
+// InstallBridge can warn explicitly before elevating it.
+func bridgeEscalatedPermissionWarnings(content string) []string {
+	present := map[string]string{}
+	inPerm := false
+	for _, line := range strings.Split(content, "\n") {
+		if name, isSection := bridgeTOMLSectionName(line); isSection {
+			inPerm = name == "permissions"
+			continue
+		}
+		if !inPerm {
+			continue
+		}
+		key, value, ok := bridgeTOMLKeyValue(line)
+		if !ok || !bridgeRequiredPermission(key) {
+			continue
+		}
+		if _, seen := present[key]; !seen {
+			present[key] = value
+		}
+	}
+	var warnings []string
+	for _, key := range bridgeRequiredPermissions {
+		if prev, ok := present[key]; ok && prev != "true" {
+			warnings = append(warnings, fmt.Sprintf("elevated plugin.toml permission %s from %s to true (shared by Lua plugins under ~/.config/maki; pristine backup saved and restored by 'nightjar maki uninstall')", key, prev))
+		}
+	}
+	return warnings
+}
+
 // InstallBridge installs the MAKI Lua bridge under homeDir: it creates the
 // spool file (0600, never truncating an existing one), writes
 // lua/nightjar.lua with the spool path substituted, merges the required
@@ -423,6 +519,10 @@ func InstallBridge(homeDir string) (*InstallResult, error) {
 		}
 		tomlOriginal = string(data)
 	}
+	if err := bridgeSavePristineBackup(homeDir, pluginTOMLPath, "plugin.toml"); err != nil {
+		return nil, err
+	}
+	warnings := bridgeEscalatedPermissionWarnings(tomlOriginal)
 	tomlUpdated := bridgeUpdatePermissionsTOML(tomlOriginal)
 	permissionsUpdated := tomlUpdated != tomlOriginal
 	if permissionsUpdated || !tomlExists {
@@ -445,6 +545,9 @@ func InstallBridge(homeDir string) (*InstallResult, error) {
 		}
 		initOriginal = string(data)
 	}
+	if err := bridgeSavePristineBackup(homeDir, initLuaPath, "init.lua"); err != nil {
+		return nil, err
+	}
 	initUpdated, initAdded := bridgeUpdateInitLua(initOriginal)
 	if initUpdated != initOriginal || !initExists {
 		if err := bridgeWriteFileAtomic(initLuaPath, []byte(initUpdated), bridgeExistingMode(initLuaPath)); err != nil {
@@ -459,27 +562,93 @@ func InstallBridge(homeDir string) (*InstallResult, error) {
 		SpoolPath:          spoolPath,
 		InitBlockAdded:     initAdded,
 		PermissionsUpdated: permissionsUpdated,
+		Warnings:           warnings,
 	}, nil
 }
 
-// UninstallBridge removes the marked loader block from init.lua and deletes
-// lua/nightjar.lua only when it carries the Nightjar managed-by marker. The
-// spool file (audit history) and plugin.toml permissions are preserved.
+// UninstallBridge removes the bridge and restores the pristine pre-install
+// state recorded by InstallBridge: plugin.toml is restored byte-for-byte
+// from its backup (or removed when install created it), leaving no elevated
+// permissions behind; init.lua loses only the marked block, restoring the
+// pristine backup when no post-install edits were made and otherwise
+// preserving those edits. lua/nightjar.lua is deleted only when it carries
+// the Nightjar managed-by marker. The spool file (audit history) is
+// preserved. Users who installed before pristine backups existed keep the
+// legacy behaviour (plugin.toml untouched).
 func UninstallBridge(homeDir string) error {
 	if strings.TrimSpace(homeDir) == "" {
 		return errors.New("maki: homeDir is required")
 	}
+	backupDir := bridgeBackupDir(homeDir)
 
-	initLuaPath := bridgeInitLuaPath(homeDir)
-	if data, err := os.ReadFile(initLuaPath); err == nil {
-		updated, changed := bridgeRemoveInitBlock(string(data))
-		if changed {
-			if err := bridgeWriteFileAtomic(initLuaPath, []byte(updated), bridgeExistingMode(initLuaPath)); err != nil {
-				return err
-			}
+	// plugin.toml: full restoration from the pristine snapshot.
+	pluginTOMLPath := bridgePluginTOMLPath(homeDir)
+	tomlBak := filepath.Join(backupDir, "plugin.toml.bak")
+	tomlAbsent := filepath.Join(backupDir, "plugin.toml.absent")
+	if data, err := os.ReadFile(tomlBak); err == nil {
+		if err := bridgeWriteFileAtomic(pluginTOMLPath, data, bridgeExistingMode(pluginTOMLPath)); err != nil {
+			return err
+		}
+		if err := os.Remove(tomlBak); err != nil && !os.IsNotExist(err) {
+			return err
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	} else if bridgePathExists(tomlAbsent) {
+		if err := os.Remove(pluginTOMLPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Remove(tomlAbsent); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	// init.lua: strip our marked block first so post-install user edits
+	// survive; restore the pristine backup only when nothing else changed.
+	initLuaPath := bridgeInitLuaPath(homeDir)
+	current := ""
+	initExists := false
+	if data, err := os.ReadFile(initLuaPath); err == nil {
+		current, initExists = string(data), true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	cleaned, blockChanged := bridgeRemoveInitBlock(current)
+	initBak := filepath.Join(backupDir, "init.lua.bak")
+	initAbsent := filepath.Join(backupDir, "init.lua.absent")
+	if data, err := os.ReadFile(initBak); err == nil {
+		desired := cleaned
+		if cleaned == string(data) {
+			desired = string(data)
+		}
+		if !initExists || desired != current {
+			if err := bridgeWriteFileAtomic(initLuaPath, []byte(desired), bridgeExistingMode(initLuaPath)); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(initBak); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if bridgePathExists(initAbsent) {
+		if strings.TrimSpace(cleaned) == "" {
+			if err := os.Remove(initLuaPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if !initExists || cleaned != current {
+			if err := bridgeWriteFileAtomic(initLuaPath, []byte(cleaned), bridgeExistingMode(initLuaPath)); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(initAbsent); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if blockChanged {
+		// Legacy installs (no backup): just remove the marked block.
+		if err := bridgeWriteFileAtomic(initLuaPath, []byte(cleaned), bridgeExistingMode(initLuaPath)); err != nil {
+			return err
+		}
 	}
 
 	pluginPath := bridgePluginPath(homeDir)
@@ -492,6 +661,9 @@ func UninstallBridge(homeDir string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	// Drop the backup dir when empty; a non-empty dir (e.g. user files)
+	// is left alone.
+	_ = os.Remove(backupDir)
 	return nil
 }
 

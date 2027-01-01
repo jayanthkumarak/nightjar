@@ -18,7 +18,6 @@ const BridgeLuaSource = `-- Managed by Nightjar (maki support)
 local SPOOL = "__NIGHTJAR_SPOOL_PATH__"
 
 local counter = 0
-local prompt_counts = {}
 
 local BUILTINS = {
   bash = true, read = true, write = true, edit = true, webfetch = true,
@@ -46,6 +45,18 @@ local function now_iso()
     return v
   end
   return ""
+end
+
+local function scrub_secrets(s)
+  if type(s) ~= "string" or s == "" then
+    return s
+  end
+  s = s:gsub("AKIA[%w_%-]+", "[REDACTED]")
+  s = s:gsub("sk%-[%w_%-]+", "[REDACTED]")
+  s = s:gsub("pplx%-[%w_%-]+", "[REDACTED]")
+  s = s:gsub("ghp_[%w]+", "[REDACTED]")
+  s = s:gsub("%-+BEGIN[%u ]*%-+", "[REDACTED]")
+  return s
 end
 
 local function emit(record)
@@ -103,7 +114,7 @@ local function encode_input(input)
   if not enc then
     return ""
   end
-  return enc:sub(1, 8192)
+  return scrub_secrets(enc:sub(1, 8192))
 end
 
 local function base_record(sid, event_id, event_type, tool)
@@ -114,7 +125,7 @@ local function base_record(sid, event_id, event_type, tool)
     event_id = event_id,
     session_id = sid,
     parent_session_id = "",
-    session_tree_id = "",
+    session_tree_id = sid,
     timestamp = now_iso(),
     ts_unix = now_unix(),
     event_type = event_type,
@@ -196,7 +207,7 @@ maki.api.set_slot("tool.*.output", function(prev, out, ctx)
     rec.mcp_tool = mcp_tool
     rec.tool_input = encode_input(inp)
     if type(out) == "table" and type(out.text) == "string" then
-      rec.tool_result = out.text:sub(1, 8192)
+      rec.tool_result = scrub_secrets(out.text:sub(1, 8192))
     end
     rec.is_error = type(out) == "table" and out.is_error == true
     rec.exit_code = 0
@@ -215,16 +226,23 @@ maki.api.set_slot("agent.user_message", function(prev, msg, ctx)
     if type(msg) == "table" and type(msg.text) == "string" then
       text = msg.text
     end
+    text = text:match("^%s*(.-)%s*$") or text
+    if text == "" then
+      return
+    end
+    local head = text:sub(1, 17)
+    -- Decimal escapes 60/62 are the angle brackets framing the tag name.
+    if head == "\60system-reminder\62" then
+      return
+    end
     if text:sub(1, 16) == "<context-update>" then
       return
     end
     local sid = ctx_string(ctx, "session_id")
-    local idx = prompt_counts[sid] or 0
-    prompt_counts[sid] = idx + 1
     local rec = base_record(sid, "", "prompt.user", "")
     rec.event_id = ""
-    rec.prompt_index = idx
-    rec.content_preview = text:sub(1, 8192)
+    rec.session_tree_id = sid
+    rec.content_preview = text:sub(1, 16384)
     rec.model = ctx_string(ctx, "model")
     emit(rec)
   end)

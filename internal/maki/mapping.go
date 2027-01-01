@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -87,13 +86,27 @@ type MappedEvent struct {
 	IsError         bool
 }
 
+// NormalizePromptText trims surrounding whitespace and truncates UTF-8-safely
+// to normalize.MaxToolFieldBytes (8192 bytes). Both live spool and at-rest
+// parser MUST apply this exact normalization before hashing/display.
+func NormalizePromptText(s string) string {
+	s = strings.TrimSpace(s)
+	return truncateUTF8(s, normalize.MaxToolFieldBytes)
+}
+
 // DeterministicPromptEventID returns the shared prompt event ID both the
-// Lua bridge and the session tailer compute for the n-th (0-based) human
-// prompt in a session: "maki_prompt_" + hex(sha256(sessionID|index|text))[:16].
-// Identical inputs yield identical IDs, so bridge and tailer deduplicate.
+// Lua bridge and the session tailer compute for a human prompt in a
+// session: "maki_prompt_" + hex(sha256(sessionID|normalizedText))[:16].
+// It is content-addressed: promptIndex is ignored so resumed sessions and
+// Lua /reload counter resets never create duplicate prompt rows, and
+// events.dedupe_key deduplicates identical normalized prompts within a
+// session. Identical inputs yield identical IDs, so bridge and tailer
+// deduplicate.
 func DeterministicPromptEventID(sessionID, text string, promptIndex int) string {
-	sum := sha256.Sum256([]byte(sessionID + "|" + strconv.Itoa(promptIndex) + "|" + text))
-	return "maki_prompt_" + hex.EncodeToString(sum[:])[:16]
+	_ = promptIndex
+	norm := NormalizePromptText(text)
+	sum := sha256.Sum256([]byte(sessionID + "|" + norm))
+	return "maki_prompt_" + hex.EncodeToString(sum[:8])
 }
 
 // MapToolCall classifies a MAKI tool call into a Nightjar kind and target.

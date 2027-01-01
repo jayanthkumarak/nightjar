@@ -135,8 +135,9 @@ func TestRunMakiInstallStatusUninstall(t *testing.T) {
 		t.Fatalf("text status still shows install tip:\n%s", out)
 	}
 
-	// Uninstall removes the plugin + init block but preserves spool
-	// history and leaves plugin.toml untouched.
+	// Uninstall removes the plugin + init block, preserves spool
+	// history, and restores plugin.toml from its pristine backup
+	// (this home had no pre-existing plugin.toml, so it is removed).
 	if err := os.MkdirAll(filepath.Dir(spoolPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +153,9 @@ func TestRunMakiInstallStatusUninstall(t *testing.T) {
 	}
 	if !strings.Contains(out, "preserved") {
 		t.Fatalf("uninstall output should note spool preservation:\n%s", out)
+	}
+	if !strings.Contains(out, "pristine backup") {
+		t.Fatalf("uninstall output should note plugin.toml pristine-backup restoration:\n%s", out)
 	}
 	if _, err := os.Stat(pluginPath); !os.IsNotExist(err) {
 		t.Fatalf("plugin still present after uninstall (stat err = %v)", err)
@@ -169,8 +173,8 @@ func TestRunMakiInstallStatusUninstall(t *testing.T) {
 	if string(spoolData) != sentinel {
 		t.Fatalf("spool altered by uninstall: %q, want %q", spoolData, sentinel)
 	}
-	if _, err := os.Stat(pluginTOMLPath); err != nil {
-		t.Fatalf("plugin.toml should be left untouched by uninstall: %v", err)
+	if _, err := os.Stat(pluginTOMLPath); !os.IsNotExist(err) {
+		t.Fatalf("plugin.toml should be removed by uninstall when install created it (pristine absent state restored, no leftover elevated permissions), stat err = %v", err)
 	}
 
 	// Status after uninstall shows the tip again.
@@ -349,8 +353,13 @@ func TestMakiWatchCandidatesAndHookManagedPaths(t *testing.T) {
 		t.Fatalf("maki init.lua candidate count = %d after re-append, want 1", count)
 	}
 
-	// MAKI bridge/config files are hook-managed for --refresh-hooks
-	// rebaseline; unrelated files are not swept in.
+	// MAKI paths are NOT hook-managed for --refresh-hooks rebaseline:
+	// Numbat's hook refresh never writes MAKI files. They remain
+	// SHA-256 tamper-watched (wantPresent above) but must not be
+	// rebaselined by a hook refresh, and a broad "maki" substring must
+	// not sweep in unrelated paths such as /Users/makiko/...
+	makikoPath := filepath.Join(string(filepath.Separator), "Users", "makiko", "project", "README.md")
+	hookPath := filepath.Join(home, ".config", "other", "hook-config.json")
 	managedInput := append([]string{
 		filepath.Join(home, ".config", "maki", "lua", "nightjar.lua"),
 		filepath.Join(home, ".config", "other", "plugin.toml"),
@@ -358,19 +367,30 @@ func TestMakiWatchCandidatesAndHookManagedPaths(t *testing.T) {
 		filepath.Join(home, ".claude", "settings.json"),
 		filepath.Join(repo, "README.md"),
 		filepath.Join(repo, "notes.txt"),
+		hookPath,
+		makikoPath,
 	}, wantPresent...)
 	managed := hookManagedPaths(managedInput)
 	managedSet := make(map[string]bool, len(managed))
 	for _, p := range managed {
 		managedSet[p] = true
 	}
-	for _, want := range wantPresent {
-		if !managedSet[want] {
-			t.Errorf("hookManagedPaths missing maki path %q (got %v)", want, managed)
+	for _, makiPath := range wantPresent {
+		if managedSet[makiPath] {
+			t.Errorf("hookManagedPaths wrongly includes maki path %q (got %v)", makiPath, managed)
 		}
+	}
+	if managedSet[filepath.Join(home, ".config", "maki", "lua", "nightjar.lua")] {
+		t.Errorf("hookManagedPaths wrongly includes maki bridge plugin path (got %v)", managed)
+	}
+	if managedSet[makikoPath] {
+		t.Errorf("hookManagedPaths wrongly includes %q via broad maki substring (got %v)", makikoPath, managed)
 	}
 	if !managedSet[filepath.Join(home, ".claude", "settings.json")] {
 		t.Errorf("hookManagedPaths lost existing settings.json handling (got %v)", managed)
+	}
+	if !managedSet[hookPath] {
+		t.Errorf("hookManagedPaths lost existing hook handling (got %v)", managed)
 	}
 	for _, unwanted := range []string{filepath.Join(home, ".config", "other", "init.lua"), filepath.Join(home, ".config", "other", "plugin.toml"), filepath.Join(repo, "README.md"), filepath.Join(repo, "notes.txt")} {
 		if managedSet[unwanted] {

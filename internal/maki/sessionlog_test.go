@@ -212,3 +212,40 @@ func TestSessionLogParserSubBeforeHeader(t *testing.T) {
 		t.Errorf("TS = %v, want %v", ev.TS, want)
 	}
 }
+
+func TestSessionLogParserSystemReminderSkippedAndGetters(t *testing.T) {
+	p := NewSessionLogParser("/tmp/sessions/x.jsonl")
+	fallback := time.Unix(1700000000, 0).UTC()
+	if !p.LastTS().IsZero() {
+		t.Errorf("LastTS before any event = %v, want zero", p.LastTS())
+	}
+	if ts, ok := p.UpdatedAt(); ok || !ts.IsZero() {
+		t.Errorf("UpdatedAt before meta = %v, %v, want zero, false", ts, ok)
+	}
+	lines := []string{
+		`{"t":"header","v":3,"id":"11111111-1111-1111-1111-111111111111","model":"anthropic/claude-sonnet-4-5","cwd":"/abs/project","created_at":1760000000}`,
+		`{"t":"meta","title":"t","updated_at":1760000123}`,
+		`{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"\u003csystem-reminder>ignored reminder\u003c/system-reminder>"}],"kind":{}}}`,
+		`{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"\u003ccontext-update>ignored context\u003c/context-update>"}],"kind":{}}}`,
+		`{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"  real prompt  "}],"kind":{}}}`,
+	}
+	events := feedAll(p, lines, fallback)
+	if len(events) != 1 {
+		t.Fatalf("events = %+v, want only the real prompt", events)
+	}
+	ev := events[0]
+	if ev.Kind != "prompt.user" || ev.Text != "real prompt" {
+		t.Errorf("prompt = %+v, want normalized real prompt", ev)
+	}
+	wantTS := time.Unix(1760000000, 0).UTC().Add(500 * time.Microsecond)
+	if !ev.TS.Equal(wantTS) {
+		t.Errorf("prompt TS = %v, want %v (skipped prompts must not advance seq)", ev.TS, wantTS)
+	}
+	if !p.LastTS().Equal(wantTS) {
+		t.Errorf("LastTS = %v, want %v", p.LastTS(), wantTS)
+	}
+	wantUpdated := time.Unix(1760000123, 0).UTC()
+	if ts, ok := p.UpdatedAt(); !ok || !ts.Equal(wantUpdated) {
+		t.Errorf("UpdatedAt = %v, %v, want %v, true", ts, ok, wantUpdated)
+	}
+}

@@ -67,6 +67,12 @@ func (p *SessionLogParser) rootSessionID() string {
 	return p.fallbackRoot
 }
 
+// LastTS returns the last timestamp emitted by this parser (zero time if none).
+func (p *SessionLogParser) LastTS() time.Time { return p.lastTS }
+
+// UpdatedAt returns the latest meta.updated_at timestamp seen so far and whether one was seen.
+func (p *SessionLogParser) UpdatedAt() (time.Time, bool) { return p.updatedAt, p.hasUpdated }
+
 // nextTS returns the monotonic timestamp for the next emitted event in
 // session key: createdAt plus seq steps of 10ms, capped at the meta
 // updated_at hint when applicable, and never moving backwards.
@@ -378,17 +384,16 @@ func (p *SessionLogParser) toolResultEvent(blk contentBlock, sessionID, parentID
 }
 
 func (p *SessionLogParser) userPromptEvent(rawText, sessionID, parentID, treeID, parserKey string, fallback time.Time) (MappedEvent, bool) {
-	text := strings.TrimSpace(rawText)
+	text := NormalizePromptText(rawText)
 	if text == "" {
 		return MappedEvent{}, false
 	}
 	if strings.HasPrefix(text, "\u003ccontext-update>") || strings.HasPrefix(text, "\u003csystem-reminder>") {
 		return MappedEvent{}, false
 	}
-	idx := p.promptSeq[parserKey]
-	p.promptSeq[parserKey] = idx + 1
+	p.promptSeq[parserKey]++
 	ev := p.baseEvent(sessionID, parentID, treeID, parserKey, fallback)
-	ev.EventID = DeterministicPromptEventID(sessionID, text, idx)
+	ev.EventID = DeterministicPromptEventID(sessionID, text, 0)
 	ev.Kind = "prompt.user"
 	ev.Text = text
 	ev.Actor = "user"

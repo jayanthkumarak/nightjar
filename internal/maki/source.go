@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
@@ -29,6 +30,9 @@ type SourceOptions struct {
 	Roots     []string
 	SpoolPath string
 	DeviceID  string
+	// DisableSpool skips the live Lua bridge spool entirely, ingesting
+	// only the at-rest MAKI session logs.
+	DisableSpool bool
 }
 
 // Source polls the two native MAKI telemetry surfaces — the live Lua bridge
@@ -41,6 +45,22 @@ type Source struct {
 	roots     []string
 	spoolPath string
 	deviceID  string
+
+	disableSpool bool
+	// mu guards parsers and serializes Poll so concurrent Poll calls on
+	// the same Source are safe under -race.
+	mu      sync.Mutex
+	parsers map[string]*sessionParserCache
+}
+
+// sessionParserCache holds a warm SessionLogParser for one session file:
+// the parser plus the byte offset (end of the last complete line fed to
+// it) it has consumed, and the last emitted (post-interpolation)
+// timestamp, used to anchor wall-clock interpolation on the next poll.
+type sessionParserCache struct {
+	parser        *SessionLogParser
+	offset        int64
+	lastEmittedTS time.Time
 }
 
 // NewSource resolves option defaults: home directory, session roots, spool
@@ -67,10 +87,12 @@ func NewSource(opts SourceOptions) *Source {
 		}
 	}
 	return &Source{
-		homeDir:   homeDir,
-		roots:     roots,
-		spoolPath: spoolPath,
-		deviceID:  sanitizePollDeviceID(deviceID),
+		homeDir:      homeDir,
+		roots:        roots,
+		spoolPath:    spoolPath,
+		deviceID:     sanitizePollDeviceID(deviceID),
+		disableSpool: opts.DisableSpool,
+		parsers:      make(map[string]*sessionParserCache),
 	}
 }
 
@@ -139,6 +161,8 @@ func (p *sourcePollState) sortedTouched() []string {
 // errors are joined and returned alongside the partial report; one bad file
 // never starves the others.
 func (s *Source) Poll(ctx context.Context, st store.Store) (hunt.IngestReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := &sourcePollState{
 		touched: make(map[string]struct{}),
 		now:     time.Now().UTC(),
@@ -195,7 +219,10 @@ func (r *spoolPollRecord) timestamp(now time.Time) time.Time {
 	return now
 }
 
-func (r *spoolPollRecord) toMappedEvent(now time.Time) MappedEvent {
+// toMappedEvent converts one spool record. The second return value is
+// false when the record must be skipped entirely (empty or synthetic
+// prompt text); the caller must not append it to the pending batch.
+func (r *spoolPollRecord) toMappedEvent(now time.Time) (MappedEvent, bool) {
 	sessionID := r.SessionID
 	if sessionID == "" {
 		sessionID = "maki-spool-unknown"
@@ -212,6 +239,9 @@ func (r *spoolPollRecord) toMappedEvent(now time.Time) MappedEvent {
 		MCPTool:         r.MCPTool,
 		TS:              r.timestamp(now),
 	}
+	if mev.SessionTreeID == "" && r.ParentSessionID == "" {
+		mev.SessionTreeID = sessionID
+	}
 	if r.ExitCode != nil {
 		mev.ExitCode = *r.ExitCode
 	}
@@ -226,15 +256,18 @@ func (r *spoolPollRecord) toMappedEvent(now time.Time) MappedEvent {
 	if r.EventType == "prompt.user" {
 		mev.Kind = "prompt.user"
 		mev.Actor = "user"
-		mev.Text = firstNonEmptyPoll(r.ContentPreview, r.ToolResult)
-		if mev.EventID == "" {
-			promptIndex := 0
-			if r.PromptIndex != nil {
-				promptIndex = *r.PromptIndex
-			}
-			mev.EventID = DeterministicPromptEventID(sessionID, mev.Text, promptIndex)
+		norm := NormalizePromptText(firstNonEmptyPoll(r.ContentPreview, r.ToolResult))
+		if norm == "" || strings.HasPrefix(norm, "\u003ccontext-update>") || strings.HasPrefix(norm, "\u003csystem-reminder>") {
+			return MappedEvent{}, false
 		}
-		return mev
+		mev.Text = norm
+		// Always derive the ID deterministically from the normalized
+		// text (promptIndex ignored) so spool prompts deduplicate
+		// against SessionLogParser prompts 100%, including across
+		// Lua /reload counter resets and surrounding-whitespace
+		// differences.
+		mev.EventID = DeterministicPromptEventID(sessionID, norm, 0)
+		return mev, true
 	}
 	mev.Kind = r.EventType
 	mev.Target = firstNonEmptyPoll(r.Command, r.FilePath, r.URL)
@@ -250,10 +283,23 @@ func (r *spoolPollRecord) toMappedEvent(now time.Time) MappedEvent {
 	if isMessageLikeSpoolKind(mev.Kind) || mev.Target == "" {
 		mev.Text = r.ContentPreview
 	}
-	return mev
+	if mev.Kind == "command.result" || mev.Kind == "tool.result" {
+		mev.Actor = "tool"
+		if mev.Text == "" {
+			mev.Text = r.ToolResult
+		}
+		mev.ToolResult = r.ToolResult
+	}
+	return mev, true
 }
 
 func (s *Source) pollSpool(ctx context.Context, st store.Store, p *sourcePollState) {
+	if s.disableSpool {
+		return
+	}
+	// Per-poll cache of session_key -> project_path so filling an empty
+	// ProjectPath costs at most one GetSession per session key per poll.
+	sessionCache := make(map[string]string)
 	spoolAbs := s.spoolPath
 	if abs, err := filepath.Abs(s.spoolPath); err == nil {
 		spoolAbs = abs
@@ -336,8 +382,24 @@ func (s *Source) pollSpool(ctx context.Context, st store.Store, p *sourcePollSta
 				if jerr := json.Unmarshal(trimmed, &rec); jerr != nil {
 					p.rep.InvalidLines++
 				} else {
-					mev := rec.toMappedEvent(p.now)
-					pending = append(pending, ToAgentEvent(mev, s.deviceID, spoolPollCapture, p.now))
+					mev, okEv := rec.toMappedEvent(p.now)
+					if !okEv {
+						continue
+					}
+					ev := ToAgentEvent(mev, s.deviceID, spoolPollCapture, p.now)
+					if ev.ProjectPath == "" && ev.SessionKey != "" {
+						pp, cached := sessionCache[ev.SessionKey]
+						if !cached {
+							if sr, found, gerr := st.GetSession(ctx, ev.SessionKey); gerr == nil && found {
+								pp = sr.ProjectPath
+							}
+							sessionCache[ev.SessionKey] = pp
+						}
+						if pp != "" {
+							ev.ProjectPath = pp
+						}
+					}
+					pending = append(pending, ev)
 					p.rep.ValidRecords++
 					if len(pending) >= spoolPollBatchSize {
 						flush()
@@ -434,45 +496,137 @@ func (s *Source) pollSessionFile(ctx context.Context, st store.Store, p *sourceP
 		p.errs = append(p.errs, fmt.Errorf("maki session %s too large: %d bytes", path, size))
 		return
 	}
-	data, err := os.ReadFile(path)
+	// startOffset is the byte offset of the first complete line that has
+	// not yet been inserted. A checkpoint beyond the file size (truncation
+	// or rotation) restarts from 0.
+	var startOffset int64
+	if ok && cp.ByteOffset >= 0 && !(cp.ByteOffset > size) {
+		startOffset = cp.ByteOffset
+	}
+	if s.parsers == nil {
+		s.parsers = make(map[string]*sessionParserCache)
+	}
+	var parser *SessionLogParser
+	var parseFrom int64
+	var anchorTS time.Time
+	if cached := s.parsers[absPath]; cached != nil && cached.parser != nil && startOffset > 0 && cached.offset == startOffset {
+		parser = cached.parser
+		parseFrom = startOffset
+		anchorTS = cached.lastEmittedTS
+		if anchorTS.IsZero() {
+			anchorTS = parser.LastTS()
+		}
+	} else {
+		parser = NewSessionLogParser(absPath)
+		parseFrom = 0
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		p.errs = append(p.errs, fmt.Errorf("read maki session %s: %w", path, err))
+		p.errs = append(p.errs, fmt.Errorf("open maki session %s: %w", path, err))
 		return
 	}
-	lastComplete := int64(0)
-	if lastNL := bytes.LastIndexByte(data, '\n'); lastNL >= 0 {
-		lastComplete = int64(lastNL) + 1
-		parser := NewSessionLogParser(absPath)
-		var pending []normalize.AgentEvent
-		flush := func() {
-			if len(pending) == 0 {
-				return
-			}
-			p.appendEvents(ctx, st, pending)
-			pending = nil
-		}
-		for _, line := range bytes.Split(data[:lastNL], []byte{'\n'}) {
+	defer f.Close()
+	var newMapped []MappedEvent
+	lastCompleteOffset := parseFrom
+	curOffset := parseFrom
+	if size > parseFrom {
+		section := io.NewSectionReader(f, parseFrom, size-parseFrom)
+		reader := bufio.NewReaderSize(section, 64*1024)
+		for {
 			if ctx.Err() != nil {
 				p.errs = append(p.errs, ctx.Err())
 				return
 			}
-			if len(bytes.TrimSpace(line)) == 0 {
-				continue
+			lineOffset := curOffset
+			line, rerr := reader.ReadBytes('\n')
+			if len(line) == 0 {
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					p.errs = append(p.errs, fmt.Errorf("read maki session %s: %w", path, rerr))
+					return
+				}
+				break
 			}
-			for _, mev := range parser.FeedLine(line, p.now) {
-				pending = append(pending, ToAgentEvent(mev, s.deviceID, sessionPollCapture, p.now))
-				p.rep.ValidRecords++
-				if len(pending) >= spoolPollBatchSize {
-					flush()
+			if line[len(line)-1] != '\n' {
+				break
+			}
+			curOffset += int64(len(line))
+			lastCompleteOffset = curOffset
+			if len(bytes.TrimSpace(line)) != 0 {
+				mevs := parser.FeedLine(line, p.now)
+				if lineOffset >= startOffset {
+					newMapped = append(newMapped, mevs...)
+				} else if len(mevs) > 0 {
+					anchorTS = mevs[len(mevs)-1].TS
 				}
 			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				p.errs = append(p.errs, fmt.Errorf("read maki session %s: %w", path, rerr))
+				return
+			}
 		}
-		flush()
 	}
+	// Distribute newly mapped events evenly across (startTS, endTS] so
+	// session-log-only events land near the wall-clock time they were
+	// appended (meta.updated_at / file mtime, capped at now) instead of
+	// clustering at header.created_at. startTS is the last TS from
+	// before this poll (warm cache) or from the discarded state-rebuild
+	// lines (cold cache); it is captured before feeding new lines.
+	if len(newMapped) > 0 {
+		startTS := anchorTS
+		if startTS.IsZero() {
+			startTS = newMapped[0].TS.Add(-time.Millisecond)
+		}
+		endTS := fi.ModTime().UTC()
+		if upd, hasUpd := parser.UpdatedAt(); hasUpd && upd.After(endTS) {
+			endTS = upd
+		}
+		if endTS.After(p.now) {
+			endTS = p.now
+		}
+		if !endTS.After(startTS) {
+			endTS = startTS.Add(time.Duration(len(newMapped)+1) * time.Millisecond)
+		}
+		span := endTS.Sub(startTS)
+		parts := int64(len(newMapped) + 1)
+		step := span / time.Duration(parts)
+		rem := span % time.Duration(parts)
+		prevAssigned := startTS
+		for i := range newMapped {
+			ts := startTS.Add(step*time.Duration(i+1) + time.Duration(rem)*time.Duration(i+1)/time.Duration(parts))
+			if !ts.After(prevAssigned) {
+				ts = prevAssigned.Add(500 * time.Microsecond)
+			}
+			newMapped[i].TS = ts
+			prevAssigned = ts
+		}
+		anchorTS = newMapped[len(newMapped)-1].TS
+	} else if anchorTS.IsZero() {
+		anchorTS = parser.LastTS()
+	}
+	if ctx.Err() != nil {
+		p.errs = append(p.errs, ctx.Err())
+		return
+	}
+	p.rep.ValidRecords += len(newMapped)
+	for lo := 0; len(newMapped) > lo; lo += spoolPollBatchSize {
+		hi := lo + spoolPollBatchSize
+		if hi > len(newMapped) {
+			hi = len(newMapped)
+		}
+		pending := make([]normalize.AgentEvent, 0, hi-lo)
+		for _, mev := range newMapped[lo:hi] {
+			pending = append(pending, ToAgentEvent(mev, s.deviceID, sessionPollCapture, p.now))
+		}
+		p.appendEvents(ctx, st, pending)
+	}
+	s.parsers[absPath] = &sessionParserCache{parser: parser, offset: lastCompleteOffset, lastEmittedTS: anchorTS}
 	if ctx.Err() == nil {
 		if serr := st.SaveCheckpoint(ctx, store.Checkpoint{
 			SourcePath: cpKey,
-			ByteOffset: lastComplete,
+			ByteOffset: lastCompleteOffset,
 			FileSize:   size,
 			TailHash:   fingerprint,
 			UpdatedAt:  p.now,

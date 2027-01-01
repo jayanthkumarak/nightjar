@@ -530,19 +530,20 @@ func splitCSV(v string) []string {
 }
 
 // hookManagedPaths filters cfgs to hook-managed install targets only:
-// paths containing "hook" (case-insensitive), whose basename contains
-// "settings" (numbat hook install targets agent settings/hook configs),
-// or MAKI bridge/config files (Nightjar's native MAKI bridge, its
-// init.lua loader block, plugin.toml permissions, and .maki/ configs).
-// RebaselinePaths must be scoped to these so a hook refresh never
-// silently re-baselines unrelated tamper-monitored files.
+// paths containing "hook" (case-insensitive) or whose basename contains
+// "settings" (numbat hook install targets agent settings/hook configs).
+// MAKI bridge/config files are deliberately excluded: Numbat's hook refresh
+// never writes MAKI files, and a broad "maki" substring would wrongly
+// rebaseline unrelated paths such as /Users/makiko/... MAKI files remain
+// SHA-256 tamper-watched via appendWatchCandidates; they are simply not
+// rebaselined by a hook refresh. RebaselinePaths must be scoped to these
+// so a hook refresh never silently re-baselines unrelated files.
 func hookManagedPaths(cfgs []string) []string {
 	var out []string
 	for _, p := range cfgs {
 		lower := strings.ToLower(p)
 		base := strings.ToLower(filepath.Base(p))
-		if strings.Contains(lower, "hook") || strings.Contains(base, "settings") ||
-			strings.Contains(lower, "maki") {
+		if strings.Contains(lower, "hook") || strings.Contains(base, "settings") {
 			out = append(out, p)
 		}
 	}
@@ -1780,14 +1781,15 @@ func cmdMakiUninstall(args []string) error {
 	}
 	if *asJSON {
 		data, err := json.MarshalIndent(map[string]any{
-			"home_dir":           home,
-			"plugin_path":        st.PluginPath,
-			"init_lua_path":      st.InitLuaPath,
-			"spool_path":         spoolPath,
-			"spool_preserved":    true,
-			"plugin_toml_kept":   true,
-			"bridge_installed":   st.PluginInstalled,
-			"init_block_present": st.InitBlockPresent,
+			"home_dir":                    home,
+			"plugin_path":                 st.PluginPath,
+			"init_lua_path":               st.InitLuaPath,
+			"spool_path":                  spoolPath,
+			"spool_preserved":             true,
+			"plugin_toml_restored":        true,
+			"plugin_toml_pristine_backup": true,
+			"bridge_installed":            st.PluginInstalled,
+			"init_block_present":          st.InitBlockPresent,
 		}, "", "  ")
 		if err != nil {
 			return err
@@ -1799,7 +1801,7 @@ func cmdMakiUninstall(args []string) error {
 	fmt.Printf("  Plugin removed  : %s\n", st.PluginPath)
 	fmt.Printf("  init.lua block  : removed from %s\n", st.InitLuaPath)
 	fmt.Printf("  Spool preserved : %s (history kept; delete manually if unwanted)\n", spoolPath)
-	fmt.Println("  plugin.toml was left untouched (its permissions are harmless without the plugin).")
+	fmt.Println("  plugin.toml     : original plugin.toml permissions were restored from pristine backup (or removed if install created it, leaving no elevated permissions behind).")
 	fmt.Println("Restart MAKI (or run `/reload`) to unload the bridge. At-rest MAKI session logs are still imported by `nightjar watch` / `nightjar maki scan`.")
 	return nil
 }
@@ -1887,9 +1889,6 @@ func cmdMakiScan(args []string) error {
 	if strings.TrimSpace(*spoolFlag) != "" {
 		spoolPath = expandMakiHomePath(home, *spoolFlag)
 	}
-	if !*includeSpool {
-		spoolPath = filepath.Join(home, ".nightjar", "maki-events.ndjson.excluded-by-scan")
-	}
 	st, err := store.OpenSQLite(dbPath)
 	if err != nil {
 		return err
@@ -1897,7 +1896,7 @@ func cmdMakiScan(args []string) error {
 	defer st.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	src := maki.NewSource(maki.SourceOptions{HomeDir: home, Roots: resolvedRoots, SpoolPath: spoolPath})
+	src := maki.NewSource(maki.SourceOptions{HomeDir: home, Roots: resolvedRoots, SpoolPath: spoolPath, DisableSpool: !*includeSpool})
 	rep, err := src.Poll(ctx, st)
 	if err != nil {
 		return err

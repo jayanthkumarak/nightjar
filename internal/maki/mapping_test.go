@@ -224,12 +224,28 @@ func TestToAgentEventDefaultsAndClamp(t *testing.T) {
 }
 
 func TestDeterministicPromptEventID(t *testing.T) {
-	sum := sha256.Sum256([]byte("sess|0|hello"))
+	sum := sha256.Sum256([]byte("sess|hello"))
 	want := "maki_prompt_" + hex.EncodeToString(sum[:])[:16]
 	if got := DeterministicPromptEventID("sess", "hello", 0); got != want {
 		t.Errorf("DeterministicPromptEventID = %q, want %q", got, want)
 	}
-	if DeterministicPromptEventID("sess", "hello", 1) == want {
-		t.Errorf("different prompt index produced same ID")
+	if got := DeterministicPromptEventID("sess", "  deploy now  ", 0); got != DeterministicPromptEventID("sess", "deploy now", 0) {
+		t.Errorf("whitespace normalization changed ID: %q", got)
+	}
+	if got := NormalizePromptText("  deploy now  "); got != "deploy now" {
+		t.Errorf("NormalizePromptText = %q, want %q", got, "deploy now")
+	}
+	if got := NormalizePromptText("   "); got != "" {
+		t.Errorf("NormalizePromptText whitespace-only = %q, want empty", got)
+	}
+	long := strings.Repeat("é", normalize.MaxToolFieldBytes)
+	if got := NormalizePromptText(long); len(got) != normalize.MaxToolFieldBytes || !utf8.ValidString(got) {
+		t.Errorf("NormalizePromptText truncation = %d bytes valid=%v, want %d valid UTF-8", len(got), utf8.ValidString(got), normalize.MaxToolFieldBytes)
+	}
+	if DeterministicPromptEventID("sess", "hello", 0) == DeterministicPromptEventID("sess", "goodbye", 0) {
+		t.Errorf("different text produced same ID")
+	}
+	if DeterministicPromptEventID("s1", "hi", 0) != DeterministicPromptEventID("s1", "hi", 42) {
+		t.Errorf("promptIndex changed content-addressed ID")
 	}
 }

@@ -28,10 +28,10 @@ func TestBridgeLuaSourceMarkers(t *testing.T) {
 		"source_agent",
 		`"maki"`,
 		`"lua_bridge"`,
-		"prompt_index",
 		"ts_unix",
 		"ctx.receipt",
 		`"<context-update>"`,
+		`"\60system-reminder\62"`,
 		`rec.event_id = ""`,
 		`"prompt.user"`,
 		`"command.exec"`,
@@ -45,6 +45,12 @@ func TestBridgeLuaSourceMarkers(t *testing.T) {
 		if !strings.Contains(src, want) {
 			t.Errorf("BridgeLuaSource missing %q", want)
 		}
+	}
+	if strings.Contains(src, "prompt_index") {
+		t.Error("BridgeLuaSource must not emit prompt_index (Go computes a content-addressed prompt ID)")
+	}
+	if strings.Contains(src, "prompt_counts") {
+		t.Error("BridgeLuaSource must not reference prompt_counts (prompt IDs are content-addressed in Go)")
 	}
 }
 
@@ -99,5 +105,76 @@ func TestBridgeLuaSlotsReturnPrevOutsidePcall(t *testing.T) {
 		if strings.Contains(rest, "return prev(") {
 			t.Errorf("slot %d: return prev( found inside the pcall capture", i)
 		}
+	}
+}
+
+func TestBridgeLuaHardening(t *testing.T) {
+	src := BridgeLuaSource
+
+	// base_record stamps session_tree_id = sid so every live bridge event
+	// matches the sessionlog root-event convention.
+	if !strings.Contains(src, "session_tree_id = sid,") {
+		t.Error("base_record must set session_tree_id = sid")
+	}
+
+	// scrub_secrets is defined above emit and applied to tool_input (via
+	// encode_input) and tool_result before anything reaches the spool.
+	scrubIdx := strings.Index(src, "local function scrub_secrets(s)")
+	emitIdx := strings.Index(src, "local function emit(record)")
+	if scrubIdx == -1 {
+		t.Fatal("BridgeLuaSource missing local scrub_secrets helper")
+	}
+	if emitIdx == -1 || scrubIdx > emitIdx {
+		t.Error("scrub_secrets must be defined above emit")
+	}
+	for _, want := range []string{
+		`AKIA[%w_%-]+`,
+		`sk%-[%w_%-]+`,
+		`pplx%-[%w_%-]+`,
+		`ghp_[%w]+`,
+		`%-+BEGIN[%u ]*%-+`,
+		`[REDACTED]`,
+		`return scrub_secrets(enc:sub(1, 8192))`,
+		`rec.tool_result = scrub_secrets(out.text:sub(1, 8192))`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("BridgeLuaSource missing scrub pattern/application %q", want)
+		}
+	}
+	if !strings.Contains(src, "rec.tool_input = encode_input(input)") || !strings.Contains(src, "rec.tool_input = encode_input(inp)") {
+		t.Error("tool_input slots must route through encode_input (which scrubs)")
+	}
+	start := strings.Index(src, `maki.api.set_slot("agent.user_message"`)
+	if start == -1 {
+		t.Fatal("BridgeLuaSource missing agent.user_message slot")
+	}
+	rest := src[start:]
+	end := strings.Index(rest, "maki.api.create_autocmd")
+	if end == -1 {
+		t.Fatal("BridgeLuaSource missing SessionEnd autocmd after prompt slot")
+	}
+	promptSlot := rest[:end]
+	for _, want := range []string{
+		`text = text:match("^%s*(.-)%s*$") or text`,
+		`if text == "" then`,
+		`local head = text:sub(1, 17)`,
+		`"\60system-reminder\62"`,
+		"\x3ccontext-update\x3e",
+		`rec.event_id = ""`,
+		`rec.session_tree_id = sid`,
+		`rec.content_preview = text:sub(1, 16384)`,
+	} {
+		if !strings.Contains(promptSlot, want) {
+			t.Errorf("agent.user_message slot missing %q", want)
+		}
+	}
+	if strings.Contains(promptSlot, "prompt_index") {
+		t.Error("agent.user_message slot must not set rec.prompt_index")
+	}
+	if strings.Contains(promptSlot, "prompt_counts") {
+		t.Error("agent.user_message slot must not reference prompt_counts")
+	}
+	if strings.Contains(promptSlot, "scrub_secrets") {
+		t.Error("agent.user_message slot must not scrub content_preview (Go hash parity with sessionlog)")
 	}
 }

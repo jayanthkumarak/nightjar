@@ -270,8 +270,8 @@ func TestUninstallBridgePreservesUserFiles(t *testing.T) {
 	if got := bridgeTestRead(t, spool); got != "sentinel\n" {
 		t.Errorf("spool altered by uninstall: %q", got)
 	}
-	if got := bridgeTestRead(t, tomlPath); got != tomlAfterInstall {
-		t.Errorf("plugin.toml altered by uninstall:\nbefore:\n%s\nafter:\n%s", tomlAfterInstall, got)
+	if got := bridgeTestRead(t, tomlPath); got != tomlOriginal {
+		t.Errorf("plugin.toml after uninstall = %q, want pristine pre-install %q (install had %q)", got, tomlOriginal, tomlAfterInstall)
 	}
 
 	st := BridgeStatus(home)
@@ -281,8 +281,8 @@ func TestUninstallBridgePreservesUserFiles(t *testing.T) {
 	if st.InitBlockPresent {
 		t.Error("BridgeStatus InitBlockPresent = true after uninstall, want false")
 	}
-	if !st.PluginTOMLHasPermissions {
-		t.Error("BridgeStatus PluginTOMLHasPermissions = false after uninstall, want true (preserved)")
+	if st.PluginTOMLHasPermissions {
+		t.Error("BridgeStatus PluginTOMLHasPermissions = true after uninstall, want false (pristine permissions restored)")
 	}
 
 	// Uninstall is idempotent.
@@ -301,6 +301,152 @@ func TestUninstallBridgeKeepsUserLuaFile(t *testing.T) {
 	}
 	if got := bridgeTestRead(t, pluginPath); got != "print('mine')\n" {
 		t.Errorf("user nightjar.lua altered by uninstall: %q", got)
+	}
+}
+
+func TestInstallBridgeEscalationWarningsAndPristineRestore(t *testing.T) {
+	home := t.TempDir()
+	tomlPath := filepath.Join(home, ".config", "maki", "plugin.toml")
+	tomlOriginal := "# user toml\n" +
+		"[permissions]\n" +
+		"net = false # keep network off normally\n" +
+		"run = false\n" +
+		"# keep this comment\n" +
+		"\n[mcp]\nserver = \"example\"\n"
+	bridgeTestWrite(t, tomlPath, tomlOriginal)
+
+	res, err := InstallBridge(home)
+	if err != nil {
+		t.Fatalf("InstallBridge: %v", err)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatal("InstallBridge warnings empty, want escalation warnings for net/run")
+	}
+	joined := strings.Join(res.Warnings, "\n")
+	for _, want := range []string{"net", "run", "from false to true", "pristine backup"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q:\n%s", want, joined)
+		}
+	}
+	toml := bridgeTestRead(t, tomlPath)
+	if !strings.Contains(toml, "net = true") || strings.Contains(toml, "net = false") {
+		t.Errorf("plugin.toml net not elevated:\n%s", toml)
+	}
+	if !strings.Contains(toml, "run = true") {
+		t.Errorf("plugin.toml run not elevated:\n%s", toml)
+	}
+
+	if err := UninstallBridge(home); err != nil {
+		t.Fatalf("UninstallBridge: %v", err)
+	}
+	if got := bridgeTestRead(t, tomlPath); got != tomlOriginal {
+		t.Errorf("plugin.toml after uninstall = %q, want byte-identical pristine %q", got, tomlOriginal)
+	}
+}
+
+func TestInstallUninstallFreshInstallRemovesCreatedPluginTOML(t *testing.T) {
+	home := t.TempDir()
+	tomlPath := filepath.Join(home, ".config", "maki", "plugin.toml")
+	initPath := filepath.Join(home, ".config", "maki", "init.lua")
+
+	if _, err := InstallBridge(home); err != nil {
+		t.Fatalf("InstallBridge: %v", err)
+	}
+	if !strings.Contains(bridgeTestRead(t, tomlPath), "net = true") {
+		t.Fatal("fresh install did not create plugin.toml with permissions")
+	}
+	if err := UninstallBridge(home); err != nil {
+		t.Fatalf("UninstallBridge: %v", err)
+	}
+	if _, err := os.Stat(tomlPath); !os.IsNotExist(err) {
+		t.Fatalf("plugin.toml still present after uninstall of fresh install (leftover elevated permissions), stat err = %v", err)
+	}
+	if _, err := os.Stat(initPath); !os.IsNotExist(err) {
+		t.Fatalf("init.lua still present after uninstall of fresh install, stat err = %v", err)
+	}
+}
+
+func TestInstallBridgeCRLFPluginTOML(t *testing.T) {
+	home := t.TempDir()
+	tomlPath := filepath.Join(home, ".config", "maki", "plugin.toml")
+	crlfOriginal := "[permissions]\r\n" +
+		"fs_read = true\r\n" +
+		"fs_write = true\r\n" +
+		"net = true\r\n" +
+		"run = true\r\n" +
+		"env = true\r\n" +
+		"session_read = true\r\n" +
+		"session_write = true\r\n"
+	bridgeTestWrite(t, tomlPath, crlfOriginal)
+
+	res, err := InstallBridge(home)
+	if err != nil {
+		t.Fatalf("InstallBridge: %v", err)
+	}
+	if res.PermissionsUpdated {
+		t.Error("PermissionsUpdated = true for satisfied CRLF plugin.toml, want false (no rewrite on CRLF)")
+	}
+	if len(res.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none for already-true CRLF permissions", res.Warnings)
+	}
+	if got := bridgeTestRead(t, tomlPath); got != crlfOriginal {
+		t.Errorf("CRLF plugin.toml changed by install:\n%q\nwant %q", got, crlfOriginal)
+	}
+
+	// A CRLF file that does need escalation keeps CRLF endings (no \r\r\n).
+	home2 := t.TempDir()
+	tomlPath2 := filepath.Join(home2, ".config", "maki", "plugin.toml")
+	bridgeTestWrite(t, tomlPath2, "[permissions]\r\nnet = false\r\n")
+	res2, err := InstallBridge(home2)
+	if err != nil {
+		t.Fatalf("InstallBridge (CRLF needs update): %v", err)
+	}
+	if !res2.PermissionsUpdated {
+		t.Fatal("PermissionsUpdated = false, want true for CRLF net=false")
+	}
+	updated := bridgeTestRead(t, tomlPath2)
+	if !strings.Contains(updated, "net = true\r\n") {
+		t.Errorf("updated CRLF plugin.toml missing CRLF net=true line:\n%q", updated)
+	}
+	if strings.Contains(updated, "\r\r\n") {
+		t.Errorf("updated CRLF plugin.toml has doubled CR:\n%q", updated)
+	}
+}
+
+func TestInstallUninstallSymlinkedInitLua(t *testing.T) {
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".config", "maki")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realPath := filepath.Join(home, "real-init.lua")
+	realOriginal := "-- user real init\nlocal answer = 42\n"
+	if err := os.WriteFile(realPath, []byte(realOriginal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	initPath := filepath.Join(configDir, "init.lua")
+	if err := os.Symlink(realPath, initPath); err != nil {
+		t.Skipf("symlink not permitted: %v", err)
+	}
+
+	if _, err := InstallBridge(home); err != nil {
+		t.Fatalf("InstallBridge: %v", err)
+	}
+	if info, err := os.Lstat(initPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("init.lua symlink lost after install (info=%v err=%v)", info, err)
+	}
+	if got := bridgeTestRead(t, realPath); !strings.Contains(got, "-- >>> nightjar maki bridge >>>") {
+		t.Fatalf("real-init.lua target not updated through symlink:\n%s", got)
+	}
+
+	if err := UninstallBridge(home); err != nil {
+		t.Fatalf("UninstallBridge: %v", err)
+	}
+	if info, err := os.Lstat(initPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("init.lua symlink lost after uninstall (info=%v err=%v)", info, err)
+	}
+	if got := bridgeTestRead(t, realPath); got != realOriginal {
+		t.Errorf("real-init.lua after uninstall = %q, want pristine %q", got, realOriginal)
 	}
 }
 
