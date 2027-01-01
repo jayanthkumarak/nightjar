@@ -402,7 +402,9 @@ func InstallBridge(homeDir string) (*InstallResult, error) {
 		return nil, err
 	}
 	pluginPath := bridgePluginPath(homeDir)
-	luaContent := strings.ReplaceAll(BridgeLuaSource, "__NIGHTJAR_SPOOL_PATH__", bridgeEscapeLuaString(spoolPath))
+	// Embed forward-slash paths in Lua (maki.fs accepts '/' on Windows too),
+	// avoiding double-escaped backslashes inside Lua string literals.
+	luaContent := strings.ReplaceAll(BridgeLuaSource, "__NIGHTJAR_SPOOL_PATH__", bridgeEscapeLuaString(filepath.ToSlash(spoolPath)))
 	if err := bridgeWriteFileAtomic(pluginPath, []byte(luaContent), 0o600); err != nil {
 		return nil, err
 	}

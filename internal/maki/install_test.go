@@ -3,6 +3,7 @@ package maki
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -67,23 +68,27 @@ func TestInstallBridgeFreshInstall(t *testing.T) {
 		t.Error("PermissionsUpdated = false, want true on fresh install")
 	}
 
-	for _, p := range []string{spool, pluginPath, tomlPath, initPath} {
-		if mode := bridgeTestMode(t, p); mode != 0o600 {
-			t.Errorf("%s mode = %o, want 600", p, mode)
+	// Windows uses NTFS ACLs rather than POSIX mode bits (os.Stat reports
+	// 0666/0777 even after chmod); check POSIX permission bits on Unix only.
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{spool, pluginPath, tomlPath, initPath} {
+			if mode := bridgeTestMode(t, p); mode != 0o600 {
+				t.Errorf("%s mode = %o, want 600", p, mode)
+			}
 		}
-	}
-	if mode := bridgeTestMode(t, filepath.Join(home, ".nightjar")); mode != 0o700 {
-		t.Errorf(".nightjar mode = %o, want 700", mode)
-	}
-	if mode := bridgeTestMode(t, filepath.Join(home, ".config", "maki", "lua")); mode != 0o700 {
-		t.Errorf("lua dir mode = %o, want 700", mode)
+		if mode := bridgeTestMode(t, filepath.Join(home, ".nightjar")); mode != 0o700 {
+			t.Errorf(".nightjar mode = %o, want 700", mode)
+		}
+		if mode := bridgeTestMode(t, filepath.Join(home, ".config", "maki", "lua")); mode != 0o700 {
+			t.Errorf("lua dir mode = %o, want 700", mode)
+		}
 	}
 
 	lua := bridgeTestRead(t, pluginPath)
 	if !strings.HasPrefix(lua, "-- Managed by Nightjar (maki support)\n") {
 		t.Error("nightjar.lua missing managed-by first line")
 	}
-	if !strings.Contains(lua, spool) {
+	if !strings.Contains(lua, filepath.ToSlash(spool)) {
 		t.Error("nightjar.lua does not contain the real spool path")
 	}
 	if strings.Contains(lua, "__NIGHTJAR_SPOOL_PATH__") {
