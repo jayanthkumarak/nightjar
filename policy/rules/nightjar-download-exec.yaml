@@ -1,0 +1,16 @@
+id: nightjar.download_and_execute
+version: "1.0"
+title: Assistant piped a remote download straight into an interpreter
+severity: critical
+description: >-
+  Flags command.exec events that stream a remote payload directly into
+  execution: curl/wget output piped to sh/bash/zsh/python/node/perl/ruby,
+  or a shell reading process substitution fed by curl/wget (bash <(curl
+  ...)). Downloading a file to disk without executing it does not match.
+  Monitor-only: this rule is not enforcement-enabled.
+tags: [download_exec, attack.t1105, attack.t1059.004, atlas.aml.t0050]
+expr: |-
+  event.event_type == "command.exec" &&
+  (event.command.matches("(?i)\\b(?:curl|wget)\\b[^|;]*\\|\\s*(?:sudo\\s+)?(?:sh|bash|zsh|python3?|node|perl|ruby)\\b") ||
+   event.command.matches("(?i)\\b(?:sh|bash|zsh)\\b[^|;]*<\\s*\\(\\s*(?:curl|wget)\\b") ||
+   event.command.matches("(?i)\\b(?:sh|bash|zsh)\\s+-c\\s+[\"']?\\$\\(\\s*(?:curl|wget|base64|xxd|openssl)\\b"))

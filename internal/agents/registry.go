@@ -7,6 +7,7 @@ package agents
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,6 +38,7 @@ const (
 	SurfaceMCPConfig     SurfaceClass = "mcp_config"
 	SurfaceAgentSettings SurfaceClass = "agent_settings"
 	SurfaceOSPersistence SurfaceClass = "os_persistence"
+	SurfaceAgentMemory   SurfaceClass = "agent_memory"
 	SurfaceSupplyChain   SurfaceClass = "supply_chain"
 	SurfaceCredential    SurfaceClass = "credential"
 )
@@ -156,7 +158,7 @@ var builtInProfiles = []Profile{
 		DisplayName:   "Hermes / OpenClaw / Generic MCP",
 		Category:      "autonomous_agent",
 		Aliases:       []string{"hermes", "hermes-agent", "openclaw", "gemini-cli", "gemini", "langgraph", "crewai", "mcp"},
-		HomeConfigs:   []string{".hermes/config.yaml", ".hermes/config.json", ".openclaw/config.json", ".gemini/settings.json", ".numbat/config.toml"},
+		HomeConfigs:   []string{".hermes/config.yaml", ".hermes/config.json", ".openclaw/config.json", ".gemini/settings.json", ".numbat/config.toml", ".nightjar/config.yaml", ".nightjar/nightjar.db"},
 		ProjectFiles:  []string{"SKILL.md", "GEMINI.md", "mcp.json", ".mcp.json"},
 		RulesPatterns: []string{"SKILL.md", "GEMINI.md"},
 		MCPPatterns:   []string{"mcp.json", "mcp_servers.json", "mcp-servers.json"},
@@ -254,13 +256,13 @@ func DiscoverInstalled(homeDir, projectDir string) ([]DiscoveredAgent, []string)
 var (
 	agentRulesRe = regexp.MustCompile(`(?i)(?:^|[/\\])(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md)$|(?i)(?:\.cursor/rules/|\.windsurf/rules/|\.amazonq/rules/|\.github/instructions/|\.claude/commands/)`)
 	mcpConfigRe  = regexp.MustCompile(`(?i)(?:^|[/\\])(?:\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)$|(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.amazonq/mcp\.json|\.roo/mcp\.json)`)
-	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|\.numbat/)`)
+	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|\.numbat/|\.nightjar(?:/|$))`)
 	osPersistRe  = regexp.MustCompile(`(?i)(?:systemd/user/|LaunchAgents/|LaunchDaemons/|\.git/hooks/|/etc/cron|crontab|\.zshrc\b|\.bashrc\b|\.bash_profile\b|\.profile\b|\.zprofile\b|\.ssh/authorized_keys)`)
 	supplyRe     = regexp.MustCompile(`(?i)(?:^|[/\\])(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|requirements(?:[-_a-z0-9]*)?\.txt|setup\.py|Cargo\.toml|Cargo\.lock|go\.mod|Gemfile|Makefile|Dockerfile|Brewfile)$|(?i)(?:postinstall|preinstall|install\.sh)`)
-	credPathRe   = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	credPathRe   = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
 	// Case-sensitive equivalent of credPathRe for ASCII-lowered input:
 	// [a-z0-9] on the lowered string matches (?i)[a-z0-9] on ASCII input.
-	credPathLowerRe = regexp.MustCompile(`(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	credPathLowerRe = regexp.MustCompile(`(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
 )
 
 // ClassifyPath returns the primary security surface class of a path across all
@@ -277,12 +279,22 @@ var (
 // arrows, emoji, ...) cannot match an ASCII literal and stays on the
 // fast path, where bytes >= 0x80 are non-word bytes exactly as Go
 // regexp's ASCII \b treats non-ASCII runes.
-// Priority order is unchanged: MCP > rules > settings > persistence >
-// credential > supply chain.
-func ClassifyPath(path string) SurfaceClass {
-	if strings.TrimSpace(path) == "" {
+// Priority order: MCP > rules > settings > persistence > credential >
+// memory > supply chain. The slash-normalized path is cleaned with
+// path.Clean before classification so traversal segments (e.g.
+// ~/.codex/memories/../auth.json) resolve to their real target, and
+// credential is evaluated before memory so a cleaned credential path
+// can never be shadowed by a memory-directory substring.
+func ClassifyPath(rawPath string) SurfaceClass {
+	if strings.TrimSpace(rawPath) == "" {
 		return SurfaceNone
 	}
+	normalizedPath := strings.ReplaceAll(rawPath, "\\", "/")
+	cleanPath := normalizedPath
+	if !strings.ContainsAny(normalizedPath, " \t\r\n") {
+		cleanPath = path.Clean(normalizedPath)
+	}
+	path := cleanPath
 	lower, foldFallback := asciiLower(path)
 	if foldFallback {
 		switch {
@@ -296,6 +308,8 @@ func ClassifyPath(path string) SurfaceClass {
 			return SurfaceOSPersistence
 		case credPathRe.MatchString(path):
 			return SurfaceCredential
+		case isAgentMemoryPath(lower, baseNameLower(lower)):
+			return SurfaceAgentMemory
 		case supplyRe.MatchString(path):
 			return SurfaceSupplyChain
 		default:
@@ -343,10 +357,18 @@ func ClassifyPath(path string) SurfaceClass {
 	// 5. Credential paths: keep the original (prefix/boundary-aware) regex,
 	// but only run it on the lowered string when a cheap necessary needle
 	// is present. Zero false positives, zero false negatives on ASCII.
+	// Evaluated before agent memory so a path that cleaned out of a
+	// memory directory into a credential file classifies as credential.
 	if containsAny(lower, credPathNeedles) && credPathLowerRe.MatchString(lower) {
 		return SurfaceCredential
 	}
-	// 6. Supply chain: anchored basename, requirements*.txt, or install hooks.
+	// 6. Agent memory: genuine agent memory stores only (see
+	// isAgentMemoryPath) — never ordinary project docs named memory.md.
+	// Placed after settings/persistence/credential so no existing surface changes.
+	if isAgentMemoryPath(lower, base) {
+		return SurfaceAgentMemory
+	}
+	// 7. Supply chain: anchored basename, requirements*.txt, or install hooks.
 	if isSupplyBasename(base) || isRequirementsBasename(base) {
 		return SurfaceSupplyChain
 	}
@@ -494,6 +516,56 @@ func isSupplyBasename(base string) bool {
 	return false
 }
 
+var (
+	// agentDirNeedles are the agent config directories inside which a
+	// MEMORY.md basename is a genuine agent memory store.
+	agentDirNeedles = []string{
+		".claude/", ".codex/", ".cursor/", ".windsurf/",
+		".omp/", ".pi/", ".muse/", ".hermes/",
+	}
+	// agentMemoryDirNeedles are literal memory-store directory substrings
+	// (already ASCII-lowercase) shared by the supported agent families.
+	agentMemoryDirNeedles = []string{
+		".windsurf/memories/", ".omp/agent/memory/", ".omp/memory/",
+		".pi/agent/memory/", ".codex/memory/", ".codex/memories/",
+		".cursor/memories/",
+	}
+	// agentDBDirNeedles extend agentDirNeedles with the remaining agent
+	// config dirs for vector-store databases (chroma.sqlite3/memories.db).
+	agentDBDirNeedles = []string{
+		".claude/", ".codex/", ".cursor/", ".windsurf/", ".codeium/",
+		".omp/", ".pi/", ".muse/", ".hermes/", ".gemini/",
+		".openclaw/", ".cline/", ".roo/", ".amazonq/",
+	}
+)
+
+// isAgentMemoryPath reports whether lower (ASCII-lowered path) targets a
+// genuine agent memory store: a known memory directory under an agent
+// config dir, a Claude projects memory dir, a vector-store DB under an
+// agent dir, or MEMORY.md inside an agent config dir. Ordinary project
+// docs (e.g. /repo/docs/memory.md) never match.
+func isAgentMemoryPath(lower, base string) bool {
+	if strings.Contains(lower, "\\") {
+		lower = strings.ReplaceAll(lower, "\\", "/")
+	}
+	if containsAny(lower, agentMemoryDirNeedles) {
+		return true
+	}
+	if idx := strings.Index(lower, ".claude/projects/"); idx >= 0 {
+		rest := lower[idx:]
+		if strings.Contains(rest, "/memory/") || strings.HasSuffix(rest, "/memory") {
+			return true
+		}
+	}
+	switch base {
+	case "memory.md":
+		return containsAny(lower, agentDirNeedles)
+	case "chroma.sqlite3", "memories.db":
+		return containsAny(lower, agentDBDirNeedles)
+	}
+	return false
+}
+
 // isRequirementsBasename matches requirements(?:[-_a-z0-9]*)?\.txt on the
 // already ASCII-lowered basename.
 func isRequirementsBasename(base string) bool {
@@ -526,7 +598,7 @@ var (
 	agentSettingsPrefixes = []string{
 		".claude/settings", ".codex/", ".vscode/settings", ".omp/",
 		".pi/agent/settings", ".muse/", ".hermes/config.",
-		".openclaw/config", ".gemini/settings", ".numbat/",
+		".openclaw/config", ".gemini/settings", ".numbat/", ".nightjar",
 	}
 	agentSettingsNeedles = []string{
 		".claude/settings.json", ".claude/settings.local.json",
@@ -534,7 +606,8 @@ var (
 		".omp/settings.json", ".omp/config.toml", ".pi/agent/settings.json",
 		".muse/settings.json", ".muse/config.json", ".hermes/config.yaml",
 		".hermes/config.yml", ".hermes/config.json", ".openclaw/config.json",
-		".gemini/settings.json", ".numbat/",
+		".gemini/settings.json", ".numbat/", ".nightjar/config.yaml",
+		".nightjar/nightjar.db", ".nightjar/", ".nightjar",
 	}
 	osPersistLiteralNeedles = []string{
 		"systemd/user/", "launchagents/", "launchdaemons/", ".git/hooks/",
@@ -544,7 +617,7 @@ var (
 		".aws/", ".config/gh/hosts.", ".ssh/id_", ".env", ".netrc",
 		".npmrc", ".pypirc", ".kube/", "keychain", "login data",
 		"cookies.sqlite", "secret", "credential", "token", ".gnupg/",
-		"/etc/shadow",
+		"/etc/shadow", "application_default_credentials.json", "auth.json",
 	}
 	supplyHookNeedles = []string{"postinstall", "preinstall", "install.sh"}
 )

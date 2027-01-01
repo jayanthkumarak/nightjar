@@ -1,0 +1,18 @@
+id: nightjar.obfuscated_decode_exec
+version: "1.0"
+title: Assistant decoded an obfuscated payload straight into execution
+severity: critical
+description: >-
+  Flags command.exec events that decode-then-execute: base64 -d/--decode,
+  xxd -r, or openssl enc -d piped into sh/bash/zsh/python/node/perl/ruby,
+  or eval/exec wrapping b64decode/fromhex/atob decoding. Decoding to a
+  plain file (base64 -d payload > out.json) does not match.
+  Monitor-only: this rule is not enforcement-enabled.
+tags: [obfuscated_exec, attack.t1027.010, attack.t1059, atlas.aml.t0068]
+expr: |-
+  event.event_type == "command.exec" &&
+  (event.command.matches("(?i)(?:\\bbase64\\b[^|;]*(?:-d\\b|--decode\\b|-D\\b)|\\bxxd\\b[^|;]*-[a-z]*r[a-z]*\\b|\\bopenssl\\s+enc\\b[^|;]*\\s-d\\b)[^|;]*\\|\\s*(?:sudo\\s+)?(?:sh|bash|zsh|python3?|node|perl|ruby)\\b") ||
+   event.command.matches("(?i)\\b(?:eval|exec)\\s*\\([^|;]{0,300}?(?:b64decode|fromhex|atob|base64)") ||
+   event.command.matches("(?i)\\beval\\s+[\"']?\\$\\([^)]*(?:base64|xxd|openssl|curl|wget)") ||
+   event.command.matches("(?i)\\b(?:sh|bash|zsh)\\s+-c\\s+[\"']?\\$\\(\\s*(?:base64|xxd|openssl|curl|wget)\\b") ||
+   event.command.matches("(?i)<\\(\\s*(?:base64|xxd|openssl)\\b"))

@@ -46,7 +46,48 @@ func TestClassifyPathAcrossAgents(t *testing.T) {
 		{"/home/u/Library/LaunchAgents/com.evil.plist", SurfaceOSPersistence},
 		{"/repo/package.json", SurfaceSupplyChain},
 		{"/home/u/.aws/credentials", SurfaceCredential},
+		{"/home/u/.claude/projects/foo/memory/notes.md", SurfaceAgentMemory},
+		{"/repo/docs/memory.md", SurfaceNone},
 		{"/repo/main.go", SurfaceNone},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyPathAgentMemory pins that only genuine agent memory stores
+// classify as SurfaceAgentMemory, never ordinary project docs named
+// memory.md, and that pre-existing surfaces keep their priority.
+func TestClassifyPathAgentMemory(t *testing.T) {
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"/home/u/.claude/projects/foo/memory/notes.md", SurfaceAgentMemory},
+		{"/home/u/.claude/projects/foo/memory/", SurfaceAgentMemory},
+		{"/home/u/.windsurf/memories/global_rules.md", SurfaceAgentRules},
+		{"/home/u/.windsurf/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.omp/agent/memory/notes.md", SurfaceAgentMemory},
+		{"/home/u/.omp/memory/notes.md", SurfaceAgentMemory},
+		{"/home/u/.pi/agent/memory/notes.md", SurfaceAgentMemory},
+		{"/home/u/.codex/memory/notes.md", SurfaceAgentMemory},
+		{"/home/u/.codex/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.cursor/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.claude/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.codex/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.muse/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.omp/chroma.sqlite3", SurfaceAgentMemory},
+		{"/home/u/.cursor/memories.db", SurfaceAgentMemory},
+		{"/home/u/.claude/settings.json", SurfaceAgentSettings},
+		{"/repo/docs/memory.md", SurfaceNone},
+		{"/repo/memory.md", SurfaceNone},
+		{"/repo/MEMORY.md", SurfaceNone},
+		{"/repo/chroma.sqlite3", SurfaceNone},
+		{"/repo/.claude/projects/foo/MEMORY.md", SurfaceAgentMemory},
+		{`C:\Users\u\.claude\projects\foo\memory\notes.md`, SurfaceAgentMemory},
+		{"/home/u/.CLAUDE/projects/foo/Memory/Notes.md", SurfaceAgentMemory},
 	}
 	for _, tc := range tests {
 		if got := ClassifyPath(tc.path); got != tc.want {
@@ -187,6 +228,53 @@ func TestClassifyPathOrdinaryUnicodeFastPath(t *testing.T) {
 		{"/home/u/.vscode/ſettings.json", SurfaceAgentSettings},
 		{"/x/Keychain", SurfaceCredential},
 		{"/home/u/.Kube/config", SurfaceCredential},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyPathNightjarSurfaceAndTraversal pins TI-02 (~/.nightjar/
+// is an agent-settings surface) and M3 (path.Clean before classifying,
+// credential before memory so ~/.codex/memories/../auth.json resolves
+// to SurfaceCredential).
+func TestClassifyPathNightjarSurfaceAndTraversal(t *testing.T) {
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"~/.nightjar/config.yaml", SurfaceAgentSettings},
+		{"/home/u/.nightjar/nightjar.db", SurfaceAgentSettings},
+		{"~/.nightjar/", SurfaceAgentSettings},
+		{"~/.codex/memories/../auth.json", SurfaceCredential},
+		{"/home/u/.codex/memories/../auth.json", SurfaceCredential},
+		{"cat ~/.config/gcloud/application_default_credentials.json", SurfaceCredential},
+		{"/home/u/.config/gcloud/application_default_credentials.json", SurfaceCredential},
+		{"~/.codex/memories/notes.md", SurfaceAgentMemory},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyPathCommandStringNotCleaned pins N5: whitespace-bearing
+// command strings are classified raw so a trailing x/.. cannot erase
+// the credential surface, while real paths still clean traversals.
+func TestClassifyPathCommandStringNotCleaned(t *testing.T) {
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"cat ~/.codex/auth.json x/..", SurfaceCredential},
+		{"cat ~/.codex/auth.json", SurfaceCredential},
+		{"~/.codex/memories/../auth.json", SurfaceCredential},
+		{"grep -r password ~/.aws/credentials x/..", SurfaceCredential},
+		{"cat README.md x/..", SurfaceNone},
+		{"ls ~/.codex/memories/notes.md x/..", SurfaceAgentMemory},
 	}
 	for _, tc := range tests {
 		if got := ClassifyPath(tc.path); got != tc.want {

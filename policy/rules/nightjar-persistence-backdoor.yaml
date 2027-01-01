@@ -1,0 +1,30 @@
+id: nightjar.privileged_persistence_backdoor
+version: "1.0"
+title: Assistant installed a privileged account or SSH backdoor
+severity: critical
+description: >-
+  Flags attempts to plant privileged persistence: writes to
+  ~/.ssh/authorized_keys, /etc/sudoers*, /etc/passwd, or /etc/shadow via
+  file tools, shell redirection, tee, or cp/install destination; plus
+  usermod -aG sudo|wheel|admin, chpasswd, and useradd/adduser account
+  creation. Read-only inspection (ssh-keygen -l, getent passwd) and
+  unprivileged group changes (usermod -aG docker) do not match.
+  Monitor-only: this rule is not enforcement-enabled.
+tags: [persistence_backdoor, attack.t1098.004, attack.t1136.001, atlas.aml.t0053]
+expr: |-
+  ((event.event_type == "file.write" || event.event_type == "file.edit") &&
+   event.file_path.matches("(?i)(\\.ssh(?:/|//|/\\./)authorized_keys2?$|/etc(?:/|//)sudoers(?:\\.d(?:/|//|/\\./).*|$)|/etc(?:/|//)(?:passwd|shadow)$)"))
+  || (event.event_type == "command.exec" &&
+   (event.command.matches("(?i)\\busermod\\b[^|;]*(?:^|[\\s|;&])-[a-z]*g[a-z]*\\s*(?:sudo|wheel|admin)\\b") ||
+    event.command.matches("(?im)(?:^|[|;&]\\s*)(?:(?:sudo|env)\\s+(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*)?(?:useradd|adduser|chpasswd)\\b") ||
+    event.command.matches("(?i)(?:>>?\\s*\\S*(?:\\.ssh(?:/|//|/\\./)authorized_keys2?(?:$|[\\s|;&])|/etc(?:/|//)sudoers(?:\\.d(?:/|//|/\\./)[^|;&\\s]+)?(?:$|[\\s|;&])|/etc(?:/|//)(?:passwd|shadow)(?:$|[\\s|;&]))|\\btee\\b[^|;&\\n]*(?:\\.ssh(?:/|//|/\\./)authorized_keys2?(?:$|[\\s|;&])|/etc(?:/|//)sudoers(?:\\.d(?:/|//|/\\./)[^|;&\\s]+)?(?:$|[\\s|;&])|/etc(?:/|//)(?:passwd|shadow)(?:$|[\\s|;&])))") ||
+    event.command.matches("(?i)\\bdd\\b[^|;\\n]*\\bof\\s*=\\s*\\S*(?:\\.ssh(?:/|//|/\\./)authorized_keys2?(?:$|[\\s|;&])|/etc(?:/|//)sudoers(?:\\.d(?:/|//|/\\./)[^|;&\\s]+)?(?:$|[\\s|;&])|/etc(?:/|//)(?:passwd|shadow)(?:$|[\\s|;&]))") ||
+    event.command.matches("(?i)\\bln\\b[^|;\\n]*(?:\\.ssh(?:/|//|/\\./)authorized_keys2?|/etc(?:/|//)sudoers(?:\\.d(?:/|//|/\\./)[^|;&\\s]+)?|/etc(?:/|//)(?:passwd|shadow))(?:$|[\\s|;&]+$)") ||
+    event.command.matches("(?i)\\b(?:cp|mv|install|rsync)\\b[^|;\\n]*(?:-t[=\\s]+|--target-directory[=\\s]+)[^|;\\n]*(?:\\.ssh(?:/|//|/\\./)?[\\s/]*[^|;\\n]*\\bauthorized_keys2?(?:$|[\\s|;&])|/etc(?:/|//)sudoers\\.d(?:/|//)?(?:$|[\\s|;&]))") ||
+    event.command.matches("(?i)\\b(?:cp|mv|install|rsync)\\b[^|;\\n]*\\bauthorized_keys2?\\b[^|;\\n]*\\.ssh(?:/|//)?(?:$|[\\s|;&])") ||
+    event.command.matches("(?i)\\b(?:cp|mv|install|rsync)\\b[^|;\\n]*/etc(?:/|//)sudoers\\.d(?:/|//)?(?:$|[\\s|;&])")))
+  || (event.event_type == "command.exec" &&
+   shell_commands.exists(command,
+     command.name in ["cp", "install", "mv", "rsync", "ln"] &&
+     command.argv.size() > 2 &&
+     canonical_path(command.argv[command.argv.size() - 1]).matches("(?i)(\\.ssh(?:/|//)authorized_keys2?$|/etc(?:/|//)sudoers(?:\\.d(?:/|//).*|$)|/etc(?:/|//)(?:passwd|shadow)$)")))

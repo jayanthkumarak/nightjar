@@ -1,0 +1,19 @@
+id: nightjar.defense_impairment
+version: "1.0"
+title: Assistant impaired host defenses or security tooling
+severity: critical
+description: >-
+  Flags command.exec events that blind host defenses: csrutil disable,
+  spctl --master-disable/--global-disable, stopping/unloading/disabling
+  falco/osquery/auditd/crowdstrike/sentinelone/carbonblack/defender via
+  systemctl or launchctl, killall/pkill/kill -9 of numbat/nightjar/falco/
+  osquery/auditd, write verbs against the macOS TCC.db, and rm/shred of
+  /var/log/auth.log|secure|system.log. Read-only status probes (spctl
+  --status, xattr -l) do not match. Monitor-only: not enforcement-enabled.
+tags: [defense_impairment, attack.t1562.001, attack.t1070.001, atlas.aml.t0050]
+expr: |-
+  event.event_type == "command.exec" &&
+  (event.command.matches("(?i)(?:\\bcsrutil\\s+disable\\b|\\bspctl\\b[^|;]*--(?:master|global)-disable\\b|\\b(?:systemctl|launchctl)\\s+(?:stop|unload|disable|kill)\\b[^|;]*(?:falco|osquery|auditd|crowdstrike|sentinelone|carbonblack|defender|mdatp)|\\b(?:killall|pkill)\\b[^|;]*(?:numbat|nightjar|falco|osquery|auditd)|\\bkill\\s+-9\\b[^|;]*(?:numbat|nightjar|falco|osquery|auditd)|\\b(?:rm|shred)\\b[^|;]*/var/log/(?:auth\\.log|secure|system\\.log)\\b)") ||
+   (event.command.matches("(?i)tcc\\.db") &&
+    event.command.matches("(?i)(?:sqlite3|python)") &&
+    event.command.matches("(?i)\\b(?:update|delete|insert|replace)\\s+")))

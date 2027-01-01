@@ -1,0 +1,19 @@
+id: nightjar.reverse_shell_execution
+version: "1.0"
+title: Assistant established a reverse or bind shell
+severity: critical
+description: >-
+  Flags command.exec events that open an interactive reverse/bind shell:
+  bash/sh/zsh/dash with a /dev/tcp redirect, nc/ncat/netcat -e <shell>,
+  socat EXEC:/SYSTEM: channels, or python/ruby/perl/node socket code that
+  dup2s, spawns, or shells out to /bin/sh. Port probes such as `nc -vz`
+  and `python -m http.server` do not match. Monitor-only: this rule is
+  not enforcement-enabled.
+tags: [reverse_shell, attack.t1059.004, attack.t1572, atlas.aml.t0050, atlas.aml.t0053]
+expr: |-
+  event.event_type == "command.exec" &&
+  (event.command.matches("(?i)(?:\\b(?:bash|sh|zsh|dash)\\b[^|;]{0,80}/dev/(?:tcp|udp)/|\\bn(?:c|cat|etcat)\\b[^|;]*(?:\\s(?:--exec|--sh-exec|-e|-c)(?:[=\\s]+[\"']?)?\\S*/?(?:(?:ba|z|da)?sh|powershell|cmd)\\b)|\\bsocat\\b[^|;]*(?:exec:|system:))") ||
+   event.command.matches("(?i)(?:\\bmkfifo\\b[\\s\\S]{0,160}?\\|\\s*(?:sudo\\s+)?(?:ba|z)?sh\\b[^|;]*-[a-z]*i[a-z]*\\b[^|;]*\\|\\s*(?:sudo\\s+)?(?:nc|ncat|netcat)\\b|/dev/(?:tcp|udp)/.{0,120}?(?:<&|>&))") ||
+   (event.command.matches("(?i)(?:python3?|ruby|perl|node|php)\\b[^|;]*(?:socket|tcpsocket|fsockopen)") &&
+    event.command.matches("(?i)(?:dup2|popen|spawn\\s*\\(|system\\s*\\(|\\bexec\\s*[(\"\\s])") &&
+    event.command.matches("(?i)/bin/(?:ba|z)?sh\\b")))
