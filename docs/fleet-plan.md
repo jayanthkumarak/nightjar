@@ -47,3 +47,21 @@
 - Never write `0o666` / `0o777` file permissions (strict `0o600` files / `0o700` dirs).
 - Zero `eval`, `document.write`, `new Function`, `javascript:` URIs, `template.HTML`, or unsafe `innerHTML` with untrusted data in HTML/JS.
 - Every worker is strictly edit-only (do not run git commands or edit files outside assigned paths).
+
+## 3. v0.1 SAML 2.0 SSO, IAM Security & Shippable Telemetry
+
+- **SAML 2.0 Service Provider (`internal/fleet/saml.go`):** Built on CVE-patched `github.com/crewjam/saml@v0.6.5` and `github.com/russellhaering/goxmldsig@v1.6.2`.
+  - Exposes `GET /auth/saml/metadata` (`WantAssertionsSigned="true"`), `GET /auth/saml/login` (SP-initiated `AuthnRequest` with single-use `InResponseTo` tracking), `POST /auth/saml/acs` (256 KiB body cap, strict XML-DSig/Audience/NotOnOrAfter validation, `Assertion.ID` replay cache, open-redirect `RelayState` sanitization), and `POST /auth/logout`.
+  - Fail-closed IdP group-to-RBAC mapping (`admin` vs `analyst`); users without an explicitly mapped group are denied access.
+- **Session, Token & CSRF Protections (`internal/fleet/iam.go`):**
+  - High-entropy opaque session tokens stored strictly as SHA-256 hashes (never plaintext), served via `HttpOnly`, `SameSite=Lax`, `Secure` `__Host-nightjar_session` cookies (`nightjar_session` only on explicit loopback dev mode).
+  - Enforced 30-minute idle timeout, 8-hour absolute session TTL, bounded session table, constant-time per-session `X-Nightjar-CSRF` token verification on all cookie-authenticated mutating requests, and `POST /api/v1/admin/sessions/revoke-subject` for immediate offboarding/incident revocation.
+- **RBAC Split (`internal/fleet/server.go`):**
+  - `analyst`: read-only fleet overview, devices, alerts, tamper events, audit log, SIEM telemetry export, plus alert resolution (`POST /api/v1/admin/alerts/{id}/resolve`).
+  - `admin`: all analyst actions plus enrollment token lifecycle, device revocation, signed policy publishing, break-glass maintenance token minting, and subject session revocation.
+- **Shippable Audit & Security Telemetry:**
+  - Pull export: `GET /api/v1/admin/telemetry/export?format=ndjson|json` emitting versioned `nightjar.fleet.telemetry.v1` events for Sentinel, Splunk, Datadog, or S3 Data Lake ingestion.
+  - Push shipping: optional TLS 1.2+ `TelemetryShipper` (`NIGHTJAR_FLEET_SIEM_WEBHOOK_URL`) signing every NDJSON batch with `X-Nightjar-Signature-256: sha256=<hmac-sha256>`.
+- **Central Keyless L3 Broker (`cmd/nightjar-fleet/main.go`, `internal/triage/http_openai.go`):**
+  - Defaults to OpenRouter (`https://openrouter.ai/api/v1`) with Zero Data Retention enforced on the wire (`"provider":{"zdr":true,"data_collection":"deny"}`) via `NIGHTJAR_FLEET_TRIAGE_API_KEY` / `NIGHTJAR_FLEET_TRIAGE_ZDR=true`, while staying compatible with any OpenAI-compatible provider.
+

@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightjar Fleet Console</title>
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --surface: #ffffff;
+    --surface-subtle: #f0f4f8;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #57606a;
+    /* Okabe-Ito CVD-safe semantic palette (WCAG 2.1 AA) */
+    --c-blue: #0072B2;
+    --c-blue-bg: #e8f3fa;
+    --c-teal: #007a5a;
+    --c-teal-bg: #e6f5f0;
+    --c-amber: #9a6700;
+    --c-amber-bg: #fff5d6;
+    --c-vermilion: #c44100;
+    --c-vermilion-bg: #fdece4;
+    --c-purple: #7d3c68;
+    --c-purple-bg: #f6eaf2;
+    --radius: 8px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+  }
+  .brand-mark {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--c-blue);
+    display: inline-block;
+  }
+  .identity-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .nav {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .nav button {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 12px 14px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav button.active {
+    color: var(--c-blue);
+    border-bottom-color: var(--c-blue);
+    font-weight: 600;
+  }
+  main {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 20px 24px 48px;
+  }
+  .auth-panel {
+    max-width: 460px;
+    margin: 48px auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+  }
+  .auth-panel h1 {
+    margin: 0 0 8px;
+    font-size: 20px;
+  }
+  .auth-panel p {
+    margin: 0 0 18px;
+    color: var(--muted);
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .kpi-val {
+    font-size: 24px;
+    font-weight: 700;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 18px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 16px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    word-break: break-word;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill-ok { background: var(--c-teal-bg); color: var(--c-teal); }
+  .pill-warn { background: var(--c-amber-bg); color: var(--c-amber); }
+  .pill-crit { background: var(--c-vermilion-bg); color: var(--c-vermilion); }
+  .pill-info { background: var(--c-blue-bg); color: var(--c-blue); }
+  .pill-role { background: var(--c-purple-bg); color: var(--c-purple); }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .btn-primary {
+    background: var(--c-blue);
+    border-color: var(--c-blue);
+    color: #ffffff;
+  }
+  .btn-danger {
+    background: var(--c-vermilion-bg);
+    border-color: var(--c-vermilion);
+    color: var(--c-vermilion);
+  }
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  input, select, textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 13px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  .form-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .banner {
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 14px;
+    font-size: 13px;
+  }
+  .banner-info { background: var(--c-blue-bg); color: var(--c-blue); }
+  .banner-err { background: var(--c-vermilion-bg); color: var(--c-vermilion); }
+  .hidden { display: none !important; }
+  .empty { color: var(--muted); padding: 14px 0; font-size: 13px; }
+  .divider {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 18px 0;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span>Nightjar Fleet Console</span>
+  </div>
+  <div class="identity-bar" id="identityBar"></div>
+</header>
+
+<nav class="nav hidden" id="mainNav" aria-label="Fleet workspaces">
+  <button type="button" data-tab="fleet" class="active">Fleet</button>
+  <button type="button" data-tab="alerts">Alerts</button>
+  <button type="button" data-tab="tamper">Tamper &amp; Sensors</button>
+  <button type="button" data-tab="iam">Policies &amp; IAM</button>
+</nav>
+
+<main>
+  <div id="statusBanner" class="banner banner-info hidden" role="status"></div>
+
+  <section id="authGate" class="auth-panel hidden">
+    <h1>Sign in to Nightjar Fleet</h1>
+    <p>Authenticate with your corporate SAML 2.0 Identity Provider or a break-glass admin Bearer token.</p>
+    <div id="samlLoginWrap" class="hidden" style="margin-bottom:16px;">
+      <a class="btn btn-primary" style="width:100%;" href="/auth/saml/login?next=/console">Sign in with Corporate SSO (SAML 2.0)</a>
+      <hr class="divider">
+    </div>
+    <form id="tokenLoginForm">
+      <label for="adminTokenInput">Break-glass Admin Token</label>
+      <input id="adminTokenInput" type="password" autocomplete="off" placeholder="njf_adm_...">
+      <div style="margin-top:12px;">
+        <button type="submit" class="btn" style="width:100%;">Authenticate with Token</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="appShell" class="hidden">
+    <div class="kpi-row" id="kpiRow"></div>
+
+    <section id="tab-fleet" class="tab-view">
+      <div class="section">
+        <div class="section-head">
+          <h2>Enrolled Endpoints</h2>
+          <button type="button" class="btn" id="refreshBtn">Refresh</button>
+        </div>
+        <div id="devicesContainer"></div>
+      </div>
+    </section>
+
+    <section id="tab-alerts" class="tab-view hidden">
+      <div class="section">
+        <div class="section-head">
+          <h2>Fleet Alerts</h2>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <select id="alertStatusFilter" style="width:auto;">
+              <option value="open">Open</option>
+              <option value="">All</option>
+              <option value="resolved">Resolved</option>
+              <option value="escalated">Escalated</option>
+            </select>
+            <button type="button" class="btn" id="reloadAlertsBtn">Apply</button>
+          </div>
+        </div>
+        <div id="alertsContainer"></div>
+      </div>
+    </section>
+
+    <section id="tab-tamper" class="tab-view hidden">
+      <div class="section">
+        <div class="section-head">
+          <h2>Sensor Coverage &amp; Tamper Events</h2>
+        </div>
+        <div id="sensorCoverageContainer" style="margin-bottom:16px;"></div>
+        <div id="tamperContainer"></div>
+      </div>
+    </section>
+
+    <section id="tab-iam" class="tab-view hidden">
+      <div class="section" id="adminOnlyActions">
+        <div class="section-head">
+          <h2>Enrollment Tokens</h2>
+        </div>
+        <form id="createTokenForm" class="form-row">
+          <div>
+            <label for="tokLabel">Label</label>
+            <input id="tokLabel" type="text" placeholder="Onboarding batch Q1">
+          </div>
+          <div>
+            <label for="tokMaxUses">Max Uses</label>
+            <input id="tokMaxUses" type="number" value="5" min="1" max="500">
+          </div>
+          <div>
+            <label for="tokTTL">TTL (hours)</label>
+            <input id="tokTTL" type="number" value="24" min="1" max="720">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button type="submit" class="btn btn-primary" style="width:100%;">Mint Enrollment Token</button>
+          </div>
+        </form>
+        <div id="mintedTokenOut" class="banner banner-info hidden mono"></div>
+        <div id="tokensContainer"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h2>IAM Audit Log &amp; SIEM Telemetry</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="downloadNdjsonBtn">Export NDJSON</button>
+            <a class="btn hidden" id="samlMetaLink" href="/auth/saml/metadata" target="_blank" rel="noopener">SP Metadata XML</a>
+          </div>
+        </div>
+        <div id="auditContainer"></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+(function() {
+  "use strict";
+
+  const state = {
+    bearerToken: "",
+    csrfToken: "",
+    principal: null,
+    samlEnabled: false,
+    activeTab: "fleet"
+  };
+
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        if (k === "className") {
+          node.className = attrs[k];
+        } else {
+          node.setAttribute(k, attrs[k]);
+        }
+      });
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  function showBanner(msg, isErr) {
+    const b = document.getElementById("statusBanner");
+    b.textContent = msg;
+    b.className = "banner " + (isErr ? "banner-err" : "banner-info");
+    b.classList.remove("hidden");
+  }
+
+  function hideBanner() {
+    document.getElementById("statusBanner").classList.add("hidden");
+  }
+
+  async function apiFetch(path, opts) {
+    const o = Object.assign({ credentials: "same-origin", headers: {} }, opts || {});
+    if (state.bearerToken) {
+      o.headers["Authorization"] = "Bearer " + state.bearerToken;
+    }
+    if (state.csrfToken && o.method && o.method !== "GET" && o.method !== "HEAD") {
+      o.headers["X-Nightjar-CSRF"] = state.csrfToken;
+    }
+    if (o.body && typeof o.body === "object") {
+      o.headers["Content-Type"] = "application/json";
+      o.body = JSON.stringify(o.body);
+    }
+    const resp = await fetch(path, o);
+    if (resp.status === 401) {
+      showAuthGate();
+      throw new Error("Authentication required");
+    }
+    if (!resp.ok) {
+      let msg = "Request failed (" + resp.status + ")";
+      try {
+        const j = await resp.json();
+        if (j && j.error) msg = j.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const ct = resp.headers.get("Content-Type") || "";
+    if (ct.indexOf("application/json") !== -1) {
+      return resp.json();
+    }
+    return resp.text();
+  }
+
+  function statusPill(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "active" || s === "resolved" || s === "ok") {
+      return el("span", { className: "pill pill-ok" }, "\u25CF " + s);
+    }
+    if (s === "stale" || s === "high" || s === "escalated" || s === "medium") {
+      return el("span", { className: "pill pill-warn" }, "\u25B2 " + s);
+    }
+    if (s === "revoked" || s === "critical" || s === "open") {
+      return el("span", { className: "pill pill-crit" }, "\u25C6 " + s);
+    }
+    return el("span", { className: "pill pill-info" }, s || "unknown");
+  }
+
+  function showAuthGate() {
+    state.principal = null;
+    state.csrfToken = "";
+    document.getElementById("appShell").classList.add("hidden");
+    document.getElementById("mainNav").classList.add("hidden");
+    document.getElementById("authGate").classList.remove("hidden");
+    document.getElementById("identityBar").textContent = "";
+    if (state.samlEnabled) {
+      document.getElementById("samlLoginWrap").classList.remove("hidden");
+    }
+  }
+
+  function renderIdentity() {
+    const bar = document.getElementById("identityBar");
+    bar.textContent = "";
+    if (!state.principal) return;
+    bar.appendChild(el("span", { className: "mono" }, state.principal.subject));
+    bar.appendChild(el("span", { className: "pill pill-role" }, state.principal.role));
+    const logoutBtn = el("button", { type: "button", className: "btn" }, "Sign out");
+    logoutBtn.addEventListener("click", async function() {
+      try {
+        if (!state.bearerToken) {
+          await apiFetch("/auth/logout", { method: "POST" });
+        }
+      } catch (_) {}
+      state.bearerToken = "";
+      state.csrfToken = "";
+      showAuthGate();
+    });
+    bar.appendChild(logoutBtn);
+  }
+
+  function renderKPIs(ov) {
+    const row = document.getElementById("kpiRow");
+    row.textContent = "";
+    const cards = [
+      ["Active Devices", String(ov.devices_active) + " / " + String(ov.devices_total)],
+      ["Stale / Revoked", String(ov.devices_stale) + " / " + String(ov.devices_revoked)],
+      ["Open Alerts", String(ov.open_alerts) + " (" + String(ov.critical_alerts) + " crit)"],
+      ["Tamper (24h)", String(ov.tamper_events_24h)],
+      ["Policy Version", "v" + String(ov.latest_policy_version)],
+      ["Broker Spend (24h)", "$" + Number(ov.broker_usage_24h && ov.broker_usage_24h.cost_usd || 0).toFixed(4)]
+    ];
+    cards.forEach(function(item) {
+      const c = el("div", { className: "kpi" });
+      c.appendChild(el("div", { className: "kpi-label" }, item[0]));
+      c.appendChild(el("div", { className: "kpi-val" }, item[1]));
+      row.appendChild(c);
+    });
+
+    const cov = document.getElementById("sensorCoverageContainer");
+    cov.textContent = "";
+    const map = ov.sensor_coverage || {};
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      cov.appendChild(el("div", { className: "empty" }, "No endpoint sensor telemetry reported yet."));
+    } else {
+      keys.sort().forEach(function(k) {
+        const pill = el("span", { className: "pill pill-info", style: "margin-right:8px;margin-bottom:6px;" }, k + ": " + map[k] + " hosts");
+        cov.appendChild(pill);
+      });
+    }
+  }
+
+  function renderDevices(devices) {
+    const container = document.getElementById("devicesContainer");
+    container.textContent = "";
+    if (!devices || devices.length === 0) {
+      container.appendChild(el("div", { className: "empty" }, "No endpoints enrolled yet."));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["Hostname", "OS / Arch", "Status", "Policy", "Sensors", "Last Seen", "Action"].forEach(function(h) {
+      hr.appendChild(el("th", null, h));
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+
+    const tbody = el("tbody");
+    const isAdmin = state.principal && state.principal.role === "admin";
+    devices.forEach(function(d) {
+      const tr = el("tr");
+      const hostTd = el("td");
+      hostTd.appendChild(el("div", { style: "font-weight:600;" }, d.hostname));
+      hostTd.appendChild(el("div", { className: "mono", style: "color:var(--muted);" }, d.device_id));
+      tr.appendChild(hostTd);
+      tr.appendChild(el("td", null, (d.os || "-") + " / " + (d.arch || "-")));
+      const stTd = el("td");
+      stTd.appendChild(statusPill(d.status));
+      tr.appendChild(stTd);
+      tr.appendChild(el("td", { className: "mono" }, "v" + String(d.policy_version || 0)));
+      const sensorNames = (d.sensors || []).filter(function(x) { return x.active; }).map(function(x) { return x.kind; }).join(", ") || "none";
+      tr.appendChild(el("td", { className: "mono" }, sensorNames));
+      tr.appendChild(el("td", { className: "mono" }, d.last_seen_at || "-"));
+      const actTd = el("td");
+      if (isAdmin && d.status !== "revoked") {
+        const btn = el("button", { type: "button", className: "btn btn-danger" }, "Revoke");
+        btn.addEventListener("click", async function() {
+          try {
+            await apiFetch("/api/v1/admin/devices/" + encodeURIComponent(d.device_id) + "/revoke", { method: "POST" });
+            showBanner("Revoked device " + d.hostname, false);
+            await loadAll();
+          } catch (e) {
+            showBanner(e.message, true);
+          }
+        });
+        actTd.appendChild(btn);
+      } else {
+        actTd.appendChild(el("span", { className: "mono", style: "color:var(--muted);" }, "-"));
+      }
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  }
+
+  function renderAlerts(alerts) {
+    const container = document.getElementById("alertsContainer");
+    container.textContent = "";
+    if (!alerts || alerts.length === 0) {
+      container.appendChild(el("div", { className: "empty" }, "No alerts match the current filter."));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["Alert", "Host / Sensor", "Severity", "Status", "Action"].forEach(function(h) {
+      hr.appendChild(el("th", null, h));
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+
+    const tbody = el("tbody");
+    alerts.forEach(function(a) {
+      const tr = el("tr");
+      const titleTd = el("td");
+      titleTd.appendChild(el("div", { style: "font-weight:600;" }, (a.record && (a.record.reason || a.record.verdict)) || a.alert_id));
+      titleTd.appendChild(el("div", { className: "mono", style: "color:var(--muted);" }, a.alert_id));
+      tr.appendChild(titleTd);
+      tr.appendChild(el("td", { className: "mono" }, (a.hostname || a.device_id) + " / " + (a.sensor_kind || "numbat")));
+      const sevTd = el("td");
+      sevTd.appendChild(statusPill((a.record && a.record.severity) || "info"));
+      tr.appendChild(sevTd);
+      const stTd = el("td");
+      stTd.appendChild(statusPill(a.resolution_status));
+      tr.appendChild(stTd);
+      const actTd = el("td");
+      if (a.resolution_status === "open") {
+        const resBtn = el("button", { type: "button", className: "btn" }, "Resolve");
+        resBtn.addEventListener("click", async function() {
+          try {
+            await apiFetch("/api/v1/admin/alerts/" + encodeURIComponent(a.alert_id) + "/resolve", {
+              method: "POST",
+              body: { status: "resolved" }
+            });
+            showBanner("Resolved alert " + a.alert_id, false);
+            await loadAll();
+          } catch (e) {
+            showBanner(e.message, true);
+          }
+        });
+        actTd.appendChild(resBtn);
+      } else {
+        actTd.appendChild(el("span", { className: "mono", style: "color:var(--muted);" }, a.resolved_by || "-"));
+      }
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  }
+
+  function renderTamper(events) {
+    const container = document.getElementById("tamperContainer");
+    container.textContent = "";
+    if (!events || events.length === 0) {
+      container.appendChild(el("div", { className: "empty" }, "No tamper or drift events recorded."));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["Time", "Device", "Sensor", "Event", "Target"].forEach(function(h) {
+      hr.appendChild(el("th", null, h));
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    events.forEach(function(e) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { className: "mono" }, e.received_at || "-"));
+      tr.appendChild(el("td", { className: "mono" }, e.hostname || e.device_id));
+      tr.appendChild(el("td", { className: "mono" }, e.sensor_kind || "-"));
+      tr.appendChild(el("td", { className: "mono" }, (e.event && e.event.kind) || "-"));
+      tr.appendChild(el("td", { className: "mono" }, (e.event && e.event.target) || "-"));
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  }
+
+  function renderTokens(tokens) {
+    const container = document.getElementById("tokensContainer");
+    container.textContent = "";
+    if (!tokens || tokens.length === 0) {
+      container.appendChild(el("div", { className: "empty" }, "No enrollment tokens created yet."));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["ID", "Label", "Uses", "Expires", "Status", "Action"].forEach(function(h) {
+      hr.appendChild(el("th", null, h));
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    tokens.forEach(function(t) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { className: "mono" }, t.id));
+      tr.appendChild(el("td", null, t.label || "-"));
+      tr.appendChild(el("td", { className: "mono" }, String(t.uses) + " / " + String(t.max_uses)));
+      tr.appendChild(el("td", { className: "mono" }, t.expires_at || "-"));
+      const stTd = el("td");
+      stTd.appendChild(statusPill(t.revoked ? "revoked" : "active"));
+      tr.appendChild(stTd);
+      const actTd = el("td");
+      if (!t.revoked) {
+        const btn = el("button", { type: "button", className: "btn btn-danger" }, "Revoke");
+        btn.addEventListener("click", async function() {
+          try {
+            await apiFetch("/api/v1/admin/enrollment-tokens/" + encodeURIComponent(t.id), { method: "DELETE" });
+            showBanner("Revoked enrollment token " + t.id, false);
+            await loadAll();
+          } catch (e) {
+            showBanner(e.message, true);
+          }
+        });
+        actTd.appendChild(btn);
+      }
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  }
+
+  function renderAudit(entries) {
+    const container = document.getElementById("auditContainer");
+    container.textContent = "";
+    if (!entries || entries.length === 0) {
+      container.appendChild(el("div", { className: "empty" }, "No audit records yet."));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["Time", "Actor", "Action", "Target", "Detail"].forEach(function(h) {
+      hr.appendChild(el("th", null, h));
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    entries.forEach(function(a) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { className: "mono" }, a.created_at || "-"));
+      tr.appendChild(el("td", { className: "mono" }, a.actor));
+      tr.appendChild(el("td", { className: "mono" }, a.action));
+      tr.appendChild(el("td", { className: "mono" }, a.target));
+      tr.appendChild(el("td", { className: "mono" }, a.detail || "-"));
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  }
+
+  async function loadAll() {
+    hideBanner();
+    const statusFilter = document.getElementById("alertStatusFilter").value;
+    const [ov, devRes, alertRes, tamperRes, auditRes] = await Promise.all([
+      apiFetch("/api/v1/admin/overview"),
+      apiFetch("/api/v1/admin/devices"),
+      apiFetch("/api/v1/admin/alerts?status=" + encodeURIComponent(statusFilter)),
+      apiFetch("/api/v1/admin/tamper"),
+      apiFetch("/api/v1/admin/audit")
+    ]);
+    renderKPIs(ov);
+    renderDevices(devRes.devices);
+    renderAlerts(alertRes.alerts);
+    renderTamper(tamperRes.events);
+    renderAudit(auditRes.entries);
+
+    const isAdmin = state.principal && state.principal.role === "admin";
+    document.getElementById("adminOnlyActions").classList.toggle("hidden", !isAdmin);
+    if (isAdmin) {
+      const tokRes = await apiFetch("/api/v1/admin/enrollment-tokens");
+      renderTokens(tokRes.tokens);
+    }
+  }
+
+  async function bootstrap() {
+    try {
+      const health = await fetch("/healthz", { credentials: "same-origin" }).then(function(r) { return r.json(); });
+      state.samlEnabled = Boolean(health && health.saml_enabled);
+      if (state.samlEnabled) {
+        document.getElementById("samlMetaLink").classList.remove("hidden");
+      }
+    } catch (_) {}
+
+    try {
+      const me = await apiFetch("/api/v1/admin/me");
+      state.principal = me.principal;
+      state.csrfToken = me.csrf_token || "";
+      document.getElementById("authGate").classList.add("hidden");
+      document.getElementById("mainNav").classList.remove("hidden");
+      document.getElementById("appShell").classList.remove("hidden");
+      renderIdentity();
+      await loadAll();
+    } catch (_) {
+      showAuthGate();
+    }
+  }
+
+  document.querySelectorAll("#mainNav button").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      const target = btn.getAttribute("data-tab");
+      state.activeTab = target;
+      document.querySelectorAll("#mainNav button").forEach(function(b) {
+        b.classList.toggle("active", b === btn);
+      });
+      document.querySelectorAll(".tab-view").forEach(function(v) {
+        v.classList.toggle("hidden", v.id !== "tab-" + target);
+      });
+    });
+  });
+
+  document.getElementById("tokenLoginForm").addEventListener("submit", async function(ev) {
+    ev.preventDefault();
+    const raw = document.getElementById("adminTokenInput").value.trim();
+    if (!raw) return;
+    state.bearerToken = raw;
+    document.getElementById("adminTokenInput").value = "";
+    try {
+      const me = await apiFetch("/api/v1/admin/me");
+      state.principal = me.principal;
+      state.csrfToken = me.csrf_token || "";
+      document.getElementById("authGate").classList.add("hidden");
+      document.getElementById("mainNav").classList.remove("hidden");
+      document.getElementById("appShell").classList.remove("hidden");
+      renderIdentity();
+      await loadAll();
+    } catch (e) {
+      state.bearerToken = "";
+      showBanner("Invalid admin token.", true);
+    }
+  });
+
+  document.getElementById("refreshBtn").addEventListener("click", function() { loadAll().catch(function(e) { showBanner(e.message, true); }); });
+  document.getElementById("reloadAlertsBtn").addEventListener("click", function() { loadAll().catch(function(e) { showBanner(e.message, true); }); });
+
+  document.getElementById("createTokenForm").addEventListener("submit", async function(ev) {
+    ev.preventDefault();
+    try {
+      const res = await apiFetch("/api/v1/admin/enrollment-tokens", {
+        method: "POST",
+        body: {
+          label: document.getElementById("tokLabel").value.trim(),
+          max_uses: Number(document.getElementById("tokMaxUses").value) || 1,
+          ttl_hours: Number(document.getElementById("tokTTL").value) || 24
+        }
+      });
+      const out = document.getElementById("mintedTokenOut");
+      out.textContent = "Enrollment token (shown once): " + res.plain_token;
+      out.classList.remove("hidden");
+      await loadAll();
+    } catch (e) {
+      showBanner(e.message, true);
+    }
+  });
+
+  document.getElementById("downloadNdjsonBtn").addEventListener("click", async function() {
+    try {
+      const text = await apiFetch("/api/v1/admin/telemetry/export?format=ndjson");
+      const blob = new Blob([text], { type: "application/x-ndjson" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "nightjar-fleet-telemetry.ndjson";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      showBanner(e.message, true);
+    }
+  });
+
+  bootstrap();
+})();
+</script>
+</body>
+</html>

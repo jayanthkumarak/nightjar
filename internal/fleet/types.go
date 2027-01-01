@@ -23,11 +23,11 @@ const (
 // SensorStatus describes one endpoint security or telemetry engine detected on
 // a managed host (e.g. numbat, defenseclaw, maki, santa, osquery, srt, pipelock).
 type SensorStatus struct {
-	Kind      string `json:"kind"`              // numbat | defenseclaw | maki | santa | osquery | srt | pipelock
+	Kind      string `json:"kind"` // numbat | defenseclaw | maki | santa | osquery | srt | pipelock
 	Installed bool   `json:"installed"`
 	Active    bool   `json:"active"`
 	Version   string `json:"version,omitempty"`
-	Mode      string `json:"mode,omitempty"`   // monitor | enforce | audit | n.a.
+	Mode      string `json:"mode,omitempty"` // monitor | enforce | audit | n.a.
 	Detail    string `json:"detail,omitempty"`
 }
 
@@ -65,7 +65,7 @@ type EnrollmentToken struct {
 // policy bundle.
 type SensorPolicy struct {
 	Enabled   bool     `json:"enabled"`
-	Mode      string   `json:"mode"` // monitor | enforce | audit
+	Mode      string   `json:"mode"`                // monitor | enforce | audit
 	FailMode  string   `json:"fail_mode,omitempty"` // open | closed | ask
 	ExtraArgs []string `json:"extra_args,omitempty"`
 }
@@ -243,20 +243,20 @@ type AuditEntry struct {
 
 // FleetOverview summarizes real-time fleet health for the central console.
 type FleetOverview struct {
-	DevicesTotal         int                `json:"devices_total"`
-	DevicesActive        int                `json:"devices_active"`
-	DevicesStale         int                `json:"devices_stale"`
-	DevicesRevoked       int                `json:"devices_revoked"`
-	OpenAlerts           int                `json:"open_alerts"`
-	CriticalAlerts       int                `json:"critical_alerts"`
-	HighAlerts           int                `json:"high_alerts"`
-	TamperEvents24h      int                `json:"tamper_events_24h"`
-	LatestPolicyVersion  int64              `json:"latest_policy_version"`
-	BrokerUsage24h       BrokerUsageSummary `json:"broker_usage_24h"`
-	SensorCoverage       map[string]int     `json:"sensor_coverage"`
-	PolicyPublicKeyB64   string             `json:"policy_public_key_b64,omitempty"`
-	BrokerGuardianReady  bool               `json:"broker_guardian_ready"`
-	BrokerTriageReady    bool               `json:"broker_triage_ready"`
+	DevicesTotal        int                `json:"devices_total"`
+	DevicesActive       int                `json:"devices_active"`
+	DevicesStale        int                `json:"devices_stale"`
+	DevicesRevoked      int                `json:"devices_revoked"`
+	OpenAlerts          int                `json:"open_alerts"`
+	CriticalAlerts      int                `json:"critical_alerts"`
+	HighAlerts          int                `json:"high_alerts"`
+	TamperEvents24h     int                `json:"tamper_events_24h"`
+	LatestPolicyVersion int64              `json:"latest_policy_version"`
+	BrokerUsage24h      BrokerUsageSummary `json:"broker_usage_24h"`
+	SensorCoverage      map[string]int     `json:"sensor_coverage"`
+	PolicyPublicKeyB64  string             `json:"policy_public_key_b64,omitempty"`
+	BrokerGuardianReady bool               `json:"broker_guardian_ready"`
+	BrokerTriageReady   bool               `json:"broker_triage_ready"`
 }
 
 // Compile-time check that decider.Response is referenced by this package.

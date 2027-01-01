@@ -21,10 +21,10 @@ const (
 )
 
 var (
-	ErrInvalidSignature   = errors.New("invalid ed25519 signature")
-	ErrPolicyRollback     = errors.New("policy version rollback rejected")
-	ErrInvalidPolicy      = errors.New("invalid policy bundle")
-	ErrTokenExpired       = errors.New("maintenance token expired")
+	ErrInvalidSignature    = errors.New("invalid ed25519 signature")
+	ErrPolicyRollback      = errors.New("policy version rollback rejected")
+	ErrInvalidPolicy       = errors.New("invalid policy bundle")
+	ErrTokenExpired        = errors.New("maintenance token expired")
 	ErrTokenDeviceMismatch = errors.New("maintenance token device_id mismatch")
 )
 

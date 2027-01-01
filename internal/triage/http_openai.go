@@ -56,6 +56,10 @@ type OpenAICompatConfig struct {
 	MaxExecsPerDay int
 	AllowPrivate   bool
 	Offline        bool
+	// OpenRouterZDR, when true, appends OpenRouter's Zero Data Retention
+	// routing directive ("provider":{"zdr":true,"data_collection":"deny"}) to
+	// chat completion requests so prompts are routed only to ZDR endpoints.
+	OpenRouterZDR bool
 	// Client, when set, overrides the default SSRF-hardened HTTP client.
 	// It is intended for tests and advanced overrides only: a custom
 	// client bypasses the default SSRF dialer (openAIDialContext), so
@@ -578,10 +582,16 @@ type openAIChatMessage struct {
 	Content string `json:"content"`
 }
 
+type openRouterProviderOpts struct {
+	ZDR            bool   `json:"zdr"`
+	DataCollection string `json:"data_collection,omitempty"`
+}
+
 type openAIChatRequest struct {
-	Model       string              `json:"model"`
-	Temperature float64             `json:"temperature"`
-	Messages    []openAIChatMessage `json:"messages"`
+	Model       string                  `json:"model"`
+	Temperature float64                 `json:"temperature"`
+	Messages    []openAIChatMessage     `json:"messages"`
+	Provider    *openRouterProviderOpts `json:"provider,omitempty"`
 }
 
 type openAIChatResponse struct {
@@ -905,14 +915,21 @@ func (r *OpenAICompatRunner) doChat(ctx context.Context, tier, model, systemProm
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	payload, err := json.Marshal(openAIChatRequest{
+	reqBody := openAIChatRequest{
 		Model:       model,
 		Temperature: 0,
 		Messages: []openAIChatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: prompt},
 		},
-	})
+	}
+	if r.cfg.OpenRouterZDR {
+		reqBody.Provider = &openRouterProviderOpts{
+			ZDR:            true,
+			DataCollection: "deny",
+		}
+	}
+	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return Report{}, fmt.Errorf("triage http %s: marshal request: %w", tier, err)
 	}

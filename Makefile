@@ -1,7 +1,8 @@
-.PHONY: build demo up cockpit doctor update update-check test purple lint sast security verify secret-scan clean help
+.PHONY: build build-fleet demo up cockpit doctor update update-check test purple lint sast security verify secret-scan clean help
 
 help:
-	@echo "build        - compile bin/nightjar and all packages"
+	@echo "build        - compile bin/nightjar, bin/nightjar-fleet, and all packages"
+	@echo "build-fleet  - compile bin/nightjar-fleet central Fleet control plane"
 	@echo "demo         - launch the full isolated end-to-end Nightjar demo + live Cockpit (127.0.0.1:7744)"
 	@echo "up           - start live local Nightjar protection (Numbat watcher + tamper guard + Cockpit)"
 	@echo "cockpit      - serve the loopback Cockpit UI over ~/.nightjar/nightjar.db"
@@ -20,7 +21,12 @@ help:
 build:
 	mkdir -p bin
 	go build -o bin/nightjar ./cmd/nightjar
+	go build -o bin/nightjar-fleet ./cmd/nightjar-fleet
 	go build ./...
+
+build-fleet:
+	mkdir -p bin
+	go build -o bin/nightjar-fleet ./cmd/nightjar-fleet
 
 demo: build
 	./bin/nightjar demo --repo .
