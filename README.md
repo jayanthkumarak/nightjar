@@ -16,7 +16,7 @@ AI coding agents read your files, hold your credentials, run shell commands, and
 
 ```mermaid
 flowchart LR
-    A["AI Coding Agents<br/>Claude · Codex · Cursor · 12 families"] --> B["Local Watch & Redact<br/>Numbat rules · tamper check · secret scrub"]
+    A["AI Coding Agents<br/>Claude · Codex · Cursor · Maki · 13 families"] --> B["Local Watch & Redact<br/>Numbat rules · tamper check · secret scrub"]
     B --> C["Verdict & Optional Triage<br/>Locked severity floor · modular L1/L2/L3"]
     C --> D["Local Cockpit<br/>http://127.0.0.1:7744 · decision timeline"]
 ```
@@ -99,7 +99,7 @@ Launches an isolated sandbox with built-in emulators and opens the live Cockpit 
 - **Modular AI analysis when you want it:** Optionally add Perplexity Guardian (L1, firehose-tuned defaults: 2,400 calls/hr · 20,000/day · $5/day at $0.02/1M tokens) and pick any independent L2/L3 provider (`openai-compat`, `perplexity-agent`, `muse`, `omp`) in `~/.nightjar/config.yaml`. Plaintext API keys in `config.yaml` are rejected at load time.
 - **Every session browsable:** The Cockpit **Activity** tab exposes the full normalized event stream (tens of thousands of events across 1,300+ sessions on a busy laptop) with per-session prompt, command/file/network filters — alerts are only the tip of what Nightjar records.
 - **Built-in self-verification:** `nightjar purple` runs 5 offline adversarial test suites (detection accuracy, evasion/tamper, prompt-injection hijack defense, secret-leak canaries, and crash recovery) in under a second with zero network calls.
-- **12 AI agent families supported:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, and Hermes / OpenClaw / generic MCP agents.
+- **13 AI agent families supported:** Claude Code, OpenAI Codex CLI, Cursor, Windsurf, GitHub Copilot, OMP / Pi, Muse Code, OpenCode, Cline / Roo Code, Amazon Q Developer, Aider, Hermes / OpenClaw / generic MCP agents, and **Maki** via Nightjar's native adapter — upstream Numbat 0.3.0 does not yet support Maki, so MAKI events ingest directly into Nightjar's store (live Lua bridge + at-rest session tailer) without touching `~/.numbat/records.ndjson`. See **[Maki support](docs/maki-support.md)**.
 - **Honest privacy boundaries:** Pattern-based redaction and `IgnorePaths` run before external calls (all-ignored sessions alert locally only). The local SQLite database (`0600`) stores incoming telemetry fields as received and should be treated as sensitive.
 
 ---
@@ -117,13 +117,13 @@ Launches an isolated sandbox with built-in emulators and opens the live Cockpit 
 | `nightjar update` | Check or install verified Numbat and Gleaner updates |
 
 <details>
-<summary>All 19 CLI commands</summary>
+<summary>All 20 CLI commands</summary>
 
 | Group | Command | Purpose |
 | --- | --- | --- |
 | **Run** | `demo`, `up`, `watch`, `cockpit`, `scan` | Sandbox demo, live protection, headless watcher, UI server, one-shot scan |
-| **Setup** | `init`, `version` | Initialize `~/.nightjar/config.yaml`; print version and platform |
-| **Inspect** | `doctor`, `show`, `status`, `alerts`, `inspect`, `agents` | Health check, ~20-token brief, coverage/spend, alerts, session timeline, 12 agent profiles |
+| **Setup** | `init`, `version`, `maki` | Initialize `~/.nightjar/config.yaml`; print version and platform; install/inspect/remove/import the native MAKI adapter (see [Maki support](docs/maki-support.md)) |
+| **Inspect** | `doctor`, `show`, `status`, `alerts`, `inspect`, `agents` | Health check, ~20-token brief, coverage/spend, alerts, session timeline, 13 agent profiles |
 | **Investigate** | `investigate` | Optional web-grounded CVE/IOC lookups (`POST /v1/agent`) |
 | **Guardian** | `gate`, `audit`, `tune` | Pre-action hook gate (`allow\|ask\|block`), Gleaner batch audit, Numbat rule comparison |
 | **Maintain** | `update`, `purple` | Sensor toolchain updater and offline purple-team scorecard |
@@ -151,6 +151,7 @@ Full flag reference, environment variables, and HTTP/SSE API: **[`docs/cli-and-c
 | **[Getting Started](docs/getting-started.md)** | Step-by-step setup, Keychain / env keys, corporate CA (`SSL_CERT_FILE`), custom Numbat rules, Tern plugin |
 | **[Architecture](docs/architecture.md)** | How hunts, 8k slicing, verdict floors, L2/L3 escalation, and enterprise swap seams work |
 | **[CLI &amp; Configuration](docs/cli-and-config.md)** | Complete command, flag, `config.yaml`, env var, and Cockpit API reference |
+| **[Maki support](docs/maki-support.md)** | Native MAKI adapter: live Lua bridge, at-rest session tailer, `nightjar maki install/status/uninstall/scan` |
 | **[Security &amp; Testing](docs/security-and-testing.md)** | Privacy boundary, secret redaction, ZDR handling, purple-team suites, OpenGrep SAST &amp; CI |
 | **[Owner's Guide](docs/nightjar-owners-guide.html)** ([PDF](docs/nightjar-owners-guide.pdf)) | Visual architecture walkthrough |
 | **[Launch Page](site/index.html) &amp; [Agent Prompt](docs/agent-install-prompt.md)** | Copyable installer commands and AI-agent-native deploy prompt |
