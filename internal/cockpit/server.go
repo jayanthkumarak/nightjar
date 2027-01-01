@@ -1924,11 +1924,12 @@ func validateIgnorePath(raw, home string) (string, bool) {
 	case expanded == "$HOME" || expanded == "${HOME}":
 		return "", false
 	}
-	if !homePrefixed && !filepath.IsAbs(expanded) && !isWindowsAbsolutePath(expanded) {
+	isRooted := strings.HasPrefix(expanded, "/") || (strings.HasPrefix(expanded, "\\") && !strings.HasPrefix(expanded, "\\\\"))
+	if !homePrefixed && !filepath.IsAbs(expanded) && !isWindowsAbsolutePath(expanded) && !isRooted {
 		return "", false
 	}
 	clean := filepath.Clean(expanded)
-	if clean == "." || clean == "/" || clean == "" {
+	if clean == "." || clean == "/" || clean == "\\" || clean == "" {
 		return "", false
 	}
 	norm := strings.ReplaceAll(clean, "\\", "/")
