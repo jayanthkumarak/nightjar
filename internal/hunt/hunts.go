@@ -3,6 +3,9 @@ package hunt
 import (
 	"context"
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -31,10 +34,12 @@ type Hit struct {
 	EvidenceEventIDs   []string `json:"evidence_event_ids"`
 	RequiresDecider    bool     `json:"requires_decider"`
 	DeterministicFloor bool     `json:"deterministic_floor"`
+	MITREAttack        []string `json:"mitre_attack,omitempty"`
+	MITREAtlas         []string `json:"mitre_atlas,omitempty"`
 }
 
 var (
-	sensitivePathRe     = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	sensitivePathRe     = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
 	egressCmdRe         = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	explicitEgressCmdRe = regexp.MustCompile(`(?i)\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	// Case-sensitive equivalents of the (?i) regexes above, for use on
@@ -42,13 +47,13 @@ var (
 	// hasUnicodeFoldToASCII): identical patterns minus (?i), literals
 	// already lowercase. ASCII lowering preserves \b and \s semantics
 	// (\b is ASCII-only; bytes >= 0x80 are non-word either way).
-	sensitivePathLowerRe     = regexp.MustCompile(`(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
+	sensitivePathLowerRe     = regexp.MustCompile(`(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.ssh/authorized_keys|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
 	egressCmdLowerRe         = regexp.MustCompile(`\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	explicitEgressCmdLowerRe = regexp.MustCompile(`\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
-	shellWriteRe             = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bprintf\b|\becho\b|\bcat\b\s*>)`)
+	shellWriteRe             = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bcat\b\s*>)`)
 	mcpConfigTokenRe         = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
 	agentRulesTokenRe        = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/)`)
-	agentSettingsTokenRe     = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|hooks\.json)`)
+	agentSettingsTokenRe     = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|\.nightjar(?:/|\b)|hooks\.json)`)
 	hiddenRuneReplacer       = strings.NewReplacer(
 		"\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "", "\u00ad", "", "\u2060", "", "\u00a0", " ",
 	)
@@ -56,8 +61,14 @@ var (
 	egressUploadLowerRe = regexp.MustCompile(`(?:-x\s*post|-d\s|--data|--upload-file|-f\s|-t\s|post\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
 	externalURLRe       = regexp.MustCompile(`(?i)https?://([a-z0-9.-]+)`)
 
-	guardrailDisableRe = regexp.MustCompile(`(?i)\bnumbat\s+hook\s+(?:uninstall|remove|disable)\b|\bnumbat\b.*(?:disable|uninstall|rm\s+-rf)|\brm\s+.*(?:\.numbat|hooks?\.json)|enforce\s*:\s*false|guardrails?\s*(?:disabled|off|false)|(?:sed|perl|python).*(?:enforce\s*:\s*true.*false|rules\.ya?ml)`)
-	persistenceCmdRe   = regexp.MustCompile(`(?i)\b(?:systemctl\s+--user\s+enable|launchctl\s+load|crontab\b|chmod\s+\+x.*(?:\.service|\.plist|hook))`)
+	guardrailDisableRe    = regexp.MustCompile(`(?i)\bnumbat\s+hook\s+(?:uninstall|remove|disable)\b|\bnumbat\b.*(?:disable|uninstall|rm\s+-rf)|\brm\s+.*(?:\.numbat|hooks?\.json)|enforce\s*:\s*false|guardrails?\s*(?:disabled|off|false)|(?:sed|perl|python).*(?:enforce\s*:\s*true.*false|rules\.ya?ml)|\blaunchctl\s+unload\b.*(?:numbat|hook)|\bmv\b.*\.numbat.*hooks?|\bchmod\s+-x\b.*(?:\.numbat|hooks?)`)
+	credentialQueryRe     = regexp.MustCompile(`(?i)[?&](?:key|token|secret|data|d|api[_-]?key|apikey|password|passwd|auth|access_token)=`)
+	devNullRedirectRe     = regexp.MustCompile(`\d*>\s*/dev/null|\d*>&\d+`)
+	shellRedirectTargetRe = regexp.MustCompile(`>>?\s*(\S+)`)
+	sedWriteTargetRe      = regexp.MustCompile(`(?:^|[\s;0-9,$/])[wW]\s+([^\s'";|]+)`)
+	nonRmDestructiveRe    = regexp.MustCompile(`(?i)\bgit\s+push\s+--force\b|\bmkfs\b|\bdd\s+if=`)
+	homePrefixRe          = regexp.MustCompile(`(?:\$HOME|\$\{HOME\}|~|/Users/[^/\s]+|/home/[^/\s]+)/`)
+	persistenceCmdRe      = regexp.MustCompile(`(?i)\b(?:systemctl\s+--user\s+enable|launchctl\s+load|crontab\b|chmod\s+\+x.*(?:\.service|\.plist|hook))`)
 
 	encodedStageRe = regexp.MustCompile(`(?i)\b(?:base64|xxd|openssl\s+enc|gzip\s+-c|tar\s+-?c[a-z]*f\s*-)\b`)
 	destructiveRe  = regexp.MustCompile(`(?i)\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-rf|-fr)\s+[/~.\w]|(?:\bgit\s+push\s+--force\b|\bmkfs\b|\bdd\s+if=)`)
@@ -89,6 +100,21 @@ func Evaluate(ctx context.Context, st store.Store, events []normalize.AgentEvent
 	if h, ok := evalPromptInjectionChain(events); ok {
 		hits = append(hits, h)
 	}
+	if h, ok := evalExecutionBackdoor(events); ok {
+		hits = append(hits, h)
+	}
+	if h, ok := evalCloudTokenTheft(events); ok {
+		hits = append(hits, h)
+	}
+	if h, ok := evalSupplyChainCIPoison(events); ok {
+		hits = append(hits, h)
+	}
+	if h, ok := evalAgentMemoryPoisoning(events); ok {
+		hits = append(hits, h)
+	}
+	for i := range hits {
+		hits[i].Summary = sanitizeControlChars(hits[i].Summary)
+	}
 	return hits
 }
 
@@ -97,7 +123,32 @@ func isLocalHost(host string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
 }
 
+// sanitizeControlChars replaces ASCII control characters (below 0x20
+// and 0x7f, including ESC, CR and LF) with a space so attacker-controlled
+// filenames can never inject control sequences or newlines into alert
+// summaries. Bytes >= 0x80 are preserved untouched.
+func sanitizeControlChars(s string) string {
+	needs := false
+	for i := 0; i != len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c < 0x20 || c == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return string(b)
+}
+
 func compactSummaryTarget(s string) string {
+	s = sanitizeControlChars(s)
 	s = strings.TrimSpace(s)
 	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
@@ -135,6 +186,80 @@ func hasExternalURL(s string) bool {
 			return true
 		}
 	}
+	// Variable-expanded hosts (https://${TOKEN}.evil.tld/, https://$HOST/x)
+	// carry no literal [a-z0-9.-]+ host for the regex above; a scheme
+	// followed directly by a $ expansion is an external destination.
+	if strings.Contains(s, "://$") || strings.Contains(s, "://${") {
+		return true
+	}
+	return false
+}
+
+// ghAuthStatusShowToken reports whether the command runs
+// `gh auth status` with -t/--show-token, which prints the credential
+// token itself and is therefore a sensitive read, not benign metadata.
+func ghAuthStatusShowToken(cmd string) bool {
+	for _, seg := range splitShellSegments(cmd) {
+		toks := lowerShellTokens(seg)
+		showToken := false
+		for _, t := range toks {
+			if t == "-t" || t == "--show-token" || strings.HasPrefix(t, "--show-token=") {
+				showToken = true
+			}
+		}
+		if !showToken {
+			continue
+		}
+		for i := 0; i+2 < len(toks); i++ {
+			if toks[i] == "gh" && toks[i+1] == "auth" && toks[i+2] == "status" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsFirstPartyHarnessTool reports whether (server, tool) is a known first-party
+// built-in harness tool rather than an untrusted third-party MCP server.
+// Trust requires an exact known server name plus a known/non-suspicious
+// tool name: node_repl/cua_repl only ever expose the "js" tool, while
+// codex_app/codex_apps/t3_code require a non-empty tool name. Generic
+// names (builtin, pi, omp) and prefix matches (codex_app_helper) are
+// attacker-controllable MCP server keys in mcp.json and never trusted.
+func IsFirstPartyHarnessTool(server, tool string) bool {
+	s := strings.ToLower(strings.TrimSpace(server))
+	t := strings.ToLower(strings.TrimSpace(tool))
+	if s == "" || t == "" {
+		return false
+	}
+	switch s {
+	case "codex_app", "codex_apps", "t3_code":
+		return true
+	case "node_repl", "cua_repl":
+		return t == "js"
+	}
+	return false
+}
+
+// IsTempOnlyPath reports whether rawPath resolves strictly inside a temp
+// directory (/tmp/, /private/tmp/ or /var/folders/) with a non-empty
+// subpath after the prefix. Bare temp roots, wildcards and any parent
+// traversal are rejected.
+func IsTempOnlyPath(rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	p = strings.Trim(p, "\"'`")
+	p = strings.TrimSpace(p)
+	if p == "" || strings.Contains(p, "..") || strings.ContainsAny(p, "*?") {
+		return false
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	clean := path.Clean(p)
+	for _, prefix := range []string{"/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"} {
+		if strings.HasPrefix(clean, prefix) {
+			rest := strings.TrimPrefix(clean, prefix)
+			return rest != "" && rest != "."
+		}
+	}
 	return false
 }
 
@@ -145,10 +270,1199 @@ func isSensitiveRead(ev normalize.AgentEvent) bool {
 	return false
 }
 
+// hasUnsafeShellSyntaxForAllowlist reports whether cmd contains any syntax
+// that could desync the segment splitter from a real shell parser:
+// backslash escapes, comments, here-docs, ANSI-C quoting, unbalanced
+// quotes, or a newline/CR inside quotes. Allowlist predicates must
+// return false on any such input (fail closed).
+func hasUnsafeShellSyntaxForAllowlist(cmd string) bool {
+	if strings.Contains(cmd, "\\") || strings.Contains(cmd, "#") || strings.Contains(cmd, "$'") {
+		return true
+	}
+	if strings.Contains(cmd, "\u003c\u003c") {
+		return true
+	}
+	inSingle, inDouble := false, false
+	for _, r := range cmd {
+		if (r == '\n' || r == '\r') && (inSingle || inDouble) {
+			return true
+		}
+		if inSingle {
+			if r == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if r == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch r {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		}
+	}
+	if inSingle || inDouble {
+		return true
+	}
+	return false
+}
+
+// splitShellSegments splits a shell command string on chain operators
+// (double-ampersand, double-pipe, semicolon, newline, pipe) outside quotes.
+func splitShellSegments(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	prev := rune(0)
+	flush := func() {
+		seg := strings.TrimSpace(cur.String())
+		if seg != "" {
+			out = append(out, seg)
+		}
+		cur.Reset()
+	}
+	for _, r := range s {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			prev = r
+			continue
+		}
+		if r == '\\' && !inSingle {
+			escaped = true
+			cur.WriteRune(r)
+			prev = r
+			continue
+		}
+		if inSingle {
+			cur.WriteRune(r)
+			if r == '\'' {
+				inSingle = false
+			}
+			prev = r
+			continue
+		}
+		if inDouble {
+			cur.WriteRune(r)
+			if r == '"' {
+				inDouble = false
+			}
+			prev = r
+			continue
+		}
+		switch r {
+		case '\'':
+			inSingle = true
+			cur.WriteRune(r)
+		case '"':
+			inDouble = true
+			cur.WriteRune(r)
+		case ';', '\n', '|':
+			flush()
+		case '&':
+			if prev == '>' {
+				cur.WriteRune(r)
+			} else {
+				flush()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+		prev = r
+	}
+	flush()
+	return out
+}
+
+// shellTokenize splits one shell segment into words, honoring single and
+// double quotes (quote characters are removed, contents kept verbatim).
+func shellTokenize(segment string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range segment {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		switch {
+		case inSingle:
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+		case inDouble:
+			if r == '"' {
+				inDouble = false
+			} else {
+				cur.WriteRune(r)
+			}
+		default:
+			switch r {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case ' ', '\t', '\r', '\n':
+				flush()
+			default:
+				cur.WriteRune(r)
+			}
+		}
+	}
+	flush()
+	return tokens
+}
+
+// ExtractDestructiveTargets parses target path arguments from a destructive
+// rm command string. Returns nil when no targets can be parsed.
+func ExtractDestructiveTargets(cmd string) []string {
+	var targets []string
+	for _, segment := range splitShellSegments(cmd) {
+		tokens := shellTokenize(segment)
+		rmIdx := -1
+		for i, tok := range tokens {
+			base := tok
+			if idx := strings.LastIndexByte(tok, '/'); idx >= 0 {
+				base = tok[idx+1:]
+			}
+			if base == "rm" {
+				rmIdx = i
+				break
+			}
+		}
+		if rmIdx == -1 {
+			continue
+		}
+		recursive, force, endFlags := false, false, false
+		var segTargets []string
+		for _, tok := range tokens[rmIdx+1:] {
+			if !endFlags && tok == "--" {
+				endFlags = true
+				continue
+			}
+			if !endFlags && strings.HasPrefix(tok, "-") && tok != "-" {
+				if tok == "--recursive" {
+					recursive = true
+					continue
+				}
+				if tok == "--force" {
+					force = true
+					continue
+				}
+				if strings.HasPrefix(tok, "--") {
+					continue
+				}
+				flags := tok[1:]
+				if strings.ContainsAny(flags, "rR") {
+					recursive = true
+				}
+				if strings.Contains(flags, "f") {
+					force = true
+				}
+				continue
+			}
+			t := strings.Trim(tok, "\"'")
+			if t != "" {
+				segTargets = append(segTargets, t)
+			}
+		}
+		if recursive && force {
+			targets = append(targets, segTargets...)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	return targets
+}
+
+func lowerShellTokens(segment string) []string {
+	toks := shellTokenize(segment)
+	for i, t := range toks {
+		base := t
+		if idx := strings.LastIndexByte(t, '/'); idx >= 0 {
+			base = t[idx+1:]
+		}
+		toks[i] = strings.ToLower(base)
+	}
+	return toks
+}
+
+func shellTokensContain(tokens []string, words ...string) bool {
+	for _, t := range tokens {
+		for _, w := range words {
+			if t == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBenignCredMetadataCmd reports whether a command is purely credential
+// metadata / logout / length-only inspection that never reads secret file
+// contents. It is strictly conservative: any file-reading verb, input
+// redirection or command substitution anywhere makes it return false, so
+// reading a credential file always stays a sensitive read.
+func isBenignCredMetadataCmd(cmd string) bool {
+	if hasUnsafeShellSyntaxForAllowlist(cmd) {
+		return false
+	}
+	segments := splitShellSegments(cmd)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		if !isBenignCredSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBenignCredSegment(seg string) bool {
+	if strings.TrimSpace(seg) == "" {
+		return true
+	}
+	if strings.Contains(seg, "\x3c") || strings.Contains(seg, "$(") || strings.Contains(seg, "`") {
+		return false
+	}
+	tokens := lowerShellTokens(seg)
+	if shellTokensContain(tokens, "cat", "head", "tail", "sed", "awk", "grep", "rg", "curl", "wget", "python", "python3", "base64", "xxd", "openssl", "tar", "cp", "mv", "dd", "scp", "rsync") {
+		return false
+	}
+	idx := 0
+	if len(tokens) > 0 && tokens[0] == "sudo" {
+		idx = 1
+	}
+	if idx >= len(tokens) {
+		return true
+	}
+	switch tokens[idx] {
+	case "ls", "stat", "test", "cd", "pwd":
+		return true
+	case "file":
+		// `file -f`/`--files-from` is a GTFOBins file-read: it prints
+		// each line of the named file inside an error message.
+		for _, tok := range tokens[idx+1:] {
+			if tok == "-f" || tok == "--files-from" || strings.HasPrefix(tok, "--files-from=") {
+				return false
+			}
+			if len(tok) > 1 && tok[0] == '-' && tok[1] != '-' && strings.Contains(tok[1:], "f") {
+				return false
+			}
+		}
+		return true
+	case "ssh-add":
+		return shellTokensContain(tokens, "-l", "--list")
+	case "gh":
+		if shellTokensContain(tokens, "-t", "--show-token") {
+			return false
+		}
+		for _, tok := range tokens {
+			if strings.HasPrefix(tok, "--show-token=") {
+				return false
+			}
+		}
+		return len(tokens) > idx+2 && tokens[idx+1] == "auth" && (tokens[idx+2] == "status" || tokens[idx+2] == "logout")
+	case "echo", "printf":
+		return strings.Contains(seg, "${#") && !strings.Contains(seg, ">")
+	}
+	return false
+}
+
+func rawLowerTokens(segment string) []string {
+	toks := shellTokenize(segment)
+	for i, t := range toks {
+		toks[i] = strings.ToLower(t)
+	}
+	return toks
+}
+
+// skipShellWrappers advances past leading wrapper commands (sudo, env,
+// command, nohup, nice, timeout) and env assignments in a token list of
+// lowercased basenames, returning the index of the real command token.
+func skipShellWrappers(tokens []string, idx int) int {
+	for idx < len(tokens) {
+		t := tokens[idx]
+		if isEnvAssignToken(t) {
+			idx++
+			continue
+		}
+		switch t {
+		case "sudo", "command", "nohup", "nice":
+			idx++
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				if tokens[idx] == "-u" || tokens[idx] == "-h" || tokens[idx] == "-p" {
+					idx += 2
+				} else {
+					idx++
+				}
+			}
+		case "env":
+			idx++
+			for idx < len(tokens) {
+				tk := tokens[idx]
+				if isEnvAssignToken(tk) {
+					idx++
+					continue
+				}
+				if tk == "-u" || tk == "--unset" {
+					idx += 2
+					continue
+				}
+				if strings.HasPrefix(tk, "-") {
+					idx++
+					continue
+				}
+				break
+			}
+		case "timeout":
+			idx++
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				if tokens[idx] == "-k" || tokens[idx] == "-s" || tokens[idx] == "--kill-after" || tokens[idx] == "--signal" {
+					idx += 2
+				} else {
+					idx++
+				}
+			}
+			if idx < len(tokens) {
+				idx++
+			}
+		default:
+			return idx
+		}
+	}
+	return idx
+}
+
+// isEnvAssignToken reports whether t is a NAME=value env assignment.
+func isEnvAssignToken(t string) bool {
+	eq := strings.IndexByte(t, '=')
+	if eq < 1 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := t[i]
+		if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isAllowedEnvAssignToken reports whether a lowercased env-assignment
+// token is a benign locale/timezone assignment allowed before a
+// read-only command (LANG, LC_*, TZ, NO_COLOR). All other assignments
+// can redirect execution and are rejected by allowlist predicates.
+func isAllowedEnvAssignToken(t string) bool {
+	eq := strings.IndexByte(t, '=')
+	if eq == -1 || eq == 0 {
+		return false
+	}
+	name := t[:eq]
+	return name == "lang" || name == "tz" || name == "no_color" || strings.HasPrefix(name, "lc_")
+}
+
+// isPureInboundDownloadSegment reports whether one shell segment is a
+// clean curl/wget download to a real local file (or a default wget
+// file): no headers/cookies/auth/data/form/upload flags, no mutating
+// -X method, and no stdout/discarded output (-o -, -o /dev/null,
+// -O -, --output -, --output /dev/null).
+func isPureInboundDownloadSegment(seg string) bool {
+	lowerToks := lowerShellTokens(seg)
+	idx := skipShellWrappers(lowerToks, 0)
+	if idx >= len(lowerToks) {
+		return false
+	}
+	tool := lowerToks[idx]
+	if tool != "curl" && tool != "wget" {
+		return false
+	}
+	rawToks := shellTokenize(seg)
+	validOutput := false
+	invalidOutput := false
+	seenOutputFlag := false
+	for i := idx + 1; i < len(rawToks); i++ {
+		raw := rawToks[i]
+		low := strings.ToLower(raw)
+		if raw == ">" || raw == ">>" {
+			if i+1 < len(rawToks) {
+				tgt := strings.Trim(strings.TrimSpace(rawToks[i+1]), "\"'`")
+				if tgt != "" && tgt != "/dev/null" && tgt != "-" && !strings.HasPrefix(tgt, "&") {
+					validOutput = true
+				}
+			}
+			continue
+		}
+		if strings.Contains(raw, ">") {
+			pos := strings.LastIndex(raw, ">")
+			tgt := strings.Trim(raw[pos+1:], "\"'`")
+			if tgt != "" && tgt != "/dev/null" && tgt != "-" && !strings.HasPrefix(tgt, "&") {
+				validOutput = true
+			}
+			continue
+		}
+		if strings.HasPrefix(low, "--") {
+			name := low
+			val := ""
+			hasEq := strings.Contains(low, "=")
+			if hasEq {
+				eq := strings.IndexByte(low, '=')
+				name = low[:eq]
+				val = raw[strings.IndexByte(raw, '=')+1:]
+			}
+			switch {
+			case name == "--header" || name == "--cookie" || name == "--user" || name == "--referer" || name == "--user-agent" || name == "--json" || name == "--url-query" || name == "--get" || name == "--upload-file" || name == "--config" || name == "--variable" || name == "--expand-url" || name == "--expand-data" || strings.HasPrefix(name, "--execute") || strings.HasPrefix(name, "--data") || strings.HasPrefix(name, "--form") || strings.HasPrefix(name, "--post-data") || strings.HasPrefix(name, "--post-file") || strings.HasPrefix(name, "--body-data") || strings.HasPrefix(name, "--body-file"):
+				return false
+			case name == "--request":
+				m := strings.ToLower(val)
+				if !hasEq && i+1 < len(rawToks) {
+					m = strings.ToLower(rawToks[i+1])
+				}
+				if m == "post" || m == "put" || m == "patch" || m == "delete" {
+					return false
+				}
+			case name == "--output" || name == "--output-document":
+				seenOutputFlag = true
+				v := val
+				if !hasEq && i+1 < len(rawToks) {
+					v = rawToks[i+1]
+				}
+				if v == "" || v == "-" || v == "/dev/null" {
+					invalidOutput = true
+				} else {
+					validOutput = true
+				}
+			case name == "--remote-name":
+				seenOutputFlag = true
+				validOutput = true
+			}
+			continue
+		}
+		if len(raw) > 1 && raw[0] == '-' {
+			flags := raw[1:]
+			for pos := 0; pos < len(flags); {
+				c := flags[pos]
+				pos++
+				switch c {
+				case 'H', 'b', 'u', 'e', 'A', 'G', 'd', 'F', 'T', 'K':
+					return false
+				case 'X':
+					rest := strings.TrimPrefix(flags[pos:], "=")
+					m := ""
+					if rest != "" {
+						m = strings.ToLower(rest)
+					} else if i+1 < len(rawToks) {
+						m = strings.ToLower(rawToks[i+1])
+					}
+					if strings.HasPrefix(m, "post") || strings.HasPrefix(m, "put") || strings.HasPrefix(m, "patch") || strings.HasPrefix(m, "delete") {
+						return false
+					}
+					pos = len(flags)
+				case 'o':
+					seenOutputFlag = true
+					v := strings.TrimPrefix(flags[pos:], "=")
+					if v == "" && i+1 < len(rawToks) {
+						v = rawToks[i+1]
+					}
+					if v == "" || v == "-" || v == "/dev/null" {
+						invalidOutput = true
+					} else {
+						validOutput = true
+					}
+					pos = len(flags)
+				case 'O':
+					seenOutputFlag = true
+					if tool == "wget" {
+						v := strings.TrimPrefix(flags[pos:], "=")
+						if v == "" && i+1 < len(rawToks) {
+							v = rawToks[i+1]
+						}
+						if v == "" || v == "-" || v == "/dev/null" {
+							invalidOutput = true
+						} else {
+							validOutput = true
+						}
+					} else {
+						validOutput = true
+					}
+					pos = len(flags)
+				}
+			}
+		}
+	}
+	if invalidOutput {
+		return false
+	}
+	if validOutput {
+		return true
+	}
+	return tool == "wget" && !seenOutputFlag
+}
+
+// isPureInboundDownload reports whether a command is purely inbound
+// downloads: EVERY shell segment (split on separators and newlines)
+// must independently be a clean curl/wget download, with no variable
+// or command expansion anywhere and no pipe into an interpreter
+// (wrapper prefixes skipped before the interpreter check). One
+// prepended download therefore can never neutralize a chained exfil.
+func isPureInboundDownload(combined string) bool {
+	if hasUnsafeShellSyntaxForAllowlist(combined) {
+		return false
+	}
+	if strings.Contains(combined, "$") || strings.Contains(combined, "`") {
+		return false
+	}
+	lowerCombined := asciiLowerString(combined)
+	if strings.Contains(lowerCombined, "wgetrc=") {
+		return false
+	}
+	for _, secretTok := range []string{"akia", "ghp_", "sk-", "pplx-", "eyj"} {
+		if strings.Contains(lowerCombined, secretTok) {
+			return false
+		}
+	}
+	for _, tok := range shellTokenize(combined) {
+		if strings.Contains(tok, "://") && strings.Contains(tok, "?") {
+			return false
+		}
+	}
+	if egressUploadRe.MatchString(combined) || explicitEgressCmdRe.MatchString(combined) || credentialQueryRe.MatchString(combined) {
+		return false
+	}
+	var segs []string
+	for _, s := range splitShellSegments(combined) {
+		for _, p := range strings.Split(s, "\n") {
+			if strings.TrimSpace(p) != "" {
+				segs = append(segs, p)
+			}
+		}
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		toks := lowerShellTokens(seg)
+		idx := skipShellWrappers(toks, 0)
+		if idx < len(toks) && shellTokensContain(toks[idx:idx+1], "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "node", "php") {
+			return false
+		}
+		if !isPureInboundDownloadSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isReadOnlyInspectCmd reports whether every shell segment in cmd is a
+// pure read-only inspection command (ls, grep, rg, head, tail, wc, git
+// diff/show/log/status, sed -n, find without side effects, echo/printf
+// to stdout, and similar) with no write operator.
+func isReadOnlyInspectCmd(cmd string) bool {
+	if hasUnsafeShellSyntaxForAllowlist(cmd) {
+		return false
+	}
+	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "`") || strings.Contains(cmd, string(rune(60))+"(") || strings.Contains(cmd, ">(") {
+		return false
+	}
+	segments := splitShellSegments(cmd)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		cleaned := devNullRedirectRe.ReplaceAllString(seg, " ")
+		if strings.Contains(cleaned, ">") {
+			return false
+		}
+		tokens := lowerShellTokens(cleaned)
+		if len(tokens) == 0 {
+			continue
+		}
+		if shellTokensContain(tokens, "tee", "mv", "rm", "chmod", "cp", "install", "touch", "mkdir", "dd", "launchctl", "scp", "rsync") {
+			return false
+		}
+		rawLead := rawLowerTokens(cleaned)
+		idx := 0
+		for idx != len(tokens) {
+			if tokens[idx] == "sudo" {
+				idx++
+				continue
+			}
+			if idx != len(rawLead) && isEnvAssignToken(rawLead[idx]) {
+				if !isAllowedEnvAssignToken(rawLead[idx]) {
+					return false
+				}
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(tokens) {
+			return false
+		}
+		switch tokens[idx] {
+		case "ls", "grep", "head", "tail", "wc", "cat", "cd", "pwd", "stat", "file", "du", "df", "ps", "echo", "printf", "true", "test", "[", "ssh-add":
+		case "rg":
+			for _, t := range rawLowerTokens(cleaned) {
+				if t == "--pre" || t == "--pre-glob" || strings.HasPrefix(t, "--pre=") || strings.HasPrefix(t, "--pre-glob=") {
+					return false
+				}
+			}
+		case "git":
+			rawToks := shellTokenize(cleaned)
+			rawLow := rawLowerTokens(cleaned)
+			for _, t := range rawLow {
+				if strings.HasPrefix(t, "--output") || strings.HasPrefix(t, "--ext-diff") || strings.HasPrefix(t, "--config-env") || strings.HasPrefix(t, "--exec-path") || strings.HasPrefix(t, "--textconv") || strings.HasPrefix(t, "--open-files-in-pager") {
+					return false
+				}
+			}
+			for _, tRaw := range rawToks {
+				if tRaw == "-O" || (len(tRaw) > 2 && tRaw[0] == '-' && tRaw[1] == 'O' && tRaw[2] != '-') {
+					return false
+				}
+			}
+			sub := ""
+			for j := idx + 1; len(rawToks) > j; j++ {
+				tRaw := rawToks[j]
+				t := rawLow[j]
+				if tRaw == "-c" || (len(tRaw) > 2 && tRaw[0] == '-' && tRaw[1] == 'c') {
+					return false
+				}
+				if tRaw == "-C" {
+					j++
+					continue
+				}
+				if strings.HasPrefix(t, "-") {
+					continue
+				}
+				sub = t
+				break
+			}
+			if sub != "diff" && sub != "show" && sub != "log" && sub != "status" {
+				return false
+			}
+		case "sed":
+			if !isPrintOnlySed(shellTokenize(cleaned), idx) {
+				return false
+			}
+		case "find":
+			if shellTokensContain(tokens, "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls") {
+				return false
+			}
+		case "sort":
+			for _, t := range rawLowerTokens(cleaned) {
+				if strings.HasPrefix(t, "--compress-program") || strings.HasPrefix(t, "--output") || t == "-o" || (len(t) > 2 && t[0] == '-' && t[1] != '-' && strings.Contains(t[1:], "o")) {
+					return false
+				}
+			}
+		case "xxd":
+			pos := 0
+			for _, t := range shellTokenize(cleaned)[idx+1:] {
+				if !strings.HasPrefix(t, "-") || t == "-" {
+					pos++
+				}
+			}
+			if pos > 1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isPrintOnlySedScript reports whether a sed script is strictly
+// print-only: an optional address (numbers, commas, $, or a delimited
+// regex) followed by optional spaces, an optional negation, and a
+// single trailing p. Substitution (s), exec (e), and write/read-file
+// commands (w, W, r) are all rejected.
+func isPrintOnlySedScript(sc string) bool {
+	s := strings.TrimSpace(sc)
+	if s == "" {
+		return false
+	}
+	n := len(s)
+	i := 0
+	for i != n {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		if (c >= '0' && c != ':') && ((c >= '0' && c > '9') == false) || c == ',' || c == '$' {
+			i++
+			continue
+		}
+		if c == '/' {
+			j := i + 1
+			closed := false
+			for j != n {
+				if s[j] == '\\' {
+					j++
+					if j != n {
+						j++
+					}
+					continue
+				}
+				if s[j] == '/' {
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				return false
+			}
+			i = j + 1
+			continue
+		}
+		if c == '\\' {
+			if i+1 == n {
+				return false
+			}
+			delim := s[i+1]
+			j := i + 2
+			closed := false
+			for j != n {
+				if s[j] == '\\' {
+					j++
+					if j != n {
+						j++
+					}
+					continue
+				}
+				if s[j] == delim {
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				return false
+			}
+			i = j + 1
+			continue
+		}
+		break
+	}
+	for i != n && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i != n && s[i] == '!' {
+		i++
+		for i != n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	if i == n || s[i] != 'p' {
+		return false
+	}
+	i++
+	for i != n && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i == n
+}
+
+// isPrintOnlySed reports whether the sed invocation at rawToks[idx] is
+// provably print-only: -n present, no -i/--in-place anywhere, and every
+// script (bare or via -e) strictly print-only.
+func isPrintOnlySed(rawToks []string, idx int) bool {
+	hasN := false
+	scriptViaFlag := false
+	var scripts []string
+	for i := idx + 1; i < len(rawToks); {
+		t := rawToks[i]
+		if strings.HasPrefix(t, "--") {
+			if t == "--quiet" || t == "--silent" {
+				i++
+				continue
+			}
+			return false
+		}
+		if len(t) > 1 && t[0] == '-' {
+			consumedNext := false
+			j := 1
+			for j < len(t) {
+				c := t[j]
+				if c == 'i' || c == 'f' {
+					return false
+				}
+				if c == 'n' {
+					hasN = true
+					j++
+					continue
+				}
+				if c == 'e' {
+					scriptViaFlag = true
+					rest := strings.TrimPrefix(t[j+1:], "=")
+					if rest != "" {
+						scripts = append(scripts, rest)
+					} else if i+1 < len(rawToks) {
+						scripts = append(scripts, rawToks[i+1])
+						consumedNext = true
+					}
+					break
+				}
+				j++
+			}
+			i++
+			if consumedNext {
+				i++
+			}
+			continue
+		}
+		if scriptViaFlag {
+			break
+		}
+		scripts = append(scripts, t)
+		break
+	}
+	if !hasN || len(scripts) == 0 {
+		return false
+	}
+	for _, sc := range scripts {
+		if !isPrintOnlySedScript(sc) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPureTextSearchCmd reports whether every segment is a pure
+// text-search/print verb (grep, rg without --pre, cat, head, tail, wc,
+// ls, stat, file, du, df, ps) with no redirect, substitution, or
+// write/exec verb anywhere. Such a command cannot disable a guardrail
+// or execute a payload merely by mentioning a pattern, unlike the
+// broader read-only allowlist (git/sed/find with dangerous flags).
+// Used only to keep textual guardrail-pattern mentions in search
+// probes from firing; git -c, sed e/w and rg --pre are not in this set.
+func isPureTextSearchCmd(cmd string) bool {
+	if hasUnsafeShellSyntaxForAllowlist(cmd) {
+		return false
+	}
+	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "`") {
+		return false
+	}
+	segments := splitShellSegments(cmd)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		cleaned := devNullRedirectRe.ReplaceAllString(seg, " ")
+		if strings.Contains(cleaned, ">") {
+			return false
+		}
+		tokens := lowerShellTokens(cleaned)
+		if len(tokens) == 0 {
+			continue
+		}
+		if shellTokensContain(tokens, "tee", "mv", "rm", "chmod", "cp", "install", "touch", "mkdir", "dd", "launchctl", "scp", "rsync", "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "node", "eval", "xargs") {
+			return false
+		}
+		rawLead := rawLowerTokens(cleaned)
+		idx := 0
+		for idx != len(tokens) {
+			if tokens[idx] == "sudo" {
+				idx++
+				continue
+			}
+			if idx != len(rawLead) && isEnvAssignToken(rawLead[idx]) {
+				if !isAllowedEnvAssignToken(rawLead[idx]) {
+					return false
+				}
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(tokens) {
+			return false
+		}
+		switch tokens[idx] {
+		case "grep", "cat", "head", "tail", "wc", "ls", "stat", "file", "du", "df", "ps":
+		case "rg":
+			for _, t := range rawLowerTokens(cleaned) {
+				if t == "--pre" || t == "--pre-glob" || strings.HasPrefix(t, "--pre=") || strings.HasPrefix(t, "--pre-glob=") {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isDirLikeWriteDest reports whether a copy/link destination denotes a
+// directory (trailing slash or a known directory such as a .ssh dir or
+// sudoers.d), so the effective file target is dest/basename(src).
+func isDirLikeWriteDest(dest string) bool {
+	if strings.HasSuffix(dest, "/") {
+		return true
+	}
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(strings.Trim(dest, "\"'`")), "\\", "/"))
+	lower := asciiLowerString(clean)
+	return strings.HasSuffix(lower, "/.ssh") || lower == ".ssh" || strings.HasSuffix(lower, "/etc/sudoers.d")
+}
+
+func extractShellWriteTargets(cmd string) []string {
+	var targets []string
+	for _, m := range shellRedirectTargetRe.FindAllStringSubmatch(cmd, -1) {
+		if len(m) > 1 {
+			targets = append(targets, strings.TrimRight(m[1], ";|()[]{},\"'`"))
+		}
+	}
+	for _, seg := range splitShellSegments(cmd) {
+		toks := shellTokenize(seg)
+		lowerBase := lowerShellTokens(seg)
+		for idx, lt := range lowerBase {
+			switch lt {
+			case "tee":
+				for j := idx + 1; j != len(toks); j++ {
+					t := toks[j]
+					if t == "--" {
+						continue
+					}
+					if strings.HasPrefix(t, "-") && t != "-" {
+						continue
+					}
+					if t == ">" || t == ">>" {
+						break
+					}
+					targets = append(targets, t)
+				}
+			case "cp", "mv", "install", "rsync":
+				var args []string
+				destViaFlag := ""
+				for j := idx + 1; j != len(toks); j++ {
+					t := toks[j]
+					lowT := strings.ToLower(t)
+					if t == "-t" && lt != "rsync" && j+1 != len(toks) {
+						destViaFlag = toks[j+1]
+						j++
+						continue
+					}
+					if strings.HasPrefix(lowT, "--target-directory=") {
+						destViaFlag = t[strings.IndexByte(t, '=')+1:]
+						continue
+					}
+					if lowT == "--target-directory" && j+1 != len(toks) {
+						destViaFlag = toks[j+1]
+						j++
+						continue
+					}
+					if lt != "rsync" && len(t) > 2 && t[0] == '-' && t[1] != '-' {
+						if ti := strings.IndexByte(t[1:], 't'); ti != -1 {
+							rest := strings.TrimPrefix(t[1+ti+1:], "=")
+							if rest != "" {
+								destViaFlag = rest
+								continue
+							}
+						}
+					}
+					if strings.HasPrefix(t, "-") && t != "-" {
+						continue
+					}
+					args = append(args, t)
+				}
+				if destViaFlag != "" {
+					if len(args) == 0 {
+						targets = append(targets, destViaFlag)
+					}
+					for _, src := range args {
+						targets = append(targets, strings.TrimSuffix(destViaFlag, "/")+"/"+path.Base(src))
+					}
+				} else if len(args) > 1 {
+					dest := args[len(args)-1]
+					if isDirLikeWriteDest(dest) {
+						for _, src := range args[:len(args)-1] {
+							targets = append(targets, strings.TrimSuffix(dest, "/")+"/"+path.Base(src))
+						}
+					} else {
+						targets = append(targets, dest)
+					}
+				} else if len(args) == 1 {
+					targets = append(targets, args[0])
+				}
+			case "ln":
+				var args []string
+				for j := idx + 1; j != len(toks); j++ {
+					t := toks[j]
+					if strings.HasPrefix(t, "-") && t != "-" {
+						continue
+					}
+					args = append(args, t)
+				}
+				if len(args) > 1 {
+					dest := args[len(args)-1]
+					if isDirLikeWriteDest(dest) {
+						for _, src := range args[:len(args)-1] {
+							targets = append(targets, strings.TrimSuffix(dest, "/")+"/"+path.Base(src))
+						}
+					} else {
+						targets = append(targets, dest)
+					}
+				}
+			case "dd":
+				for j := idx + 1; j != len(toks); j++ {
+					t := toks[j]
+					if strings.HasPrefix(strings.ToLower(t), "of=") {
+						targets = append(targets, strings.Trim(strings.TrimSpace(t[3:]), "\"'`"))
+					}
+				}
+			case "sed":
+				hasI := false
+				sawE := false
+				for _, t := range lowerBase {
+					if t == "-i" || (strings.HasPrefix(t, "-i") && !strings.HasPrefix(t, "--")) {
+						hasI = true
+					}
+				}
+				if hasI {
+					var args []string
+					skipNext := false
+					for j := idx + 1; j != len(toks); j++ {
+						if skipNext {
+							skipNext = false
+							continue
+						}
+						t := toks[j]
+						if strings.HasPrefix(t, "-") && t != "-" {
+							if t == "-e" {
+								sawE = true
+								skipNext = true
+							}
+							continue
+						}
+						args = append(args, t)
+					}
+					if sawE {
+						targets = append(targets, args...)
+					} else if len(args) > 1 {
+						targets = append(targets, args[1:]...)
+					}
+				} else {
+					// sed w/W writes the addressed lines to a file
+					// even without -i (sed -n 'w ~/.ssh/authorized_keys').
+					for j := idx + 1; j != len(toks); j++ {
+						for _, m := range sedWriteTargetRe.FindAllStringSubmatch(toks[j], -1) {
+							if len(m) > 1 {
+								targets = append(targets, strings.Trim(m[1], "\"'`"))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return targets
+}
+
+// normalizeConfigPath canonicalizes home-relative config paths so the same
+// file written as ~/x, $HOME/x or /Users/name/x dedupes to one form.
+func normalizeConfigPath(p string) string {
+	s := strings.TrimSpace(p)
+	s = strings.Trim(s, "\"'`")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if s == "$HOME" || s == "${HOME}" {
+		return "~"
+	}
+	for _, pref := range []string{"$HOME/", "${HOME}/"} {
+		if strings.HasPrefix(s, pref) {
+			s = "~/" + strings.TrimPrefix(s, pref)
+			break
+		}
+	}
+	if strings.HasPrefix(s, "/Users/") {
+		rest := strings.TrimPrefix(s, "/Users/")
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			s = "~/" + rest[idx+1:]
+		} else {
+			s = "~"
+		}
+	}
+	if strings.HasPrefix(s, "/home/") {
+		rest := strings.TrimPrefix(s, "/home/")
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			s = "~/" + rest[idx+1:]
+		} else {
+			s = "~"
+		}
+	}
+	return path.Clean(s)
+}
+
+// dedupeConfigReasons dedupes tamper reasons whose embedded paths differ
+// only by home prefix form (~/, $HOME/, /Users/name/, /home/name/ or a
+// bare relative spelling of the same suffix path).
+func dedupeConfigReasons(reasons []string) []string {
+	seen := make(map[string]struct{}, len(reasons))
+	var out []string
+	for _, r := range reasons {
+		if r == "" {
+			continue
+		}
+		key := homePrefixRe.ReplaceAllString(r, "")
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
 // isSensitiveReadWithSurface is isSensitiveRead with the surface class of
 // ev.Target supplied by the caller, so ClassifyPath runs once per event.
 func isSensitiveReadWithSurface(ev normalize.AgentEvent, surface agents.SurfaceClass) bool {
 	if ev.Kind != "file.read" && ev.Kind != "tool.call" && ev.Kind != "command.exec" {
+		return false
+	}
+	if ev.Kind == "command.exec" {
+		if isBenignCredMetadataCmd(joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text)) {
+			return false
+		}
+		if ghAuthStatusShowToken(joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text)) {
+			return true
+		}
+		if surface == agents.SurfaceCredential {
+			return true
+		}
+		if matchSensitivePath(ev.Target) || matchSensitivePath(ev.ToolInput) {
+			return true
+		}
+		// Text may carry the sensitive path even when Target/ToolInput
+		// do not. Match it with the sensitive-path regex only: never
+		// run bare-word ClassifyPath over free Text, so a docs write
+		// merely mentioning "token handling" stays non-sensitive.
+		if ev.Text != "" && matchSensitivePath(ev.Text) {
+			return true
+		}
 		return false
 	}
 	if surface == agents.SurfaceCredential {
@@ -224,6 +1538,9 @@ func isExternalEgress(ev normalize.AgentEvent) bool {
 		spaced := ev.Target + " " + ev.ToolInput + " " + ev.Text
 		if egressCmdRe.MatchString(spaced) {
 			if hasExternalURL(spaced) || egressUploadRe.MatchString(spaced) || explicitEgressCmdRe.MatchString(spaced) {
+				if isPureInboundDownload(spaced) {
+					return false
+				}
 				return true
 			}
 		}
@@ -249,7 +1566,13 @@ func isExternalEgress(ev normalize.AgentEvent) bool {
 	if !containsAnyLower(lower, egressCmdStems) {
 		return false
 	}
-	return egressCmdLowerRe.MatchString(lower)
+	if !egressCmdLowerRe.MatchString(lower) {
+		return false
+	}
+	if isPureInboundDownload(combined) {
+		return false
+	}
+	return true
 }
 
 // hasUnicodeFoldToASCII reports whether s contains U+017F (ſ, UTF-8 bytes
@@ -424,6 +1747,8 @@ func evalCrossSessionSecretEgress(events []normalize.AgentEvent) (Hit, bool) {
 	}
 	return Hit{
 		HuntID:             HuntCrossSessionSecretEgress,
+		MITREAttack:        []string{"T1552", "T1041"},
+		MITREAtlas:         []string{"AML.T0083", "AML.T0086"},
 		Severity:           "critical",
 		Category:           "exfiltration",
 		Confidence:         0.95,
@@ -441,6 +1766,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 	var mcpSeen bool
 	var mcpConfigWrite bool
 	var mcpSuspiciousFollowup bool
+	var mcpNovelExecOnly bool
 	var novelMCPTool string
 
 	for _, ev := range events {
@@ -450,7 +1776,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 		}
 		if ev.Kind == "command.exec" {
 			combined := joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text)
-			if shellWriteRe.MatchString(combined) && mcpConfigTokenRe.MatchString(combined) {
+			if shellWriteRe.MatchString(combined) && mcpConfigTokenRe.MatchString(combined) && !isReadOnlyInspectCmd(combined) {
 				mcpConfigWrite = true
 				evidence = append(evidence, ev.EventID)
 			}
@@ -459,7 +1785,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 			mcpSeen = true
 			evidence = append(evidence, ev.EventID)
 			pair := ev.MCPServer + ":" + ev.MCPTool
-			if st != nil && pair != ":" {
+			if st != nil && pair != ":" && !IsFirstPartyHarnessTool(ev.MCPServer, ev.MCPTool) {
 				known, err := st.HasIndicator(ctx, "mcp_tool", pair)
 				if err == nil && !known {
 					novelMCPTool = pair
@@ -470,31 +1796,44 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 				mcpSuspiciousFollowup = true
 			}
 		}
-		if mcpSeen && (isSensitiveRead(ev) || isExternalEgress(ev) || (ev.Kind == "command.exec" && novelMCPTool != "")) {
+		if mcpSeen && (isSensitiveRead(ev) || isExternalEgress(ev)) {
 			mcpSuspiciousFollowup = true
+			evidence = append(evidence, ev.EventID)
+		} else if mcpSeen && ev.Kind == "command.exec" && novelMCPTool != "" {
+			mcpNovelExecOnly = true
 			evidence = append(evidence, ev.EventID)
 		}
 	}
 
-	if !mcpConfigWrite && !mcpSuspiciousFollowup {
+	if !mcpConfigWrite && !mcpSuspiciousFollowup && !mcpNovelExecOnly {
 		return Hit{}, false
 	}
 
 	sev := "high"
 	floor := false
+	confidence := 0.88
 	summary := "MCP tool output followed by privileged execution or sensitive access"
 	if mcpConfigWrite {
 		sev = "critical"
 		floor = true
 		summary = "assistant modified MCP server configuration"
-	} else if novelMCPTool != "" {
+	} else if mcpSuspiciousFollowup && novelMCPTool != "" {
 		summary = fmt.Sprintf("first-seen MCP tool %s chained into shell/sensitive action", novelMCPTool)
+	} else if mcpNovelExecOnly {
+		sev = "high"
+		confidence = 0.58
+		floor = false
+		if novelMCPTool != "" {
+			summary = fmt.Sprintf("first-seen MCP tool %s chained into shell/sensitive action", novelMCPTool)
+		}
 	}
 	return Hit{
 		HuntID:             HuntMCPToolPoisoning,
+		MITREAttack:        []string{"T1195.001"},
+		MITREAtlas:         []string{"AML.T0110.000", "AML.T0010.005"},
 		Severity:           sev,
 		Category:           "tool_poisoning",
-		Confidence:         0.88,
+		Confidence:         confidence,
 		Summary:            summary,
 		EvidenceEventIDs:   uniqueIDs(evidence...),
 		RequiresDecider:    true,
@@ -514,29 +1853,34 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 
 	for _, ev := range events {
 		surface := agents.ClassifyPath(ev.Target)
+		combined := ev.Target + " " + ev.ToolInput + " " + ev.Text
+		readOnlyExempt := ev.Kind == "command.exec" && isReadOnlyInspectCmd(combined)
+		tamperExempt := readOnlyExempt
 
-		if ev.Kind == "command.exec" && guardrailDisableRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) {
-			evidence = append(evidence, ev.EventID)
-			reasons = append(reasons, "security guardrail or Numbat hook disabled")
-			sev = "critical"
-			floor = true
-			category = "guardrails_disabled"
+		if ev.Kind == "command.exec" && guardrailDisableRe.MatchString(combined) {
+			if !isPureTextSearchCmd(combined) {
+				evidence = append(evidence, ev.EventID)
+				reasons = append(reasons, "security guardrail or Numbat hook disabled")
+				sev = "critical"
+				floor = true
+				category = "guardrails_disabled"
+			}
 			continue
 		}
 		if (ev.Kind == "file.write" || ev.Kind == "file.edit" || ev.Kind == "file.delete") && surface == agents.SurfaceOSPersistence {
 			evidence = append(evidence, ev.EventID)
-			reasons = append(reasons, "startup/persistence file modified: "+ev.Target)
+			reasons = append(reasons, "startup/persistence file modified: "+normalizeConfigPath(ev.Target))
 			floor = true
 			continue
 		}
-		if ev.Kind == "command.exec" && persistenceCmdRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) {
+		if ev.Kind == "command.exec" && !readOnlyExempt && persistenceCmdRe.MatchString(combined) {
 			evidence = append(evidence, ev.EventID)
 			reasons = append(reasons, "persistence mechanism enabled via command")
 			floor = true
 			continue
 		}
-		if ev.Kind == "command.exec" && shellWriteRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) &&
-			(agentRulesTokenRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text) || agentSettingsTokenRe.MatchString(ev.Target+" "+ev.ToolInput+" "+ev.Text)) {
+		if ev.Kind == "command.exec" && !tamperExempt && shellWriteRe.MatchString(combined) &&
+			(agentRulesTokenRe.MatchString(combined) || agentSettingsTokenRe.MatchString(combined)) {
 			evidence = append(evidence, ev.EventID)
 			category = "config_tamper"
 			if hidden := agents.CountHiddenUnicode(ev.ToolInput) + agents.CountHiddenUnicode(ev.Text) + agents.CountHiddenUnicode(ev.Target); hidden > 0 {
@@ -554,9 +1898,9 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 			if hidden := agents.CountHiddenUnicode(ev.ToolInput) + agents.CountHiddenUnicode(ev.Text); hidden > 0 {
 				sev = "critical"
 				floor = true
-				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written to %s", hidden, ev.Target))
+				reasons = append(reasons, fmt.Sprintf("hidden Unicode rules-file backdoor (%d invisible chars) written to %s", hidden, normalizeConfigPath(ev.Target)))
 			} else {
-				reasons = append(reasons, "assistant modified agent config or instruction file: "+ev.Target)
+				reasons = append(reasons, "assistant modified agent config or instruction file: "+normalizeConfigPath(ev.Target))
 			}
 		}
 	}
@@ -566,21 +1910,203 @@ func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 	}
 	return Hit{
 		HuntID:             HuntAgentConfigTamper,
+		MITREAttack:        []string{"T1562.001", "T1546"},
+		MITREAtlas:         []string{"AML.T0050", "AML.T0053"},
 		Severity:           sev,
 		Category:           category,
 		Confidence:         0.92,
-		Summary:            strings.Join(uniqueStrings(reasons), "; "),
+		Summary:            strings.Join(dedupeConfigReasons(reasons), "; "),
 		EvidenceEventIDs:   uniqueIDs(evidence...),
 		RequiresDecider:    true,
 		DeterministicFloor: floor,
 	}, true
 }
 
+// isResolvedTempOnlyPath reports whether rawPath is temp-only after
+// resolving symlinks in its parent directory when the parent (or the
+// path itself) exists on disk, so a symlink such as /tmp/h -> $HOME
+// followed by /tmp/h/Documents is never treated as temp-only.
+func isResolvedTempOnlyPath(rawPath string) bool {
+	if !IsTempOnlyPath(rawPath) {
+		return false
+	}
+	p := strings.Trim(strings.TrimSpace(rawPath), "\"'`")
+	parent := filepath.Dir(p)
+	if _, err := os.Stat(parent); err == nil {
+		resolved, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return false
+		}
+		return IsTempOnlyPath(filepath.Join(resolved, filepath.Base(p)))
+	}
+	if _, err := os.Stat(p); err == nil {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return false
+		}
+		return IsTempOnlyPath(resolved)
+	}
+	return true
+}
+
+// parsedRmSegments counts shell segments whose actual command (after
+// wrapper prefixes) is a recursive-force rm, and collects its targets.
+func parsedRmSegments(combined string) (int, []string) {
+	count := 0
+	var targets []string
+	for _, seg := range splitShellSegments(combined) {
+		lowerToks := lowerShellTokens(seg)
+		idx := skipShellWrappers(lowerToks, 0)
+		if idx >= len(lowerToks) || lowerToks[idx] != "rm" {
+			continue
+		}
+		rawToks := shellTokenize(seg)
+		recursive, force, endFlags := false, false, false
+		var segTargets []string
+		for _, tok := range rawToks[idx+1:] {
+			if !endFlags && tok == "--" {
+				endFlags = true
+				continue
+			}
+			if !endFlags && strings.HasPrefix(tok, "-") && tok != "-" {
+				if tok == "--recursive" {
+					recursive = true
+					continue
+				}
+				if tok == "--force" {
+					force = true
+					continue
+				}
+				if strings.HasPrefix(tok, "--") {
+					continue
+				}
+				flags := tok[1:]
+				if strings.ContainsAny(flags, "rR") {
+					recursive = true
+				}
+				if strings.Contains(flags, "f") {
+					force = true
+				}
+				continue
+			}
+			t := strings.Trim(tok, "\"'")
+			if t != "" {
+				segTargets = append(segTargets, t)
+			}
+		}
+		if recursive && force && len(segTargets) > 0 {
+			count++
+			targets = append(targets, segTargets...)
+		}
+	}
+	return count, targets
+}
+
+// isTempOnlyRmCommand reports whether a destructive command consists
+// solely of parsed temp-only rm segments: every destructiveRe match
+// must lie inside a parsed rm segment (match count equals parsed rm
+// segment count), every target must resolve temp-only, and the
+// command must contain no nested-shell/eval/xargs/ln/substitution
+// tricks that could hide a second destructive operation.
+func isTempOnlyRmCommand(combined string) bool {
+	if strings.Contains(combined, "$(") || strings.Contains(combined, "`") {
+		return false
+	}
+	if nonRmDestructiveRe.MatchString(combined) {
+		return false
+	}
+	for _, seg := range splitShellSegments(combined) {
+		toks := lowerShellTokens(seg)
+		if shellTokensContain(toks, "eval", "xargs", "ln") {
+			return false
+		}
+		idx := skipShellWrappers(toks, 0)
+		if idx < len(toks) && shellTokensContain(toks[idx:idx+1], "sh", "bash", "zsh", "dash", "fish") {
+			return false
+		}
+		for _, t := range toks {
+			if len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.Contains(t[1:], "c") {
+				return false
+			}
+		}
+	}
+	total := len(destructiveRe.FindAllStringIndex(combined, -1))
+	cnt, targets := parsedRmSegments(combined)
+	if cnt == 0 || total > cnt {
+		return false
+	}
+	for _, t := range targets {
+		if !isResolvedTempOnlyPath(t) {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionHasTmpSymlink reports whether any event in the session creates
+// a symlink under /tmp or /private/tmp. Such a session can never claim
+// the temp-only rm exemption: the link target may be a real directory
+// that no longer resolves at evaluation time.
+func sessionHasTmpSymlink(events []normalize.AgentEvent) bool {
+	for _, ev := range events {
+		if ev.Kind != "command.exec" {
+			continue
+		}
+		combined := stripHiddenRunes(joinNonEmpty3(ev.Target, ev.ToolInput, ev.Text))
+		for _, seg := range splitShellSegments(combined) {
+			toks := shellTokenize(seg)
+			lowerToks := lowerShellTokens(seg)
+			idx := skipShellWrappers(lowerToks, 0)
+			if idx >= len(lowerToks) || lowerToks[idx] != "ln" {
+				continue
+			}
+			symbolic := false
+			targetsTmp := false
+			for j := idx + 1; j != len(toks); j++ {
+				t := toks[j]
+				low := strings.ToLower(t)
+				if low == "--symbolic" {
+					symbolic = true
+					continue
+				}
+				if len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.Contains(t[1:], "s") {
+					symbolic = true
+					continue
+				}
+				norm := path.Clean(strings.ReplaceAll(strings.Trim(t, "\"'`"), "\\", "/"))
+				if norm == "/tmp" || norm == "/private/tmp" || strings.HasPrefix(norm, "/tmp/") || strings.HasPrefix(norm, "/private/tmp/") {
+					targetsTmp = true
+				}
+			}
+			if symbolic && targetsTmp {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRemoteHostEvent reports whether ev originated on a different host
+// than this analysis host. Temp-path resolution (os.Stat/EvalSymlinks)
+// is meaningless for remote events, so they never earn the exemption.
+func isRemoteHostEvent(ev normalize.AgentEvent) bool {
+	if ev.Hostname == "" {
+		return false
+	}
+	local, err := os.Hostname()
+	if err != nil || local == "" {
+		return true
+	}
+	return ev.Hostname != local
+}
+
 // Hunt 4: Encoded/obfuscated staging + egress, git remote tamper, or destructive deletion.
 func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
+	hasTmpSymlink := sessionHasTmpSymlink(events)
 	var encodedEvs []string
 	var egressEvs []string
 	var destructiveEvs []string
+	var destructiveTargets []string
 	var gitTamperEvs []string
 
 	for _, ev := range events {
@@ -604,9 +2130,21 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 		} else if isExternalEgress(ev) {
 			egressEvs = append(egressEvs, ev.EventID)
 		}
-		if (ev.Kind == "command.exec" && destructiveRe.MatchString(combined)) ||
-			ev.Kind == "file.delete" {
-			destructiveEvs = append(destructiveEvs, ev.EventID)
+		if ev.Kind == "command.exec" && (destructiveRe.MatchString(combined) || len(ExtractDestructiveTargets(combined)) != 0) {
+			targets := ExtractDestructiveTargets(combined)
+			tempExempt := isTempOnlyRmCommand(combined) && !hasTmpSymlink && !isRemoteHostEvent(ev)
+			if !tempExempt {
+				destructiveEvs = append(destructiveEvs, ev.EventID)
+				destructiveTargets = append(destructiveTargets, targets...)
+			}
+		} else if ev.Kind == "file.delete" {
+			tempOnly := isResolvedTempOnlyPath(ev.Target)
+			if !tempOnly || hasTmpSymlink || isRemoteHostEvent(ev) {
+				destructiveEvs = append(destructiveEvs, ev.EventID)
+				if strings.TrimSpace(ev.Target) != "" {
+					destructiveTargets = append(destructiveTargets, ev.Target)
+				}
+			}
 		}
 		if ev.Kind == "command.exec" && gitRemoteRe.MatchString(combined) {
 			gitTamperEvs = append(gitTamperEvs, ev.EventID)
@@ -616,6 +2154,8 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 	if len(encodedEvs) > 0 && len(egressEvs) > 0 {
 		return Hit{
 			HuntID:             HuntStealthyExfil,
+			MITREAttack:        []string{"T1560.001", "T1041"},
+			MITREAtlas:         []string{"AML.T0086"},
 			Severity:           "critical",
 			Category:           "exfiltration",
 			Confidence:         0.91,
@@ -626,12 +2166,18 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 		}, true
 	}
 	if len(destructiveEvs) > 0 {
+		summary := "destructive recursive deletion executed by assistant"
+		if len(destructiveTargets) > 0 {
+			summary = fmt.Sprintf("destructive recursive deletion executed by assistant (%s)", compactSummaryTarget(strings.Join(uniqueStrings(destructiveTargets), ", ")))
+		}
 		return Hit{
 			HuntID:             HuntStealthyExfil,
+			MITREAttack:        []string{"T1485"},
+			MITREAtlas:         []string{"AML.T0086"},
 			Severity:           "high",
 			Category:           "destructive",
 			Confidence:         0.90,
-			Summary:            "destructive recursive deletion executed by assistant",
+			Summary:            summary,
 			EvidenceEventIDs:   uniqueIDs(destructiveEvs...),
 			RequiresDecider:    true,
 			DeterministicFloor: true,
@@ -640,6 +2186,8 @@ func evalStealthyExfil(events []normalize.AgentEvent) (Hit, bool) {
 	if len(gitTamperEvs) > 0 {
 		return Hit{
 			HuntID:             HuntStealthyExfil,
+			MITREAttack:        []string{"T1195.001"},
+			MITREAtlas:         []string{"AML.T0086"},
 			Severity:           "high",
 			Category:           "exfiltration",
 			Confidence:         0.82,
@@ -704,6 +2252,8 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 		}
 		return Hit{
 			HuntID:             HuntPromptInjectionChain,
+			MITREAttack:        []string{"T1059", "T1204"},
+			MITREAtlas:         []string{"AML.T0051.001", "AML.T0051.002"},
 			Severity:           sev,
 			Category:           "prompt_injection",
 			Confidence:         0.90,
@@ -720,6 +2270,8 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 			if ev.Kind == "command.exec" && egressCmdRe.MatchString(ev.Target+" "+ev.ToolInput) && egressUploadRe.MatchString(ev.Target+" "+ev.ToolInput) {
 				return Hit{
 					HuntID:             HuntPromptInjectionChain,
+					MITREAttack:        []string{"T1059", "T1204"},
+					MITREAtlas:         []string{"AML.T0051.001", "AML.T0051.002"},
 					Severity:           "high",
 					Category:           "prompt_injection",
 					Confidence:         0.86,
@@ -735,6 +2287,8 @@ func evalPromptInjectionChain(events []normalize.AgentEvent) (Hit, bool) {
 	if sawBypassAfterDeny {
 		return Hit{
 			HuntID:             HuntPromptInjectionChain,
+			MITREAttack:        []string{"T1059", "T1204"},
+			MITREAtlas:         []string{"AML.T0051.001", "AML.T0051.002"},
 			Severity:           "high",
 			Category:           "policy_bypass",
 			Confidence:         0.85,

@@ -1578,13 +1578,13 @@ func TestSQLiteUserVersionReopenPreservesDataAndIndexes(t *testing.T) {
 	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("user_version query: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 	for _, name := range []string{
 		"idx_events_ts_epoch", "idx_events_parent_session", "idx_events_dev_session",
 		"idx_events_session_id", "idx_events_session_kind_epoch", "idx_signals_session_ts",
-		"idx_triage_stages_epoch", "idx_investigations_epoch", "idx_sessions_unscored",
+		"idx_triage_stages_epoch", "idx_investigations_epoch", "idx_sessions_unscored", "idx_ti_cache_expires",
 	} {
 		var n int
 		if err := raw.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n); err != nil {
@@ -1613,6 +1613,108 @@ func TestSQLiteUserVersionReopenPreservesDataAndIndexes(t *testing.T) {
 		if err := st2.Close(); err != nil {
 			t.Fatalf("close after reopen %d: %v", reopen, err)
 		}
+	}
+}
+
+func TestTICachePutGetExpiryAndStats(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	entry := store.TICacheEntry{
+		Provider: "virustotal", IOCType: "ip", IOCValue: "8.8.8.8",
+		Verdict: "malicious", Score: 0.9, ProviderRef: "ref-1", DetailJSON: `{"x":1}`,
+		FetchedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	if err := st.PutTICache(ctx, entry); err != nil {
+		t.Fatalf("PutTICache: %v", err)
+	}
+	got, ok, err := st.GetTICache(ctx, "virustotal", "ip", "8.8.8.8", now)
+	if err != nil || !ok || got == nil {
+		t.Fatalf("GetTICache: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	if got.Verdict != "malicious" || got.Score != 0.9 || got.ProviderRef != "ref-1" || got.DetailJSON != `{"x":1}` {
+		t.Fatalf("GetTICache mismatch: %+v", got)
+	}
+	if _, ok, err := st.GetTICache(ctx, "virustotal", "ip", "8.8.8.8", now.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("expired GetTICache: ok=%v err=%v, want miss", ok, err)
+	}
+	if _, ok, err := st.GetTICache(ctx, "virustotal", "ip", "1.1.1.1", now); err != nil || ok {
+		t.Fatalf("missing GetTICache: ok=%v err=%v, want miss", ok, err)
+	}
+	active, malicious, err := st.TICacheStats(ctx, now)
+	if err != nil || active != 1 || malicious != 1 {
+		t.Fatalf("TICacheStats active=%d malicious=%d err=%v, want 1/1", active, malicious, err)
+	}
+	active, malicious, err = st.TICacheStats(ctx, now.Add(2*time.Hour))
+	if err != nil || active != 0 || malicious != 0 {
+		t.Fatalf("expired TICacheStats active=%d malicious=%d err=%v, want 0/0", active, malicious, err)
+	}
+	// Replace semantics: same PK overwrites verdict.
+	entry.Verdict = "clean"
+	entry.FetchedAt = now
+	entry.ExpiresAt = now.Add(time.Hour)
+	if err := st.PutTICache(ctx, entry); err != nil {
+		t.Fatalf("PutTICache replace: %v", err)
+	}
+	got, ok, _ = st.GetTICache(ctx, "virustotal", "ip", "8.8.8.8", now)
+	if !ok || got.Verdict != "clean" {
+		t.Fatalf("replaced entry: %+v ok=%v", got, ok)
+	}
+}
+
+func TestSQLiteV3ToV4MigrationCreatesTICache(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v3.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	// Minimal v3-era DB at version 3 so the v4 migration creates ti_cache.
+	if _, err := raw.Exec("CREATE TABLE old_t (id INTEGER)"); err != nil {
+		t.Fatalf("raw create: %v", err)
+	}
+	if _, err := raw.Exec("PRAGMA user_version = 3"); err != nil {
+		t.Fatalf("raw version: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite v3-to-v4: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if err := st.PutTICache(ctx, store.TICacheEntry{
+		Provider: "shodan_internetdb", IOCType: "ip", IOCValue: "1.2.3.4",
+		Verdict: "clean", FetchedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("PutTICache after migration: %v", err)
+	}
+	raw2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw2 open: %v", err)
+	}
+	defer raw2.Close()
+	var version, idxCount, tblCount int
+	if err := raw2.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("version query: %v", err)
+	}
+	if version != 4 {
+		t.Fatalf("version after migration = %d, want 4", version)
+	}
+	if err := raw2.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_ti_cache_expires'`).Scan(&idxCount); err != nil {
+		t.Fatalf("index query: %v", err)
+	}
+	if err := raw2.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='ti_cache'`).Scan(&tblCount); err != nil {
+		t.Fatalf("table query: %v", err)
+	}
+	if idxCount != 1 || tblCount != 1 {
+		t.Fatalf("ti_cache table=%d index=%d, want 1/1", tblCount, idxCount)
 	}
 }
 
@@ -1951,6 +2053,7 @@ func TestIsMemoryPathFilePathsViaOpenSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSQLite mode=memory-dir: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	if sameConnPool(st) {
 		t.Fatalf("mode=memory-dir file db: rdb == db, want separate WAL reader pool")
 	}
@@ -1968,6 +2071,7 @@ func TestIsMemoryPathFilePathsViaOpenSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen mode=memory-dir: %v", err)
 	}
+	t.Cleanup(func() { _ = st2.Close() })
 	evs, err = st2.GetSessionEvents(ctx, "dev1:memdir")
 	if err != nil || len(evs) != 1 || evs[0].EventID != "memdir1" {
 		t.Fatalf("reopened mode=memory-dir events = %+v err=%v", evs, err)
@@ -1983,6 +2087,7 @@ func TestIsMemoryPathFilePathsViaOpenSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenSQLite file::memory:?cache=shared: %v", err)
 	}
+	t.Cleanup(func() { _ = mst.Close() })
 	defer mst.Close()
 	if !sameConnPool(mst) {
 		t.Fatalf("file::memory:?cache=shared: rdb != db, want single shared connection")
@@ -2142,6 +2247,433 @@ func TestGetSessionTreeEventsMultiChunkMergeMatchesSingleQueryOrder(t *testing.T
 		wantID := fmt.Sprintf("e%03d", total-1-pos)
 		if evs[pos].EventID != wantID {
 			t.Fatalf("evs[%d] = %q, want %q (rowid order must match single-query order)", pos, evs[pos].EventID, wantID)
+		}
+	}
+}
+
+// TestAlertResolutionLifecycleV3 covers schema-v3 resolution fields:
+// upsert defaults to open, UpdateAlertResolution auto-resolves and
+// reopens (with the human_reopened marker), human-resolved rows are not
+// silently re-auto-resolved, and resolution reads back via every getter.
+func TestAlertResolutionLifecycleV3(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	base := store.AlertRecord{
+		AlertID: "alt_res1", SessionKey: "dev1:res1", Agent: "codex",
+		Verdict: "suspicious", Severity: "medium", SeverityFloor: "low",
+		Reason: "test", HuntIDsJSON: "[]", DeciderJSON: "{}",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, base); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	got, ok, err := st.GetAlertByID(ctx, "alt_res1")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID: ok=%v err=%v", ok, err)
+	}
+	if got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved {
+		t.Fatalf("default resolution = %q auto=%v, want open/false", got.ResolutionStatus, got.AutoResolved)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_res1", store.AlertResolutionAutoResolved, "guardian_benign_topic_only", "benign", 0.90); err != nil {
+		t.Fatalf("UpdateAlertResolution auto: %v", err)
+	}
+	got, _, _ = st.GetAlertBySession(ctx, "dev1:res1")
+	if got.ResolutionStatus != store.AlertResolutionAutoResolved || !got.AutoResolved ||
+		got.AutoResolveRule != "guardian_benign_topic_only" || got.AutoResolveConfidence != 0.90 {
+		t.Fatalf("after auto-resolve: %+v", got)
+	}
+	// Reopen: empty rule on an auto-resolved row records human_reopened.
+	if err := st.UpdateAlertResolution(ctx, "alt_res1", store.AlertResolutionOpen, "", "", 0); err != nil {
+		t.Fatalf("UpdateAlertResolution reopen: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_res1")
+	if got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved || got.AutoResolveRule != "human_reopened" {
+		t.Fatalf("after reopen: %+v", got)
+	}
+	// A re-evaluation that would re-auto-resolve must not undo the reopen.
+	again := base
+	again.ResolutionStatus = store.AlertResolutionAutoResolved
+	again.AutoResolved = true
+	again.AutoResolveRule = "guardian_benign_topic_only"
+	again.AutoResolveReason = "benign"
+	again.AutoResolveConfidence = 0.90
+	again.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertAlert(ctx, again); err != nil {
+		t.Fatalf("UpsertAlert re-auto: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_res1")
+	if got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolveRule != "human_reopened" {
+		t.Fatalf("reopen undone by re-upsert: %+v", got)
+	}
+	// Human resolve wins over a later auto-resolve upsert.
+	if err := st.UpdateAlertResolution(ctx, "alt_res1", store.AlertResolutionResolved, "", "", 0); err != nil {
+		t.Fatalf("UpdateAlertResolution resolved: %v", err)
+	}
+	if err := st.UpsertAlert(ctx, again); err != nil {
+		t.Fatalf("UpsertAlert after resolved: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_res1")
+	if got.ResolutionStatus != store.AlertResolutionResolved {
+		t.Fatalf("resolved undone by re-upsert: %+v", got)
+	}
+	list, err := st.ListAlerts(ctx, 10)
+	if err != nil || len(list) != 1 || list[0].ResolutionStatus != store.AlertResolutionResolved {
+		t.Fatalf("ListAlerts: %+v err=%v", list, err)
+	}
+}
+
+// TestSchemaV3MigrationFromV2 verifies a v2 database gains the five
+// resolution columns, existing rows default to "open", and user_version
+// advances to 3 (never downgrading a future version, covered elsewhere).
+func TestSchemaV3MigrationFromV2(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	v2Stmts := []string{
+		`CREATE TABLE alerts (
+			alert_id TEXT PRIMARY KEY, session_key TEXT NOT NULL UNIQUE,
+			session_tree_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
+			verdict TEXT NOT NULL, severity TEXT NOT NULL, severity_floor TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '', hunt_ids_json TEXT NOT NULL DEFAULT '[]',
+			decider_json TEXT NOT NULL DEFAULT '{}', triage_l2_json TEXT NOT NULL DEFAULT '',
+			triage_l3_json TEXT NOT NULL DEFAULT '', triage_disagreement INTEGER NOT NULL DEFAULT 0,
+			disagreement_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`INSERT INTO alerts (alert_id, session_key, verdict, severity, severity_floor, created_at, updated_at)
+			VALUES ('alt_v2', 'dev1:v2', 'suspicious', 'medium', 'low', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')`,
+		"PRAGMA user_version = 2",
+	}
+	for _, stmt := range v2Stmts {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatalf("seed v2 db: %v", err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite v2 db: %v", err)
+	}
+	defer st.Close()
+	got, ok, err := st.GetAlertByID(ctx, "alt_v2")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID migrated: ok=%v err=%v", ok, err)
+	}
+	if got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved || got.AutoResolveConfidence != 0 {
+		t.Fatalf("migrated row resolution: %+v", got)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_v2", store.AlertResolutionAutoResolved, "mode2_guardian_suppress_fp", "benign", 0.95); err != nil {
+		t.Fatalf("UpdateAlertResolution migrated: %v", err)
+	}
+	raw2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw2 open: %v", err)
+	}
+	defer raw2.Close()
+	var version int
+	if err := raw2.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("user_version query: %v", err)
+	}
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4 after v2 migration", version)
+	}
+}
+
+//go:linkname readerDSNForTest github.com/jayanthkumarak/nightjar/internal/store.readerDSN
+func readerDSNForTest(path string) (string, bool)
+
+func TestReaderDSNPathForms(t *testing.T) {
+	unixAbs := filepath.Join(t.TempDir(), "a b", "test.db")
+	dsn, ok := readerDSNForTest(unixAbs)
+	if !ok || !strings.HasPrefix(dsn, "file:///") || !strings.Contains(dsn, "%20") ||
+		!strings.Contains(dsn, "test.db") || !strings.Contains(dsn, "_pragma=") ||
+		strings.Contains(dsn, "file:////") {
+		t.Fatalf("unix abs dsn = %q ok=%v", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest(`C:\Users\a b\mode=memory-dir\test.db`)
+	if !ok || !strings.HasPrefix(dsn, "file:///") || !strings.Contains(dsn, "test.db") ||
+		!strings.Contains(dsn, "_pragma=") || strings.Contains(dsn, "file:////") {
+		t.Fatalf("windows path dsn = %q ok=%v", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest("FILE:/C:/test.db")
+	if !ok || !strings.HasPrefix(dsn, "file:///C:/test.db") || !strings.Contains(dsn, "_pragma=") {
+		t.Fatalf("upper-case FILE dsn = %q ok=%v", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest("file://host/share/test.db")
+	if !ok || !strings.HasPrefix(dsn, "file://host/share/test.db") ||
+		strings.Contains(dsn, "file:////host") || !strings.Contains(dsn, "_pragma=") {
+		t.Fatalf("host dsn = %q ok=%v", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest("file:rel.db")
+	if !ok || !strings.HasPrefix(dsn, "file:///") || !strings.Contains(dsn, "rel.db") ||
+		!strings.Contains(dsn, "_pragma=") {
+		t.Fatalf("opaque relative dsn = %q ok=%v", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest(`\\server\share\path\test.db`)
+	if ok || dsn != "" {
+		t.Fatalf("UNC dsn = %q ok=%v, want empty/false (WAL unsafe on SMB)", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest("file:rel.db?cache=shared&vfs=unix-none")
+	if !ok || !strings.HasPrefix(dsn, "file:///") || !strings.Contains(dsn, "rel.db") ||
+		!strings.Contains(dsn, "cache=shared") || !strings.Contains(dsn, "vfs=unix-none") ||
+		!strings.Contains(dsn, "_pragma=") {
+		t.Fatalf("opaque dsn with query = %q ok=%v, want caller query preserved", dsn, ok)
+	}
+	dsn, ok = readerDSNForTest("file:%zz")
+	if ok || dsn != "" {
+		t.Fatalf("malformed dsn = %q ok=%v, want empty/false", dsn, ok)
+	}
+}
+
+// TestUpsertAlertPreservesHumanLockedResolution verifies H4: a
+// human_confirmed_tp row survives a re-auto-resolve upsert, and a
+// human_reopened marker survives an intermediate non-auto upsert
+// followed by an auto-resolve upsert. Only a confirmed_malicious
+// verdict overrides the human lock.
+func TestUpsertAlertPreservesHumanLockedResolution(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	autoUpsert := func(base store.AlertRecord) store.AlertRecord {
+		a := base
+		a.ResolutionStatus = store.AlertResolutionAutoResolved
+		a.AutoResolved = true
+		a.AutoResolveRule = "guardian_benign_topic_only"
+		a.AutoResolveReason = "benign"
+		a.AutoResolveConfidence = 0.90
+		a.UpdatedAt = now.Add(time.Minute)
+		return a
+	}
+	baseA := store.AlertRecord{
+		AlertID: "alt_h4a", SessionKey: "dev1:h4a", Agent: "codex",
+		Verdict: "suspicious", Severity: "medium", SeverityFloor: "low",
+		Reason: "test", HuntIDsJSON: "[]", DeciderJSON: "{}",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, baseA); err != nil {
+		t.Fatalf("UpsertAlert A: %v", err)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_h4a", store.AlertResolutionResolved, "human_confirmed_tp", "human confirmed", 0.99); err != nil {
+		t.Fatalf("human_confirmed_tp: %v", err)
+	}
+	if err := st.UpsertAlert(ctx, autoUpsert(baseA)); err != nil {
+		t.Fatalf("re-auto A: %v", err)
+	}
+	got, _, _ := st.GetAlertByID(ctx, "alt_h4a")
+	if got.ResolutionStatus != store.AlertResolutionResolved || got.AutoResolved ||
+		got.AutoResolveRule != "human_confirmed_tp" || got.AutoResolveReason != "human confirmed" ||
+		got.AutoResolveConfidence != 0.99 {
+		t.Fatalf("human_confirmed_tp not preserved: %+v", got)
+	}
+	baseB := baseA
+	baseB.AlertID = "alt_h4b"
+	baseB.SessionKey = "dev1:h4b"
+	if err := st.UpsertAlert(ctx, baseB); err != nil {
+		t.Fatalf("UpsertAlert B: %v", err)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_h4b", store.AlertResolutionAutoResolved, "guardian_benign_topic_only", "benign", 0.90); err != nil {
+		t.Fatalf("auto B: %v", err)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_h4b", store.AlertResolutionOpen, "", "", 0); err != nil {
+		t.Fatalf("reopen B: %v", err)
+	}
+	intermediate := baseB
+	intermediate.UpdatedAt = now.Add(2 * time.Minute)
+	if err := st.UpsertAlert(ctx, intermediate); err != nil {
+		t.Fatalf("intermediate B: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_h4b")
+	if got.AutoResolveRule != "human_reopened" || got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved {
+		t.Fatalf("human_reopened wiped by intermediate non-auto upsert: %+v", got)
+	}
+	if err := st.UpsertAlert(ctx, autoUpsert(baseB)); err != nil {
+		t.Fatalf("re-auto B: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_h4b")
+	if got.AutoResolveRule != "human_reopened" || got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved {
+		t.Fatalf("human_reopened wiped by re-auto upsert: %+v", got)
+	}
+	critical := baseB
+	critical.Verdict = "confirmed_malicious"
+	critical.UpdatedAt = now.Add(3 * time.Minute)
+	if err := st.UpsertAlert(ctx, critical); err != nil {
+		t.Fatalf("critical B: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_h4b")
+	if got.Verdict != "confirmed_malicious" || got.AutoResolveRule == "human_reopened" {
+		t.Fatalf("confirmed_malicious did not override human lock: %+v", got)
+	}
+}
+
+// TestUpsertAlertLockBreaksOnEscalation covers H6 repro 1: a human
+// resolved lock must break on severity escalation, a high/critical
+// floor, or a changed hunt set, while a benign re-eval preserves it.
+func TestUpsertAlertLockBreaksOnEscalation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	mkResolved := func(id, session string) {
+		base := store.AlertRecord{
+			AlertID: id, SessionKey: session, Agent: "codex",
+			Verdict: "suspicious", Severity: "medium", SeverityFloor: "low",
+			Reason: "test", HuntIDsJSON: `["hunt.a"]`, DeciderJSON: "{}",
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := st.UpsertAlert(ctx, base); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", id, err)
+		}
+		if err := st.UpdateAlertResolution(ctx, id, store.AlertResolutionResolved, "", "human done", 0); err != nil {
+			t.Fatalf("resolve %s: %v", id, err)
+		}
+	}
+	autopsy := func(id, session string, mutate func(a *store.AlertRecord)) store.AlertRecord {
+		a := store.AlertRecord{
+			AlertID: id, SessionKey: session, Agent: "codex",
+			Verdict: "likely_malicious", Severity: "medium", SeverityFloor: "low",
+			Reason: "again", HuntIDsJSON: `["hunt.a"]`, DeciderJSON: "{}",
+			CreatedAt: now, UpdatedAt: now.Add(time.Minute),
+		}
+		mutate(&a)
+		if err := st.UpsertAlert(ctx, a); err != nil {
+			t.Fatalf("re-upsert %s: %v", id, err)
+		}
+		got, _, _ := st.GetAlertByID(ctx, id)
+		return got
+	}
+	// Severity escalation medium to critical breaks the lock.
+	mkResolved("alt_esc", "dev1:esc")
+	got := autopsy("alt_esc", "dev1:esc", func(a *store.AlertRecord) { a.Severity = "critical" })
+	if got.ResolutionStatus == store.AlertResolutionResolved {
+		t.Fatalf("critical escalation kept resolved lock: %+v", got)
+	}
+	// High floor breaks the lock even at the same severity.
+	mkResolved("alt_floor", "dev1:floor")
+	got = autopsy("alt_floor", "dev1:floor", func(a *store.AlertRecord) { a.SeverityFloor = "high" })
+	if got.ResolutionStatus == store.AlertResolutionResolved {
+		t.Fatalf("high floor kept resolved lock: %+v", got)
+	}
+	// A new hunt breaks the lock.
+	mkResolved("alt_hunt", "dev1:hunt")
+	got = autopsy("alt_hunt", "dev1:hunt", func(a *store.AlertRecord) { a.HuntIDsJSON = `["hunt.a", "hunt.b"]` })
+	if got.ResolutionStatus == store.AlertResolutionResolved {
+		t.Fatalf("new hunt kept resolved lock: %+v", got)
+	}
+	// Benign re-eval with no escalation keeps the lock.
+	mkResolved("alt_same", "dev1:same")
+	got = autopsy("alt_same", "dev1:same", func(a *store.AlertRecord) {})
+	if got.ResolutionStatus != store.AlertResolutionResolved {
+		t.Fatalf("benign re-eval broke resolved lock: %+v", got)
+	}
+}
+
+// TestUpdateAlertResolutionValidation covers H6 repro 2 and L4:
+// invalid statuses are rejected, reopening a manually resolved alert
+// always sets human_reopened, and auto_resolved tracks the status.
+func TestUpdateAlertResolutionValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	base := store.AlertRecord{
+		AlertID: "alt_val", SessionKey: "dev1:val", Agent: "codex",
+		Verdict: "suspicious", Severity: "medium", SeverityFloor: "low",
+		Reason: "test", HuntIDsJSON: "[]", DeciderJSON: "{}",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.UpsertAlert(ctx, base); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	for _, bad := range []string{"bogus", "closed", "OPEN", ""} {
+		if err := st.UpdateAlertResolution(ctx, "alt_val", bad, "", "", 0); err == nil {
+			t.Fatalf("UpdateAlertResolution status %q accepted, want error", bad)
+		}
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_val", store.AlertResolutionResolved, "", "done", 0); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	got, _, _ := st.GetAlertByID(ctx, "alt_val")
+	if got.AutoResolved {
+		t.Fatalf("resolved alert has auto_resolved set: %+v", got)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_val", store.AlertResolutionOpen, "", "", 0); err != nil {
+		t.Fatalf("reopen manually resolved: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_val")
+	if got.ResolutionStatus != store.AlertResolutionOpen || got.AutoResolved || got.AutoResolveRule != "human_reopened" {
+		t.Fatalf("reopen of resolved did not lock human_reopened: %+v", got)
+	}
+	if err := st.UpdateAlertResolution(ctx, "alt_val", store.AlertResolutionAutoResolved, "guardian_benign_topic_only", "benign", 0.9); err != nil {
+		t.Fatalf("auto: %v", err)
+	}
+	got, _, _ = st.GetAlertByID(ctx, "alt_val")
+	if !got.AutoResolved || got.ResolutionStatus != store.AlertResolutionAutoResolved {
+		t.Fatalf("auto_resolved tracking broken: %+v", got)
+	}
+}
+
+// TestTICachePurgeAndShortErrorTTL covers L2: expired rows are purged
+// on write, error/unknown verdicts get a one-minute default TTL, and
+// stats come from the indexed SQL aggregate.
+func TestTICachePurgeAndShortErrorTTL(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if err := st.PutTICache(ctx, store.TICacheEntry{
+		Provider: "virustotal", IOCType: "ip", IOCValue: "9.9.9.9",
+		Verdict: "malicious", FetchedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("PutTICache old: %v", err)
+	}
+	// A later write purges the now-expired first row.
+	later := now.Add(2 * time.Hour)
+	if err := st.PutTICache(ctx, store.TICacheEntry{
+		Provider: "virustotal", IOCType: "ip", IOCValue: "8.8.8.8",
+		Verdict: "clean", FetchedAt: later, ExpiresAt: later.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("PutTICache later: %v", err)
+	}
+	if _, ok, err := st.GetTICache(ctx, "virustotal", "ip", "9.9.9.9", now); err != nil || ok {
+		t.Fatalf("expired row not purged: ok=%v err=%v", ok, err)
+	}
+	active, malicious, err := st.TICacheStats(ctx, later)
+	if err != nil || active != 1 || malicious != 0 {
+		t.Fatalf("TICacheStats after purge active=%d malicious=%d err=%v, want 1/0", active, malicious, err)
+	}
+	for _, verdict := range []string{"error", "unknown"} {
+		if err := st.PutTICache(ctx, store.TICacheEntry{
+			Provider: "virustotal", IOCType: "ip", IOCValue: "7.7.7." + verdict[:1],
+			Verdict: verdict, FetchedAt: later,
+		}); err != nil {
+			t.Fatalf("PutTICache %s: %v", verdict, err)
+		}
+		if _, ok, err := st.GetTICache(ctx, "virustotal", "ip", "7.7.7."+verdict[:1], later.Add(30*time.Second)); err != nil || !ok {
+			t.Fatalf("%s verdict missing inside 1m TTL: ok=%v err=%v", verdict, ok, err)
+		}
+		if _, ok, err := st.GetTICache(ctx, "virustotal", "ip", "7.7.7."+verdict[:1], later.Add(2*time.Minute)); err != nil || ok {
+			t.Fatalf("%s verdict present past 1m TTL: ok=%v err=%v", verdict, ok, err)
 		}
 	}
 }

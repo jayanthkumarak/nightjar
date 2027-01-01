@@ -11,14 +11,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/jayanthkumarak/nightjar/internal/agentapi"
+	"github.com/jayanthkumarak/nightjar/internal/agents"
 	"github.com/jayanthkumarak/nightjar/internal/decider"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
 	"github.com/jayanthkumarak/nightjar/internal/normalize"
@@ -731,10 +735,32 @@ func (p *Pipeline) EvaluateSession(ctx context.Context, sessionKey string) (Sess
 		return out, fmt.Errorf("update session scoring: %w", err)
 	}
 
-	// 6. Emit alert for any non-benign verdict.
+	// 6. Emit alert for any non-benign verdict. High-confidence benign
+	// noise may auto-resolve (still audited via Emit) but must not raise
+	// a desktop notification.
 	if reconciled.Verdict != verdict.VerdictBenign {
 		alert := buildAlertRecord(ses, reconciled, hits, decResp, out.L2Report, out.L3Report, p.now())
-		if err := p.cfg.Sink.Emit(ctx, alert); err != nil {
+		readOnly, hasEgress, hasSensRead, hasPersist, promptMatched := computeAutoResolveContext(events, hits)
+		ar := verdict.EvaluateAutoResolve(verdict.AutoResolveInput{
+			Decision:               reconciled,
+			Signals:                signals,
+			Hits:                   hits,
+			ThreatSignals:          slice.Signals,
+			SessionKey:             sessionKey,
+			ReadOnlyActions:        readOnly,
+			HasExternalEgress:      hasEgress,
+			HasSensitiveRead:       hasSensRead,
+			HasPersistenceOrHookOp: hasPersist,
+			PromptTargetsMatched:   promptMatched,
+		})
+		if ar.AutoResolved {
+			alert.ResolutionStatus = store.AlertResolutionAutoResolved
+			alert.AutoResolved = true
+			alert.AutoResolveRule = ar.Rule
+			alert.AutoResolveReason = ar.Reason
+			alert.AutoResolveConfidence = ar.Confidence
+		}
+		if err := p.emitAlert(ctx, alert); err != nil {
 			return out, fmt.Errorf("emit alert: %w", err)
 		}
 		out.AlertEmitted = true
@@ -746,23 +772,57 @@ func (p *Pipeline) emitTamperAlert(ctx context.Context, ev store.TamperEvent) er
 	now := p.now()
 	sum := sha256.Sum256([]byte(ev.Kind + "|" + ev.Target + "|" + now.Format(time.RFC3339Nano)))
 	alert := store.AlertRecord{
-		AlertID:       "alt_tamper_" + hex.EncodeToString(sum[:6]),
-		SessionKey:    "tamper:" + ev.Kind + ":" + ev.Target,
-		Agent:         "nightjar-tamper-monitor",
-		Verdict:       verdict.VerdictConfirmedMalicious,
-		Severity:      "critical",
-		SeverityFloor: "critical",
-		Reason:        fmt.Sprintf("%s on %s: %s", ev.Kind, ev.Target, ev.Detail),
-		HuntIDsJSON:   `["tamper.` + ev.Kind + `"]`,
-		DeciderJSON:   `{}`,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		AlertID:          "alt_tamper_" + hex.EncodeToString(sum[:6]),
+		SessionKey:       "tamper:" + ev.Kind + ":" + ev.Target,
+		Agent:            "nightjar-tamper-monitor",
+		Verdict:          verdict.VerdictConfirmedMalicious,
+		Severity:         "critical",
+		SeverityFloor:    "critical",
+		Reason:           fmt.Sprintf("%s on %s: %s", ev.Kind, ev.Target, ev.Detail),
+		HuntIDsJSON:      `["tamper.` + ev.Kind + `"]`,
+		DeciderJSON:      `{}`,
+		ResolutionStatus: store.AlertResolutionOpen,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	return p.cfg.Sink.Emit(ctx, alert)
 }
 
+// emitAlert emits an alert to the pipeline sink. Desktop-notification
+// skipping for auto-resolved alerts lives in MacOSNotifySink itself, so
+// it works at any MultiSink nesting depth. A human-locked open session
+// (human_confirmed_tp / human_reopened) must still notify: clear the
+// auto-resolved marking before emitting in that case.
+func (p *Pipeline) emitAlert(ctx context.Context, alert store.AlertRecord) error {
+	if p.cfg.Sink == nil {
+		return nil
+	}
+	if alert.AutoResolved && p.cfg.Store != nil {
+		if existing, ok, err := p.cfg.Store.GetAlertBySession(ctx, alert.SessionKey); err == nil && ok {
+			locked := existing.AutoResolveRule == "human_confirmed_tp" || existing.AutoResolveRule == "human_reopened"
+			isOpen := existing.ResolutionStatus == store.AlertResolutionOpen || existing.ResolutionStatus == ""
+			if locked && isOpen {
+				alert.AutoResolved = false
+				alert.ResolutionStatus = store.AlertResolutionOpen
+			}
+		}
+	}
+	return p.cfg.Sink.Emit(ctx, alert)
+}
+
+// alertSessionKey namespaces an agent-controlled ingested session key
+// that collides with the reserved tamper-alert key space, so it can
+// never overwrite a critical tamper alert row via ON CONFLICT(session_key).
+func alertSessionKey(sessionKey string) string {
+	if strings.HasPrefix(sessionKey, "tamper:") {
+		return "ingested:" + sessionKey
+	}
+	return sessionKey
+}
+
 func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, hits []hunt.Hit, decResp *decider.Response, l2, l3 *triage.Report, now time.Time) store.AlertRecord {
-	sum := sha256.Sum256([]byte(ses.SessionKey))
+	key := alertSessionKey(ses.SessionKey)
+	sum := sha256.Sum256([]byte(key))
 	huntIDs := make([]string, 0, len(hits))
 	for _, h := range hits {
 		huntIDs = append(huntIDs, h.HuntID)
@@ -788,7 +848,7 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 	}
 	return store.AlertRecord{
 		AlertID:            "alt_" + hex.EncodeToString(sum[:8]),
-		SessionKey:         ses.SessionKey,
+		SessionKey:         key,
 		SessionTreeID:      ses.SessionTreeID,
 		Agent:              ses.Agent,
 		Verdict:            rec.Verdict,
@@ -801,6 +861,7 @@ func buildAlertRecord(ses store.SessionRecord, rec verdict.ReconciledDecision, h
 		TriageL3JSON:       l3JSON,
 		TriageDisagreement: rec.TriageDisagreement,
 		DisagreementReason: rec.DisagreementReason,
+		ResolutionStatus:   store.AlertResolutionOpen,
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
@@ -922,4 +983,1749 @@ func (p *Pipeline) prefetchL3WebIntel(ctx context.Context, events []normalize.Ag
 		return ""
 	}
 	return ans.Answer
+}
+
+// autoResolveNeedles are fail-closed substrings for the context scan.
+var (
+	sensitiveReadNeedles = []string{
+		".aws/credentials", ".aws/config", ".ssh/id_", ".ssh/authorized_keys",
+		".env", ".config/gh/hosts.", ".netrc", ".npmrc", ".kube/config",
+		"keychain", "cookies.sqlite", "login data",
+		"auth.json", "application_default_credentials.json", "secrets/",
+		"tokens.", ".gnupg/", "/etc/shadow",
+	}
+	// persistenceNeedles are matched against slash-normalized blobs, so
+	// backslash forms (for example a Windows Run key or Startup folder)
+	// match their forward-slash equivalents. A reg add invocation whose
+	// target names the Run key is handled specially in the scan (the
+	// backslash-run and slash-run forms both count).
+	persistenceNeedles = []string{
+		"launchagents", "launchdaemons", "launchctl", "crontab", "/etc/cron",
+		"hooks.json", ".git/hooks/",
+		".zshrc", ".bashrc", ".bash_profile", "numbat hook",
+		"schtasks", "start menu/programs/startup", "programs/startup",
+		"systemd/user", ".ssh/authorized_keys", "/etc/sudoers",
+		"enforce:false", "enforce: false", "\"enforce\":false", "\"enforce\": false", "reg add",
+	}
+	// Egress tools are matched by tokenized command basename (see
+	// egressToolNames), never by substring-with-space needles, so tab
+	// separators and quoted tool names cannot evade detection.
+)
+
+func containsAnyNeedle(s string, needles []string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripShellRedirectNoise removes stderr/stdout duplication and
+// /dev/null redirects so their redirection operator is not mistaken
+// for a file write.
+func stripShellRedirectNoise(s string) string {
+	for _, repl := range []string{"2>&1", "1>&2", "2> /dev/null", "1> /dev/null", "> /dev/null", "2>/dev/null", "1>/dev/null", ">/dev/null", ">&1", ">&2"} {
+		s = strings.ReplaceAll(s, repl, " ")
+	}
+	return s
+}
+
+// shellSegments splits a cleaned command into pipeline/list segments.
+func shellSegments(cmd string) []string {
+	s := strings.ReplaceAll(cmd, "&&", ";")
+	s = strings.ReplaceAll(s, "||", ";")
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '|' || r == ';' || r == '&' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, strings.TrimSpace(p))
+		}
+	}
+	return out
+}
+
+func shellTokens(seg string) []string {
+	raw := strings.Fields(seg)
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		t = strings.Trim(t, "\"'`;,()")
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func isEnvAssignToken(t string) bool {
+	i := strings.Index(t, "=")
+	if i == 0 || i == -1 {
+		return false
+	}
+	prefix := t[:i]
+	for _, r := range prefix {
+		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	first := rune(prefix[0])
+	return first == '_' || unicode.IsLetter(first)
+}
+
+// segmentCommand returns the basename of the effective command token
+// (skipping sudo/env assignments) and its index in tokens.
+func segmentCommand(tokens []string) (string, int) {
+	idx := 0
+	for len(tokens) > idx {
+		t := tokens[idx]
+		if t == "sudo" || t == "doas" || t == "command" || t == "builtin" {
+			idx++
+			continue
+		}
+		if isEnvAssignToken(t) {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(tokens) {
+		return "", idx
+	}
+	base := strings.ReplaceAll(tokens[idx], `\`, "/")
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	base = strings.TrimSuffix(base, ".exe")
+	return base, idx
+}
+
+func hasFlagToken(tokens []string, names ...string) bool {
+	for _, t := range tokens {
+		for _, n := range names {
+			if t == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasCombinedFlag(tokens []string, letter rune) bool {
+	for _, t := range tokens {
+		if len(t) > 1 && strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t, letter) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitSubcommand(tokens []string, idx int) string {
+	for j := idx + 1; len(tokens) > j; j++ {
+		t := tokens[j]
+		if t == "-c" || t == "-C" {
+			j++
+			continue
+		}
+		if strings.HasPrefix(t, "-") {
+			continue
+		}
+		return t
+	}
+	return ""
+}
+
+func isInterpreterBase(base string) bool {
+	switch base {
+	case "python", "python3", "python2", "py", "ruby", "node", "nodejs", "php", "lua", "perl", "powershell", "pwsh", "bash", "sh", "zsh", "fish":
+		return true
+	}
+	return false
+}
+
+func hasWriteIndicator(seg string) bool {
+	if containsAnyNeedle(seg, []string{".write(", "write_text", "write_bytes", "os.remove", "os.unlink", "os.rename", ".rename(", "rmtree", "shutil.rm"}) {
+		return true
+	}
+	if strings.Contains(seg, "open(") && containsAnyNeedle(seg, []string{"'w'", "\"w\"", "'a'", "\"a\"", "'x'", "\"x\"", "w+", "a+"}) {
+		return true
+	}
+	return false
+}
+
+func segHasMutatingToken(tokens []string) bool {
+	for _, t := range tokens {
+		switch t {
+		case "rm", "mv", "cp", "install", "chmod", "chown", "mkdir", "touch", "truncate", "dd", "tee", "shred", "ln", "launchctl", "remove-item", "set-content", "out-file", "new-item", "del", "erase":
+			return true
+		}
+	}
+	return false
+}
+
+var sedPrintScriptRe = regexp.MustCompile(`^[0-9,$ /^a-zA-Z.*\\-]*p$`)
+var sedCleanedScriptRe = regexp.MustCompile(`^[0-9,$/ ]*p$`)
+var sedPatternRe = regexp.MustCompile(`/[^/]*/`)
+
+func nextToken(tokens []string, idx int) string {
+	if len(tokens) > idx+1 {
+		return tokens[idx+1]
+	}
+	return ""
+}
+
+func argsAfter(tokens []string, idx int) []string {
+	if idx+1 > len(tokens)-1 && idx+1 != len(tokens) {
+		return nil
+	}
+	if idx+1 > len(tokens) {
+		return nil
+	}
+	if idx+1 == len(tokens) {
+		return nil
+	}
+	return tokens[idx+1:]
+}
+
+func parseSedArgs(tokens []string, idx int) (scripts []string, hasN, hasI, bad bool) {
+	seenE := false
+	scriptSeen := false
+	for i := idx + 1; len(tokens) > i; i++ {
+		t := tokens[i]
+		switch {
+		case t == "-e":
+			seenE = true
+			if nxt := nextToken(tokens, i); nxt != "" {
+				scripts = append(scripts, nxt)
+				i++
+			} else {
+				bad = true
+			}
+		case strings.HasPrefix(t, "-e") && !strings.HasPrefix(t, "--") && len(t) > 2:
+			seenE = true
+			scripts = append(scripts, t[2:])
+		case t == "--expression":
+			seenE = true
+			if nxt := nextToken(tokens, i); nxt != "" {
+				scripts = append(scripts, nxt)
+				i++
+			} else {
+				bad = true
+			}
+		case strings.HasPrefix(t, "--expression="):
+			seenE = true
+			scripts = append(scripts, strings.TrimPrefix(t, "--expression="))
+		case t == "-f" || strings.HasPrefix(t, "--file"):
+			bad = true
+		case strings.HasPrefix(t, "--in-place") || strings.HasPrefix(t, "--inplace"):
+			hasI = true
+		case t == "--quiet" || t == "--silent" || strings.HasPrefix(t, "--quiet=") || strings.HasPrefix(t, "--silent="):
+			hasN = true
+		case strings.HasPrefix(t, "--"):
+			continue
+		case strings.HasPrefix(t, "-") && t != "-":
+			rest := t[1:]
+			if strings.Contains(rest, "n") {
+				hasN = true
+			}
+			if strings.Contains(rest, "i") {
+				hasI = true
+			}
+			if strings.Contains(rest, "f") {
+				bad = true
+			}
+		default:
+			if !seenE && !scriptSeen {
+				scripts = append(scripts, t)
+				scriptSeen = true
+			}
+		}
+	}
+	return scripts, hasN, hasI, bad
+}
+
+func isPrintOnlySedScript(script string) bool {
+	if !sedPrintScriptRe.MatchString(script) {
+		return false
+	}
+	cleaned := sedPatternRe.ReplaceAllString(script, "/")
+	return sedCleanedScriptRe.MatchString(cleaned)
+}
+
+func isPrintOnlySed(tokens []string, idx int) bool {
+	scripts, hasN, hasI, bad := parseSedArgs(tokens, idx)
+	if bad || hasI || !hasN || len(scripts) == 0 {
+		return false
+	}
+	for _, script := range scripts {
+		if !isPrintOnlySedScript(script) {
+			return false
+		}
+	}
+	return true
+}
+
+func sedHasExecWrite(tokens []string, idx int) bool {
+	scripts, _, hasI, bad := parseSedArgs(tokens, idx)
+	if hasI || bad {
+		return true
+	}
+	for _, script := range scripts {
+		cleaned := sedPatternRe.ReplaceAllString(script, "/")
+		if strings.ContainsAny(cleaned, "ewWr") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInPlaceLong(tokens []string) bool {
+	for _, t := range tokens {
+		if strings.HasPrefix(t, "--in-place") || strings.HasPrefix(t, "--inplace") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOutputFlagPrefix(tokens []string) bool {
+	for _, t := range tokens {
+		if strings.HasPrefix(t, "--output") {
+			return true
+		}
+	}
+	return false
+}
+
+func gitDangerousFlag(tokens []string) bool {
+	for _, t := range tokens {
+		if t == "-c" || strings.HasPrefix(t, "--config-env") || strings.HasPrefix(t, "--exec-path") || strings.HasPrefix(t, "--ext-diff") || strings.HasPrefix(t, "--output") {
+			return true
+		}
+	}
+	return false
+}
+
+func shortOutputFlag(tokens []string, idx int) bool {
+	for _, t := range argsAfter(tokens, idx) {
+		if strings.HasPrefix(t, "--output") {
+			return true
+		}
+		if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t[1:], "o") {
+			return true
+		}
+	}
+	return false
+}
+
+func sortWritesOutput(tokens []string, idx int) bool {
+	if shortOutputFlag(tokens, idx) {
+		return true
+	}
+	for _, t := range argsAfter(tokens, idx) {
+		if strings.HasPrefix(t, "--compress-program") {
+			return true
+		}
+	}
+	return false
+}
+
+func treeWritesOutput(tokens []string, idx int) bool {
+	return shortOutputFlag(tokens, idx)
+}
+
+func xxdReverts(tokens []string, idx int) bool {
+	for _, t := range argsAfter(tokens, idx) {
+		if t == "--revert" || strings.HasPrefix(t, "--revert=") {
+			return true
+		}
+		if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t[1:], "r") {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqPositionalCount(tokens []string, idx int) int {
+	args := argsAfter(tokens, idx)
+	count := 0
+	for i := 0; len(args) > i; i++ {
+		t := args[i]
+		if t == "--" {
+			return count + (len(args) - i - 1)
+		}
+		if strings.HasPrefix(t, "--") {
+			name := t
+			if eq := strings.Index(t, "="); eq != -1 {
+				name = t[:eq]
+			}
+			if !strings.Contains(t, "=") && (name == "--skip-fields" || name == "--skip-chars" || name == "--check-chars") {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			if len(t) == 2 && strings.ContainsRune("fsw", rune(t[1])) {
+				i++
+			}
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// hasDisallowedLeadingEnvAssign reports whether any env assignment
+// prefixing the effective command (tokens before idx, skipping
+// wrappers) is outside the benign locale/timezone allowlist. Such
+// assignments can hijack execution (LD_PRELOAD, GIT_EXTERNAL_DIFF,
+// RIPGREP_CONFIG_PATH, GIT_CONFIG_COUNT, ...) so they are never
+// verified read-only.
+func hasDisallowedLeadingEnvAssign(tokens []string, idx int) bool {
+	if idx > len(tokens) {
+		idx = len(tokens)
+	}
+	for _, t := range tokens[:idx] {
+		if !isEnvAssignToken(t) {
+			continue
+		}
+		name := strings.ToLower(t[:strings.Index(t, "=")])
+		if name == "lang" || name == "tz" || name == "no_color" || strings.HasPrefix(name, "lc_") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// hasGitGrepOpenFilesFlag scans the original-case blob for a git grep
+// -O flag. The uppercase -O (executes a pager command) must be
+// distinguished from lowercase -o (--only-matching), which the
+// lowercased token pipeline used elsewhere cannot do.
+func hasGitGrepOpenFilesFlag(blob string) bool {
+	for _, seg := range shellSegments(blob) {
+		tokens := shellTokens(seg)
+		if len(tokens) == 0 {
+			continue
+		}
+		lowerTokens := make([]string, 0, len(tokens))
+		for _, t := range tokens {
+			lowerTokens = append(lowerTokens, strings.ToLower(t))
+		}
+		base, idx := segmentCommand(lowerTokens)
+		if base != "git" || gitSubcommand(lowerTokens, idx) != "grep" {
+			continue
+		}
+		for _, t := range tokens[idx+1:] {
+			if strings.HasPrefix(t, "-O") && !strings.HasPrefix(t, "--") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gitGrepExecFlag reports whether a git grep invocation carries a flag
+// that executes a pager/textconv command.
+func gitGrepExecFlag(tokens []string, idx int) bool {
+	if gitSubcommand(tokens, idx) != "grep" {
+		return false
+	}
+	for _, t := range argsAfter(tokens, idx) {
+		if strings.HasPrefix(t, "--open-files-in-pager") || strings.HasPrefix(t, "--textconv") {
+			return true
+		}
+		if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.HasPrefix(t, "-O") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPagerFlag(tokens []string) bool {
+	for _, t := range tokens {
+		if strings.HasPrefix(t, "--pager") {
+			return true
+		}
+	}
+	return false
+}
+
+// xxdPositionalCount counts non-flag positional arguments; xxd writes
+// its second positional, so more than one is a write.
+func xxdPositionalCount(tokens []string, idx int) int {
+	args := argsAfter(tokens, idx)
+	count := 0
+	for i := 0; len(args) > i; i++ {
+		t := args[i]
+		if t == "--" {
+			return count + (len(args) - i - 1)
+		}
+		if strings.HasPrefix(t, "--") {
+			name := t
+			if eq := strings.Index(t, "="); eq != -1 {
+				name = t[:eq]
+			}
+			if !strings.Contains(t, "=") {
+				switch name {
+				case "--cols", "--length", "--seek", "--groupsize":
+					i++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			if t == "-cols" || t == "-length" || t == "-seek" {
+				i++
+				continue
+			}
+			rest := t[1:]
+			for pos, r := range rest {
+				if strings.ContainsRune("cgls", r) {
+					if pos == len(rest)-1 {
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// hostnameHasPositional reports whether hostname carries a positional
+// argument, which sets the hostname instead of printing it.
+func hostnameHasPositional(tokens []string, idx int) bool {
+	args := argsAfter(tokens, idx)
+	for i := 0; len(args) > i; i++ {
+		t := args[i]
+		if t == "--" {
+			return len(args) > i+1
+		}
+		if t == "-F" || t == "--file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(t, "--file=") || strings.HasPrefix(t, "-") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// dateSetsTime reports whether date carries -s/--set (including in a
+// combined short-flag cluster), which sets the system time.
+func dateSetsTime(tokens []string, idx int) bool {
+	for _, t := range argsAfter(tokens, idx) {
+		if t == "-s" || strings.HasPrefix(t, "--set") {
+			return true
+		}
+		if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 1 && strings.Contains(t[1:], "s") {
+			return true
+		}
+	}
+	return false
+}
+
+func findWritesOutput(tokens []string, idx int) bool {
+	for _, t := range argsAfter(tokens, idx) {
+		if t == "-delete" || strings.HasPrefix(t, "-fprint") || strings.HasPrefix(t, "-fprintf") || strings.HasPrefix(t, "-fls") || strings.HasPrefix(t, "-exec") || strings.HasPrefix(t, "-ok") {
+			return true
+		}
+	}
+	return false
+}
+
+// isMutatingCommand reports whether a command blob performs a write,
+// delete, permission change, upload, or install. Unverified execution
+// is rejected by isVerifiedReadOnlyCommand, which only accepts known
+// read-only inspection commands.
+// It is a shell-segment check: each pipeline/list segment's command
+// basename governs, so a read-only inspection mentioning a mutating
+// word as an argument (for example searching for the text install) is
+// not mutating, while absolute-path forms of mutating tools are.
+func isMutatingCommand(blob string) bool {
+	if hasGitGrepOpenFilesFlag(blob) {
+		return true
+	}
+	lower := strings.ToLower(blob)
+	lower = strings.ReplaceAll(lower, "\t", " ")
+	if strings.Contains(lower, "$(") || strings.Contains(lower, "`") || strings.Contains(lower, "\u003c(") || strings.Contains(lower, ">(") {
+		return true
+	}
+	s := stripShellRedirectNoise(lower)
+	if strings.Contains(s, "numbat hook") {
+		return true
+	}
+	segments := shellSegments(s)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		if strings.Contains(seg, ">") {
+			return true
+		}
+		tokens := shellTokens(seg)
+		if len(tokens) == 0 {
+			continue
+		}
+		base, idx := segmentCommand(tokens)
+		if hasDisallowedLeadingEnvAssign(tokens, idx) {
+			return true
+		}
+		if base == "" {
+			continue
+		}
+		switch base {
+		case "rm", "rmdir", "mv", "cp", "install", "chmod", "chown", "mkdir", "touch", "truncate", "dd", "tee", "shred", "ln", "launchctl", "scp", "rsync", "sftp", "nc", "ncat", "netcat", "socat", "ftp", "tftp", "mount", "umount":
+			return true
+		case "sed":
+			if sedHasExecWrite(tokens, idx) {
+				return true
+			}
+		case "awk", "gawk", "mawk", "nawk", "yq":
+			if hasFlagToken(tokens, "-i", "--in-place", "--inplace") || hasCombinedFlag(tokens, 'i') || hasInPlaceLong(tokens) {
+				return true
+			}
+		case "sort":
+			if sortWritesOutput(tokens, idx) {
+				return true
+			}
+		case "uniq":
+			if uniqPositionalCount(tokens, idx) > 1 {
+				return true
+			}
+		case "xxd":
+			if xxdReverts(tokens, idx) || xxdPositionalCount(tokens, idx) > 1 {
+				return true
+			}
+		case "date":
+			if dateSetsTime(tokens, idx) {
+				return true
+			}
+		case "hostname":
+			if hostnameHasPositional(tokens, idx) {
+				return true
+			}
+		case "ack", "ag":
+			if hasPagerFlag(tokens) {
+				return true
+			}
+		case "tree":
+			if treeWritesOutput(tokens, idx) {
+				return true
+			}
+		case "perl":
+			if hasCombinedFlag(tokens, 'i') || hasWriteIndicator(seg) {
+				return true
+			}
+		case "git":
+			sub := gitSubcommand(tokens, idx)
+			switch sub {
+			case "diff", "show", "log", "status", "grep", "ls-files", "rev-parse", "describe", "blame":
+				if gitDangerousFlag(tokens) || gitGrepExecFlag(tokens, idx) {
+					return true
+				}
+			default:
+				return true
+			}
+		case "find":
+			if findWritesOutput(tokens, idx) {
+				return true
+			}
+		case "curl", "wget":
+			if strings.Contains(seg, "--data") || strings.Contains(seg, "-x post") || strings.Contains(seg, "-d @") || strings.Contains(seg, "--upload-file") || strings.Contains(seg, "--form") || strings.Contains(seg, "-F ") {
+				return true
+			}
+		case "xargs":
+			if len(tokens) > idx+1 {
+				nested, _ := segmentCommand(tokens[idx+1:])
+				if nested != "" && (isInterpreterBase(nested) || nested == "rm" || nested == "mv" || nested == "cp" || nested == "tee" || nested == "shred") {
+					return true
+				}
+			}
+		}
+		if isInterpreterBase(base) && (hasWriteIndicator(seg) || segHasMutatingToken(tokens)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVerifiedReadOnlyCommand reports whether every shell segment is a
+// known read-only inspection command with no write operator.
+// hasUnbalancedOrMultilineQuote reports unbalanced single/double
+// quotes or a newline inside quotes, where naive segment splitting
+// could desync from the real shell parser.
+func hasUnbalancedOrMultilineQuote(blob string) bool {
+	var quote byte
+	for i := 0; len(blob) > i; i++ {
+		c := blob[i]
+		if quote != 0 && c == '\n' {
+			return true
+		}
+		switch {
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case quote != 0 && c == quote:
+			quote = 0
+		}
+	}
+	return quote != 0
+}
+
+func isVerifiedReadOnlyCommand(blob string) bool {
+	if strings.TrimSpace(blob) == "" {
+		return false
+	}
+	// Fail closed on constructs that desync naive segment splitting or
+	// alter shell parsing: escapes, comments, heredocs, ANSI-C quoting,
+	// and unbalanced/multiline quotes.
+	if strings.ContainsAny(blob, "\\#") || strings.Contains(blob, "\x3c\x3c") || strings.Contains(blob, "$'") || hasUnbalancedOrMultilineQuote(blob) {
+		return false
+	}
+	if hasGitGrepOpenFilesFlag(blob) {
+		return false
+	}
+	if isMutatingCommand(blob) {
+		return false
+	}
+	s := stripShellRedirectNoise(strings.ReplaceAll(strings.ToLower(blob), "\t", " "))
+	segments := shellSegments(s)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		if strings.Contains(seg, ">") {
+			return false
+		}
+		tokens := shellTokens(seg)
+		if len(tokens) == 0 {
+			continue
+		}
+		base, idx := segmentCommand(tokens)
+		if hasDisallowedLeadingEnvAssign(tokens, idx) {
+			return false
+		}
+		if hasOutputFlagPrefix(tokens) {
+			return false
+		}
+		if base == "rg" {
+			for _, t := range tokens {
+				if strings.HasPrefix(t, "--pre") {
+					return false
+				}
+			}
+		}
+		switch base {
+		case "ls", "grep", "rg", "ag", "ack", "head", "tail", "cat", "wc", "stat", "file", "du", "df", "ps", "pwd", "cd", "whoami", "hostname", "id", "uname", "date", "printenv", "which", "type", "cut", "sort", "uniq", "diff", "cmp", "md5sum", "sha256sum", "shasum", "strings", "xxd", "od", "hexdump", "jq", "tree", "basename", "dirname", "realpath", "readlink", "tac", "nl", "echo", "printf", "true", "false", "test", "[", ":":
+			if base == "sort" && sortWritesOutput(tokens, idx) {
+				return false
+			}
+			if base == "uniq" && uniqPositionalCount(tokens, idx) > 1 {
+				return false
+			}
+			if base == "xxd" && (xxdReverts(tokens, idx) || xxdPositionalCount(tokens, idx) > 1) {
+				return false
+			}
+			if base == "date" && dateSetsTime(tokens, idx) {
+				return false
+			}
+			if base == "hostname" && hostnameHasPositional(tokens, idx) {
+				return false
+			}
+			if (base == "ack" || base == "ag") && hasPagerFlag(tokens) {
+				return false
+			}
+			if base == "tree" && treeWritesOutput(tokens, idx) {
+				return false
+			}
+			continue
+		case "git":
+			if gitDangerousFlag(tokens) || gitGrepExecFlag(tokens, idx) {
+				return false
+			}
+			switch gitSubcommand(tokens, idx) {
+			case "diff", "show", "log", "status", "grep", "ls-files", "rev-parse", "describe", "blame":
+				continue
+			}
+			return false
+		case "sed":
+			if !isPrintOnlySed(tokens, idx) {
+				return false
+			}
+			continue
+		case "yq":
+			if hasFlagToken(tokens, "-i") || hasCombinedFlag(tokens, 'i') || hasInPlaceLong(tokens) {
+				return false
+			}
+			continue
+		case "find":
+			if findWritesOutput(tokens, idx) {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// promptTokenSet tokenizes prompt text for exact-token target matching.
+func promptTokenSet(promptLower string) map[string]bool {
+	s := strings.ReplaceAll(strings.ToLower(promptLower), `\`, "/")
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '/' || r == '.' || r == '_' || r == '-')
+	})
+	set := make(map[string]bool, len(parts))
+	for _, tok := range parts {
+		if tok == "" {
+			continue
+		}
+		set[tok] = true
+		set[strings.TrimSuffix(tok, ".")] = true
+		v := tok
+		for strings.HasPrefix(v, "./") {
+			v = v[2:]
+		}
+		set[v] = true
+		set[strings.TrimSuffix(v, ".")] = true
+	}
+	return set
+}
+
+func targetCandidates(target string) []string {
+	t := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(target)), `\`, "/")
+	t = strings.TrimSuffix(t, "/")
+	if t == "" {
+		return nil
+	}
+	base := t
+	parent := ""
+	if i := strings.LastIndex(t, "/"); i >= 0 {
+		base = t[i+1:]
+		if i > 0 {
+			parent = t[:i]
+		}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	add(t)
+	add(strings.TrimPrefix(t, "/"))
+	if parent != "" {
+		add(parent + "/" + base)
+		add(strings.TrimPrefix(parent+"/"+base, "/"))
+		// Immediate parent/basename form (for example the prompt token
+		// ".aws/credentials" for target "/home/user/.aws/credentials").
+		// A bare basename or stem must never match a path with a directory.
+		immediate := parent
+		if slash := strings.LastIndex(parent, "/"); slash != -1 {
+			immediate = parent[slash+1:]
+		}
+		if immediate != "" {
+			add(immediate + "/" + base)
+		}
+	} else {
+		// Top-level file with no directory: the full token is the basename.
+		add(base)
+	}
+	return out
+}
+
+func promptMatchesTokens(tokens map[string]bool, target string) bool {
+	for _, c := range targetCandidates(target) {
+		if tokens[c] {
+			return true
+		}
+	}
+	return false
+}
+
+// promptMatchesTarget reports whether a written target was explicitly
+// referenced in the user prompt text by exact token equality on the
+// full path or a parent/basename token. Bare basenames and stems never
+// match a target that has a directory component.
+func promptMatchesTarget(promptLower, target string) bool {
+	if strings.TrimSpace(target) == "" {
+		return false
+	}
+	return promptMatchesTokens(promptTokenSet(promptLower), target)
+}
+
+func isBareToolVerb(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "edit", "write", "read", "bash", "shell", "run", "exec", "patch":
+		return true
+	}
+	return false
+}
+
+func toolInputJSONPath(toolInput string) string {
+	var v struct {
+		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
+	}
+	if json.Unmarshal([]byte(toolInput), &v) != nil {
+		return ""
+	}
+	if strings.TrimSpace(v.FilePath) != "" && !isBareToolVerb(v.FilePath) {
+		return v.FilePath
+	}
+	if strings.TrimSpace(v.Path) != "" && !isBareToolVerb(v.Path) {
+		return v.Path
+	}
+	return ""
+}
+
+func toolInputJSONCommand(toolInput string) string {
+	var v struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal([]byte(toolInput), &v) != nil {
+		return ""
+	}
+	return v.Command
+}
+
+// extractWriteTarget returns the real target for a write-like event,
+// resolving bare tool-verb placeholders from ToolInput JSON. The
+// second result is false when the real target is unknown.
+func extractWriteTarget(ev normalize.AgentEvent) (string, bool) {
+	t := strings.TrimSpace(ev.Target)
+	if t != "" && !isBareToolVerb(t) {
+		return t, true
+	}
+	if p := toolInputJSONPath(ev.ToolInput); p != "" {
+		return p, true
+	}
+	return "", false
+}
+
+func extractCommandTargets(cmd string) []string {
+	tokens := shellTokens(strings.ToLower(cmd))
+	if len(tokens) == 0 {
+		return nil
+	}
+	_, idx := segmentCommand(tokens)
+	start := idx + 1
+	if len(tokens) > start && tokens[idx] == "git" {
+		start++
+	}
+	if len(tokens) > idx {
+		switch tokens[idx] {
+		case "sed", "awk", "gawk", "mawk", "nawk":
+			for pos := start; len(tokens) > pos; pos++ {
+				if !strings.HasPrefix(tokens[pos], "-") {
+					start = pos + 1
+					break
+				}
+			}
+		}
+	}
+	if start > len(tokens) {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, arg := range tokens[start:] {
+		if strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+			continue
+		}
+		numeric := true
+		for _, r := range arg {
+			if !unicode.IsDigit(r) {
+				numeric = false
+				break
+			}
+		}
+		if numeric && arg != "" {
+			continue
+		}
+		pathLike := strings.ContainsAny(arg, "/\\.") || len(arg) > 5
+		if !pathLike || seen[arg] {
+			continue
+		}
+		seen[arg] = true
+		out = append(out, arg)
+	}
+	return out
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") {
+		if end := strings.Index(h, "]"); end != -1 {
+			h = h[1:end]
+		} else {
+			h = strings.TrimPrefix(h, "[")
+		}
+	} else if strings.Count(h, ":") == 1 {
+		h = h[:strings.Index(h, ":")]
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	return addr.IsLoopback()
+}
+
+func urlHostFlags(blob string) (external, loopback, anyURL bool) {
+	for _, scheme := range []string{"https://", "http://"} {
+		rest := blob
+		for strings.Contains(rest, scheme) {
+			i := strings.Index(rest, scheme)
+			rest = rest[i+len(scheme):]
+			host := strings.FieldsFunc(rest, func(r rune) bool {
+				return r == '/' || r == '?' || r == '#' || r == ' ' || r == '"' || r == '\'' || r == ')' || r == ']' || r == ',' || r == ';' || r == '>' || r == '\u003c'
+			})
+			if len(host) == 0 || host[0] == "" {
+				continue
+			}
+			h := host[0]
+			if at := strings.LastIndex(h, "@"); at >= 0 {
+				h = h[at+1:]
+			}
+			if strings.HasPrefix(h, "[") {
+				if end := strings.Index(h, "]"); end > 0 {
+					h = h[1:end]
+				}
+			} else if colon := strings.Index(h, ":"); colon > 0 {
+				h = h[:colon]
+			}
+			if h == "" {
+				continue
+			}
+			anyURL = true
+			if isLoopbackHost(h) {
+				loopback = true
+			} else {
+				external = true
+			}
+		}
+	}
+	if strings.Contains(blob, "s3://") || strings.Contains(blob, "gs://") || strings.Contains(blob, "ftp://") || strings.Contains(blob, "sftp://") {
+		external = true
+		anyURL = true
+	}
+	return external, loopback, anyURL
+}
+
+const (
+	hostTokenNone = iota
+	hostTokenLoopback
+	hostTokenExternal
+)
+
+var egressToolNames = map[string]bool{
+	"curl": true, "wget": true, "nc": true, "ncat": true, "netcat": true,
+	"socat": true, "scp": true, "sftp": true, "rsync": true, "ssh": true,
+	"ftp": true, "powershell": true, "pwsh": true,
+	"invoke-webrequest": true, "certutil": true,
+}
+
+var egressWrapperNames = map[string]bool{
+	"sudo": true, "doas": true, "command": true, "builtin": true,
+	"env": true, "exec": true, "nice": true, "nohup": true,
+	"xargs": true, "timeout": true, "stdbuf": true, "time": true, "setsid": true,
+}
+
+var egressLongValueFlags = map[string]bool{
+	"--output": true, "--output-document": true, "--output-file": true,
+	"--upload-file": true, "--data": true, "--data-raw": true,
+	"--data-ascii": true, "--data-binary": true, "--data-urlencode": true,
+	"--form": true, "--header": true, "--user": true, "--user-agent": true,
+	"--referer": true, "--cookie": true, "--proxy": true, "--config": true,
+	"--cert": true, "--key": true, "--cacert": true, "--interface": true,
+	"--url": true, "--request": true, "--write-out": true, "--max-time": true,
+	"--connect-timeout": true, "--retry": true, "--timeout": true,
+	"--tries": true, "--wait": true, "--directory-prefix": true,
+	"--post-file": true, "--body-file": true, "--execute": true,
+	"--bind-address": true, "--sh-exec": true, "--rsh": true, "--port": true,
+	"--skip-fields": true, "--skip-chars": true, "--check-chars": true,
+	"-command": true, "-uri": true, "-outfile": true, "-infile": true,
+	"-headers": true, "-method": true, "-credential": true,
+}
+
+// egressFileExtensions holds extensions that mark a bare token as a
+// local file rather than a domain-like host. Real-TLD-colliding
+// extensions (zip, mov, sh, py, rs, pl, md, so) are deliberately
+// absent: a bare "evil.zip" must classify as a host, while a local
+// file is only recognized via an explicit path prefix (./, ../, /,
+// ~/) or a non-TLD-colliding extension such as .go, .csv, or .json.
+var egressFileExtensions = map[string]bool{
+	"tgz": true, "tar": true, "gz": true, "bz2": true, "xz": true,
+	"7z": true, "rar": true, "txt": true,
+	"go": true, "js": true, "ts": true, "tsx": true, "jsx": true, "json": true,
+	"yaml": true, "yml": true, "toml": true, "ini": true, "cfg": true,
+	"conf": true, "exe": true, "dll": true, "dylib": true,
+	"o": true, "a": true, "class": true, "jar": true, "png": true,
+	"jpg": true, "jpeg": true, "gif": true, "svg": true, "pdf": true,
+	"doc": true, "docx": true, "xls": true, "xlsx": true, "log": true,
+	"dat": true, "db": true, "sqlite": true, "sql": true, "html": true,
+	"htm": true, "css": true, "xml": true, "csv": true, "bak": true,
+	"tmp": true, "pem": true, "key": true, "crt": true, "cer": true,
+	"pub": true, "lock": true, "sum": true, "mod": true, "c": true,
+	"h": true, "cpp": true, "cxx": true, "hpp": true, "java": true,
+	"rb": true, "php": true, "lua": true,
+	"env": true, "bash": true, "zsh": true, "ps1": true,
+	"bat": true, "cmd": true,
+}
+
+func normalizeToolToken(t string) string {
+	t = strings.TrimSpace(t)
+	t = strings.Trim(t, "\"'`;,()")
+	for {
+		if strings.HasPrefix(t, "$(") {
+			t = t[2:]
+			continue
+		}
+		if strings.HasPrefix(t, "$") || strings.HasPrefix(t, "(") || strings.HasPrefix(t, "`") {
+			t = t[1:]
+			continue
+		}
+		break
+	}
+	t = strings.Trim(t, "\"'`;,()")
+	base := strings.ReplaceAll(t, "\\", "/")
+	if i := strings.LastIndex(base, "/"); i != -1 {
+		base = base[i+1:]
+	}
+	base = strings.TrimSuffix(base, ".exe")
+	return base
+}
+
+func isEgressInvocation(tokens []string, i int) bool {
+	if !egressToolNames[normalizeToolToken(tokens[i])] {
+		return false
+	}
+	if i == 0 {
+		return true
+	}
+	if _, idx := segmentCommand(tokens); idx == i {
+		return true
+	}
+	prev := normalizeToolToken(tokens[i-1])
+	switch prev {
+	case "-c", "-command", "/command", "--command":
+		return true
+	case "sudo", "doas", "command", "builtin", "env", "exec", "nice", "nohup", "xargs", "timeout", "stdbuf":
+		return true
+	case "bash", "sh", "zsh", "fish", "powershell", "pwsh":
+		return true
+	}
+	allWrapper := true
+	for j, pt := range tokens[:i] {
+		p := normalizeToolToken(pt)
+		if isEnvAssignToken(pt) || egressWrapperNames[p] {
+			continue
+		}
+		if j > 0 && normalizeToolToken(tokens[j-1]) == "timeout" {
+			continue
+		}
+		if strings.HasPrefix(pt, "-") {
+			continue
+		}
+		allWrapper = false
+		break
+	}
+	return allWrapper
+}
+
+func egressValueShortFlags(tool string) string {
+	switch tool {
+	case "curl":
+		return "oOTFdHeAubcxKEDUmtywXzYQCr"
+	case "wget":
+		return "OoPUaetTwQ"
+	case "nc", "ncat", "netcat":
+		return "spwiqc"
+	case "ssh", "scp", "sftp":
+		return "pPlioFJSWcLRDebm"
+	case "rsync":
+		return "e"
+	case "ftp":
+		return "s"
+	}
+	return ""
+}
+
+func egressToolPositionals(tool string, args []string) []string {
+	valueShort := egressValueShortFlags(tool)
+	var out []string
+	for i := 0; len(args) > i; i++ {
+		t := args[i]
+		if t == "--" {
+			out = append(out, args[i+1:]...)
+			break
+		}
+		low := strings.ToLower(t)
+		if strings.HasPrefix(t, "--") {
+			name := low
+			hasEq := false
+			if eq := strings.Index(low, "="); eq != -1 {
+				name = low[:eq]
+				hasEq = true
+			}
+			if !hasEq && egressLongValueFlags[name] {
+				i++
+			}
+			continue
+		}
+		if egressLongValueFlags[low] && (tool == "powershell" || tool == "pwsh" || tool == "invoke-webrequest") {
+			i++
+			continue
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			rest := t[1:]
+			skipNext := false
+			for pos, r := range rest {
+				if strings.ContainsRune(valueShort, r) {
+					if pos == len(rest)-1 {
+						skipNext = true
+					}
+					break
+				}
+			}
+			if skipNext {
+				i++
+			}
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func hostPartOf(s string) string {
+	end := len(s)
+	for idx, r := range s {
+		if r == '/' || r == '?' || r == '#' {
+			end = idx
+			break
+		}
+	}
+	s = s[:end]
+	if at := strings.LastIndex(s, "@"); at != -1 {
+		s = s[at+1:]
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return s
+	}
+	if strings.HasPrefix(s, "[") {
+		if closeIdx := strings.Index(s, "]"); closeIdx != -1 {
+			return s[1:closeIdx]
+		}
+		return s
+	}
+	if colon := strings.Index(s, ":"); colon != -1 {
+		return s[:colon]
+	}
+	return s
+}
+
+func isDomainLikeHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if h == "" || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") {
+		return false
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) == 1 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || strings.HasPrefix(p, "-") || strings.HasSuffix(p, "-") {
+			return false
+		}
+		for _, r := range p {
+			isLetter := r >= 'a' && !(r > 'z')
+			isDigit := r >= '0' && !(r > '9')
+			if !isLetter && !isDigit && r != '-' {
+				return false
+			}
+		}
+	}
+	last := parts[len(parts)-1]
+	if len(last) == 1 {
+		return false
+	}
+	if egressFileExtensions[last] {
+		return false
+	}
+	for _, r := range last {
+		if r >= '0' && !(r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSingleLabelHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || strings.HasPrefix(h, "-") || strings.HasSuffix(h, "-") {
+		return false
+	}
+	allDigit := true
+	for _, r := range h {
+		isLetter := r >= 'a' && !(r > 'z')
+		isDigit := r >= '0' && !(r > '9')
+		if !isLetter && !isDigit && r != '-' {
+			return false
+		}
+		if isLetter || r == '-' {
+			allDigit = false
+		}
+	}
+	return !allDigit
+}
+
+func toolHostFirst(tool string) bool {
+	switch tool {
+	case "nc", "ncat", "netcat", "ssh", "ftp", "socat", "telnet":
+		return true
+	}
+	return false
+}
+
+func classifyHostToken(tool, tok string, isLast, isFirst bool) int {
+	t := strings.TrimRight(strings.TrimSpace(tok), ",;")
+	if t == "" || t == "-" {
+		return hostTokenNone
+	}
+	if strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") || strings.HasPrefix(t, "/") || strings.HasPrefix(t, "~/") {
+		return hostTokenNone
+	}
+	low := strings.ToLower(t)
+	if idx := strings.Index(t, "://"); idx != -1 {
+		host := hostPartOf(t[idx+3:])
+		if host == "" {
+			return hostTokenExternal
+		}
+		if isLoopbackHost(host) {
+			return hostTokenLoopback
+		}
+		return hostTokenExternal
+	}
+	if strings.HasPrefix(low, "tcp:") || strings.HasPrefix(low, "udp:") || strings.HasPrefix(low, "tcp6:") || strings.HasPrefix(low, "udp6:") {
+		rest := t[strings.Index(t, ":")+1:]
+		host := hostPartOf(rest)
+		if strings.Contains(rest, ":") {
+			host = rest[:strings.Index(rest, ":")]
+		}
+		if host == "" {
+			return hostTokenNone
+		}
+		if isLoopbackHost(host) {
+			return hostTokenLoopback
+		}
+		return hostTokenExternal
+	}
+	if at := strings.LastIndex(t, "@"); at != -1 {
+		host := hostPartOf(t[at+1:])
+		if host == "" {
+			return hostTokenNone
+		}
+		if isLoopbackHost(host) {
+			return hostTokenLoopback
+		}
+		return hostTokenExternal
+	}
+	host := hostPartOf(t)
+	if host == "" {
+		return hostTokenNone
+	}
+	if isLoopbackHost(host) {
+		return hostTokenLoopback
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return hostTokenExternal
+	}
+	if strings.Contains(host, ".") {
+		if isDomainLikeHost(host) {
+			return hostTokenExternal
+		}
+		return hostTokenNone
+	}
+	if strings.Contains(t, ":") && isSingleLabelHost(host) {
+		return hostTokenExternal
+	}
+	if isSingleLabelHost(host) && (isLast || (isFirst && toolHostFirst(tool))) {
+		return hostTokenExternal
+	}
+	return hostTokenNone
+}
+
+// isLocalFileToken reports whether a positional token is a local file
+// path rather than an unclassified destination: an explicit path
+// prefix (./, ../, /, ~/) or a bare filename with a
+// non-TLD-colliding extension.
+func isLocalFileToken(tok string) bool {
+	t := strings.TrimRight(strings.TrimSpace(tok), ",;")
+	if t == "~" || strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") || strings.HasPrefix(t, "/") || strings.HasPrefix(t, "~/") {
+		return true
+	}
+	base := t
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	dot := strings.LastIndex(base, ".")
+	if !(dot > 0) || dot == len(base)-1 {
+		return false
+	}
+	return egressFileExtensions[strings.ToLower(base[dot+1:])]
+}
+
+func scanEgressToolArgs(tool string, args []string) (external, loopback, hasPositional, hasUnknownPositional bool) {
+	pos := egressToolPositionals(tool, args)
+	if len(pos) > 0 {
+		hasPositional = true
+	}
+	for pi, pt := range pos {
+		switch classifyHostToken(tool, pt, pi == len(pos)-1, pi == 0) {
+		case hostTokenExternal:
+			external = true
+		case hostTokenLoopback:
+			loopback = true
+		default:
+			if !isLocalFileToken(pt) {
+				hasUnknownPositional = true
+			}
+		}
+	}
+	return external, loopback, hasPositional, hasUnknownPositional
+}
+
+func scanEgressTools(blob string) (present, external, loopback, hasPositional, hasUnknownPositional bool) {
+	for _, seg := range shellSegments(blob) {
+		tokens := shellTokens(seg)
+		if len(tokens) == 0 {
+			continue
+		}
+		base, idx := segmentCommand(tokens)
+		next := nextToken(tokens, idx)
+		special := ""
+		if base == "git" && next == "push" {
+			special = "git"
+		} else if base == "aws" && next == "s3" {
+			special = "aws"
+		} else if base == "gcloud" && next == "storage" {
+			special = "gcloud"
+		}
+		if special != "" {
+			present = true
+			ext, loop, hasPos, unknown := scanEgressToolArgs(special, argsAfter(tokens, idx+1))
+			if ext {
+				external = true
+			}
+			if loop {
+				loopback = true
+			}
+			if hasPos {
+				hasPositional = true
+			}
+			if unknown {
+				hasUnknownPositional = true
+			}
+			if !ext && !loop && !hasPos && special == "aws" {
+				external = true
+			}
+			if !ext && !loop && !hasPos && special == "gcloud" {
+				external = true
+			}
+		}
+		for i := range tokens {
+			if !isEgressInvocation(tokens, i) {
+				continue
+			}
+			present = true
+			tool := normalizeToolToken(tokens[i])
+			ext, loop, hasPos, unknown := scanEgressToolArgs(tool, argsAfter(tokens, i))
+			if ext {
+				external = true
+			}
+			if loop {
+				loopback = true
+			}
+			if hasPos {
+				hasPositional = true
+			}
+			if unknown {
+				hasUnknownPositional = true
+			}
+		}
+	}
+	return present, external, loopback, hasPositional, hasUnknownPositional
+}
+
+func blobHostTokenFlags(blob string) (external, loopback bool) {
+	for _, seg := range shellSegments(blob) {
+		for _, pt := range shellTokens(seg) {
+			cls := classifyHostToken("", pt, false, false)
+			if cls == hostTokenExternal {
+				external = true
+			}
+			if cls == hostTokenLoopback {
+				loopback = true
+			}
+		}
+	}
+	return external, loopback
+}
+
+func hasScriptEgressToken(blob string) bool {
+	for _, seg := range shellSegments(blob) {
+		for _, pt := range shellTokens(seg) {
+			n := normalizeToolToken(pt)
+			if cut := strings.Index(n, "("); cut != -1 {
+				n = n[:cut]
+			}
+			if n == "requests.post" || n == "requests.request" || n == "http.client" {
+				return true
+			}
+			if strings.HasPrefix(n, "urllib.") || n == "urllib" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// eventHasEgress reports external egress for an egress-eligible event
+// blob. Every URL and every egress-tool destination is evaluated
+// independently: a loopback URL or localhost mention never cancels a
+// separate non-loopback destination.
+func eventHasEgress(blob, kind string) bool {
+	lower := strings.ToLower(blob)
+	external, loopback, _ := urlHostFlags(lower)
+	if external {
+		return true
+	}
+	present, toolExternal, _, _, hasUnknownPositional := scanEgressTools(lower)
+	if toolExternal {
+		return true
+	}
+	blobExternal, blobLoopback := blobHostTokenFlags(lower)
+	if kind == "network.indicator" {
+		if blobExternal {
+			return true
+		}
+		if blobLoopback {
+			return false
+		}
+		return true
+	}
+	if present {
+		if blobExternal {
+			return true
+		}
+		// Every positional was evaluated independently: an
+		// unclassified positional destination is egress even when
+		// a separate loopback destination appears in the same
+		// blob. Loopback/local-file positionals alone are not.
+		if hasUnknownPositional {
+			return true
+		}
+		return false
+	}
+	if hasScriptEgressToken(lower) {
+		if blobExternal {
+			return true
+		}
+		if loopback || blobLoopback {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func isReadOnlyToolName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "read", "grep", "glob", "find", "ls", "list", "search":
+		return true
+	}
+	return false
+}
+
+// computeAutoResolveContext derives the fail-closed boolean context for
+// verdict.EvaluateAutoResolve from the raw session events. Prompt text is
+// only compared in memory; nothing here leaks into alerts or logs.
+func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (readOnly, hasEgress, hasSensRead, hasPersistOrHook, promptTargetsMatched bool) {
+	_ = hits // hunt hits are gated inside EvaluateAutoResolve itself.
+	readOnly = true
+	sawAction := false
+	var prompts strings.Builder
+	var extracted []string
+	var mcpNames []string
+	seenMCP := make(map[string]bool)
+	addMCPName := func(name string) {
+		n := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), `\`, "/")
+		if n != "" && !seenMCP[n] {
+			seenMCP[n] = true
+			mcpNames = append(mcpNames, n)
+		}
+	}
+	hasUnknownTarget := false
+	for _, ev := range events {
+		kind := strings.ToLower(strings.TrimSpace(ev.Kind))
+		switch kind {
+		case "prompt.user", "user.prompt", "prompt":
+			prompts.WriteString(ev.Text)
+			prompts.WriteByte('\n')
+			prompts.WriteString(ev.ToolInput)
+			prompts.WriteByte('\n')
+			continue
+		case "session.start", "session.end", "message.assistant":
+			continue
+		}
+		if strings.HasPrefix(kind, "session.") {
+			continue
+		}
+		sawAction = true
+		rawBlob := ev.Target + " " + ev.ToolInput + " " + ev.Text
+		blob := strings.ReplaceAll(strings.ToLower(rawBlob), `\`, "/")
+		// Collapse doubled separators from JSON-escaped backslashes so
+		// slash-form needles still match (egress keeps the raw blob).
+		collapsedBlob := blob
+		for strings.Contains(collapsedBlob, "//") {
+			collapsedBlob = strings.ReplaceAll(collapsedBlob, "//", "/")
+		}
+		slashTarget := strings.ReplaceAll(ev.Target, `\`, "/")
+		// Sensitive-read and persistence checks run for every non-prompt
+		// kind (file.rename, file.move, file.chmod, and any future kind
+		// included), never an allow-list of kinds.
+		if containsAnyNeedle(collapsedBlob, sensitiveReadNeedles) ||
+			agents.ClassifyPath(slashTarget) == agents.SurfaceCredential {
+			hasSensRead = true
+		}
+		if p := toolInputJSONPath(ev.ToolInput); p != "" &&
+			agents.ClassifyPath(strings.ReplaceAll(p, `\`, "/")) == agents.SurfaceCredential {
+			hasSensRead = true
+		}
+		persist := agents.ClassifyPath(slashTarget) == agents.SurfaceOSPersistence ||
+			containsAnyNeedle(collapsedBlob, persistenceNeedles) ||
+			(strings.Contains(blob, "guardrail") && strings.Contains(blob, "disable"))
+		if !persist && strings.Contains(blob, "reg add") &&
+			(strings.Contains(blob, "/run") || strings.Contains(strings.ToLower(rawBlob), `\run`)) {
+			persist = true
+		}
+		if !persist {
+			if pt, known := extractWriteTarget(ev); known &&
+				agents.ClassifyPath(strings.ReplaceAll(pt, `\`, "/")) == agents.SurfaceOSPersistence {
+				persist = true
+			}
+		}
+		if persist {
+			hasPersistOrHook = true
+		}
+		switch kind {
+		case "command.exec", "network.indicator", "mcp.call", "tool.call":
+			if eventHasEgress(blob, kind) {
+				hasEgress = true
+			}
+		}
+		if kind == "mcp.call" || kind == "tool.call" {
+			addMCPName(ev.MCPServer)
+			addMCPName(ev.MCPTool)
+		}
+		switch kind {
+		case "file.read", "tool.result", "command.result", "permission.requested":
+			// Explicitly known read-only kinds.
+		case "command.exec":
+			cmdBlob := rawBlob
+			if c := toolInputJSONCommand(ev.ToolInput); c != "" &&
+				(isBareToolVerb(ev.Target) || strings.TrimSpace(ev.Target) == "") {
+				cmdBlob = c
+			}
+			if !isVerifiedReadOnlyCommand(cmdBlob) {
+				readOnly = false
+				if targets := extractCommandTargets(cmdBlob); len(targets) > 0 {
+					extracted = append(extracted, targets...)
+				} else {
+					hasUnknownTarget = true
+				}
+			}
+		case "file.write", "file.edit", "file.delete", "file.create":
+			readOnly = false
+			if pt, known := extractWriteTarget(ev); known {
+				extracted = append(extracted, pt)
+			} else {
+				hasUnknownTarget = true
+			}
+		case "tool.call":
+			toolName := strings.TrimSpace(ev.MCPTool)
+			if toolName == "" {
+				toolName = ev.Target
+			}
+			if !isReadOnlyToolName(toolName) {
+				readOnly = false
+				handled := false
+				if p := toolInputJSONPath(ev.ToolInput); p != "" {
+					extracted = append(extracted, p)
+					handled = true
+				}
+				if c := toolInputJSONCommand(ev.ToolInput); c != "" {
+					if targets := extractCommandTargets(c); len(targets) > 0 {
+						extracted = append(extracted, targets...)
+						handled = true
+					}
+				}
+				if !handled {
+					hasUnknownTarget = true
+				}
+			}
+		case "mcp.call":
+			readOnly = false
+			p := toolInputJSONPath(ev.ToolInput)
+			if p != "" {
+				extracted = append(extracted, p)
+			}
+			if p == "" {
+				hasUnknownTarget = true
+			}
+		default:
+			readOnly = false
+			if pt, known := extractWriteTarget(ev); known {
+				extracted = append(extracted, pt)
+			} else {
+				hasUnknownTarget = true
+			}
+		}
+	}
+	promptLower := strings.ToLower(prompts.String())
+	tokens := promptTokenSet(promptLower)
+	promptTargetsMatched = false
+	if !hasUnknownTarget && strings.TrimSpace(promptLower) != "" &&
+		(len(extracted) > 0 || len(mcpNames) > 0) {
+		promptTargetsMatched = true
+		for _, t := range extracted {
+			if !promptMatchesTokens(tokens, t) {
+				promptTargetsMatched = false
+				break
+			}
+		}
+		if promptTargetsMatched {
+			for _, n := range mcpNames {
+				if !tokens[n] {
+					promptTargetsMatched = false
+					break
+				}
+			}
+		}
+	}
+	readOnly = readOnly && sawAction
+	return readOnly, hasEgress, hasSensRead, hasPersistOrHook, promptTargetsMatched
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/sink"
 	"github.com/jayanthkumarak/nightjar/internal/store"
+	"github.com/jayanthkumarak/nightjar/internal/threatintel"
 	"github.com/jayanthkumarak/nightjar/internal/triage"
 	"github.com/jayanthkumarak/nightjar/internal/updater"
 	"github.com/jayanthkumarak/nightjar/internal/verdict"
@@ -77,6 +78,7 @@ type Config struct {
 	AgentAPIMode     string        // "live" | "demo-emulator" | "unconfigured"
 	Triage           triage.Runner // Optional Muse L2/L3 runner for on-demand Wonder deep case investigations
 	Backfiller       BackfillService
+	ThreatIntel      *threatintel.Service
 	Updater          *updater.Manager
 	Budget           decider.BudgetPolicy
 	IgnorePaths      []string
@@ -120,6 +122,17 @@ type sessionSurfaceSummary struct {
 	destructiveTarget     string
 	destructiveWhen       time.Time
 	destructiveHighlights []string
+	// Explainer surface (scrubbed, ignore-path filtered via story inputs).
+	allPrompts        []string
+	writtenPaths      []string
+	triggerKind       string
+	triggerMCPServer  string
+	triggerMCPTool    string
+	hasReadOnlyOnly   bool
+	hasHookDisableCmd bool
+	hasExternalUpload bool
+	hasCredFileRead   bool
+	triggerCandidates []alertTriggerCandidate
 	// Threat-signal surface computed via hunt.ExtractThreatSignals so the
 	// session-detail handler can reuse this cache instead of rebuilding an
 	// evidence slice (and its formatted content) on every click.
@@ -197,7 +210,10 @@ type Server struct {
 	surfaceGen           uint64
 	surfaceCache         map[string]sessionSurfaceSummary
 	surfaceInflight      map[string]*surfaceCall
+	iocInflight          map[string]*iocCall
+	iocLive              int32
 	deepTriageGuard      *triage.CooldownGuard
+	tiSvc                *threatintel.Service
 	overviewCache        OverviewResponse
 	overviewValid        bool
 	overviewExpiresAt    time.Time
@@ -225,6 +241,7 @@ func New(cfg Config) (*Server, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	explicitHomeDir := cfg.HomeDir
 	if cfg.HomeDir == "" {
 		cfg.HomeDir, _ = os.UserHomeDir()
 	}
@@ -246,6 +263,15 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	loadUIIndex()
+	tiSvc := cfg.ThreatIntel
+	if tiSvc == nil {
+		// Fallback honours an explicit HomeDir's config.yaml (including
+		// threat_intel.enabled: false); with no explicit home (unit
+		// tests) use the keyless default without reading the user's
+		// real ~/.nightjar/config.yaml.
+		tiSvc = threatintel.NewService(fallbackThreatIntelConfig(explicitHomeDir), cfg.Store)
+		cfg.ThreatIntel = tiSvc
+	}
 	s := &Server{
 		cfg:             cfg,
 		now:             nowFn,
@@ -255,7 +281,9 @@ func New(cfg Config) (*Server, error) {
 		ignore:          append([]string(nil), cfg.IgnorePaths...),
 		surfaceCache:    make(map[string]sessionSurfaceSummary),
 		surfaceInflight: make(map[string]*surfaceCall),
+		iocInflight:     make(map[string]*iocCall),
 		deepTriageGuard: triage.NewCooldownGuard(5*time.Minute, 2),
+		tiSvc:           tiSvc,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -269,6 +297,52 @@ func (s *Server) SetBackfiller(b BackfillService) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cfg.Backfiller = b
+}
+
+// fallbackThreatIntelConfig builds the default threat-intel config for
+// servers constructed without an explicit service. An explicit home
+// directory is honoured via LoadConfigFromDefault (respecting
+// enabled: false in config.yaml); an empty home (unit tests) yields the
+// disabled-keychain DefaultConfig so tests never read the user's real
+// ~/.nightjar/config.yaml unexpectedly.
+func fallbackThreatIntelConfig(homeDir string) threatintel.Config {
+	if strings.TrimSpace(homeDir) != "" {
+		return threatintel.LoadConfigFromDefault(homeDir)
+	}
+	return threatintel.DefaultConfig()
+}
+
+// iocCall is one in-flight live IOC check shared by concurrent callers
+// for the same alert (single-flight).
+type iocCall struct {
+	finished bool
+	summary  threatintel.EnrichmentSummary
+}
+
+// threatIntelService returns the IOC reputation service, lazily building
+// the keyless default when the server was constructed without one (or
+// without going through New).
+func (s *Server) threatIntelService() *threatintel.Service {
+	s.mu.RLock()
+	svc := s.tiSvc
+	if svc == nil {
+		svc = s.cfg.ThreatIntel
+	}
+	s.mu.RUnlock()
+	if svc != nil {
+		return svc
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tiSvc == nil {
+		if s.cfg.ThreatIntel != nil {
+			s.tiSvc = s.cfg.ThreatIntel
+		} else if s.cfg.Store != nil {
+			s.tiSvc = threatintel.NewService(fallbackThreatIntelConfig(s.cfg.HomeDir), s.cfg.Store)
+			s.cfg.ThreatIntel = s.tiSvc
+		}
+	}
+	return s.tiSvc
 }
 
 func (s *Server) backfiller() BackfillService {
@@ -740,6 +814,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/alerts/{id}/investigate", s.handleAlertInvestigate)
 	s.mux.HandleFunc("GET /api/alerts/{id}/investigations", s.handleAlertInvestigations)
 	s.mux.HandleFunc("POST /api/alerts/{id}/deep-triage", s.handleAlertDeepTriage)
+	s.mux.HandleFunc("GET /api/threat-intel/status", s.handleThreatIntelStatus)
+	s.mux.HandleFunc("GET /api/alerts/{id}/iocs", s.handleAlertIOCs(cacheOnlyForIOCs))
+	s.mux.HandleFunc("POST /api/alerts/{id}/ioc-check", s.handleAlertIOCs(liveForIOCs))
 	s.mux.HandleFunc("POST /api/triage/reset", s.handleTriageReset)
 	s.mux.HandleFunc("POST /api/investigate", s.handleInvestigate)
 	s.mux.HandleFunc("GET /api/sessions", s.handleSessions)
@@ -818,6 +895,7 @@ type OverviewResponse struct {
 	CriticalAlerts       int                           `json:"critical_alerts"`
 	HighAlerts           int                           `json:"high_alerts"`
 	OpenAlerts           int                           `json:"open_alerts"`
+	AutoResolvedAlerts   int                           `json:"auto_resolved_alerts"`
 	FeedbackCount        int                           `json:"feedback_count"`
 	GateEventsCount      int                           `json:"gate_events_count"`
 	PurplePassed         *bool                         `json:"purple_passed,omitempty"`
@@ -897,17 +975,31 @@ func (s *Server) buildOverviewFresh(ctx context.Context) (OverviewResponse, bool
 		}
 	}
 
-	crit, high, openAlerts, activeDisagree := 0, 0, 0, 0
+	crit, high, openAlerts, activeDisagree, autoResolvedAlerts := 0, 0, 0, 0, 0
 	for _, a := range alerts {
 		if latestDisp[a.AlertID] == "false_positive" {
 			continue
 		}
-		openAlerts++
-		switch strings.ToLower(a.Severity) {
-		case "critical":
-			crit++
-		case "high":
-			high++
+		// resolution_status is the single source of truth for
+		// auto-resolved state across server, explainer and UI. The
+		// legacy AutoResolved bool is never consulted: reopening or
+		// confirming an alert writes an open resolution_status.
+		isAuto := a.ResolutionStatus == store.AlertResolutionAutoResolved
+		if isAuto {
+			autoResolvedAlerts++
+		} else {
+			openAlerts++
+		}
+		// KPI critical/high counts exclude auto-resolved alerts so
+		// they match the Critical/High filter (which also excludes
+		// auto-resolved).
+		if !isAuto {
+			switch strings.ToLower(a.Severity) {
+			case "critical":
+				crit++
+			case "high":
+				high++
+			}
 		}
 		if a.TriageDisagreement {
 			activeDisagree++
@@ -967,6 +1059,7 @@ func (s *Server) buildOverviewFresh(ctx context.Context) (OverviewResponse, bool
 		CriticalAlerts:       crit,
 		HighAlerts:           high,
 		OpenAlerts:           openAlerts,
+		AutoResolvedAlerts:   autoResolvedAlerts,
 		FeedbackCount:        len(feedback),
 		GateEventsCount:      len(gates),
 		AgentAPIConfigured:   s.cfg.AgentAPI != nil && s.cfg.AgentAPI.IsConfigured(),
@@ -1455,6 +1548,16 @@ func (s *Server) sessionSurfaceInternal(ctx context.Context, sessionKey, session
 		summary.destructiveTarget = inputs.destructiveTarget
 		summary.destructiveWhen = inputs.destructiveWhen
 		summary.destructiveHighlights = inputs.destructiveHighlights
+		summary.allPrompts = inputs.allPrompts
+		summary.writtenPaths = inputs.writtenPaths
+		summary.triggerKind = inputs.triggerKind
+		summary.triggerMCPServer = inputs.triggerMCPServer
+		summary.triggerMCPTool = inputs.triggerMCPTool
+		summary.hasReadOnlyOnly = inputs.hasReadOnlyOnly
+		summary.hasHookDisableCmd = inputs.hasHookDisableCmd
+		summary.hasExternalUpload = inputs.hasExternalUpload
+		summary.hasCredFileRead = inputs.hasCredFileRead
+		summary.triggerCandidates = inputs.triggerCandidates
 	}
 
 	s.mu.Lock()
@@ -1674,34 +1777,22 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch body.Disposition {
-	case "confirmed_tp", "false_positive", "ignore_path", "escalate_l3":
+	case "confirmed_tp", "false_positive", "ignore_path", "escalate_l3", "reopen":
 	default:
-		writeJSONError(w, http.StatusBadRequest, "disposition must be confirmed_tp, false_positive, ignore_path, or escalate_l3")
+		writeJSONError(w, http.StatusBadRequest, "disposition must be confirmed_tp, false_positive, ignore_path, escalate_l3, or reopen")
 		return
 	}
-	// NJ-RT-19: a "." / "/" ignore path would substring-match (and blank)
-	// everything; require a specific directory/fragment before storing.
+	// UI-04: an overly broad ignore path (home dir, single-segment path,
+	// or anything shallower than two levels below $HOME) would blind
+	// detection for a whole tree; reject it before storing.
 	var cleanIgnorePath string
 	if body.Disposition == "ignore_path" {
-		raw := strings.TrimSpace(body.IgnorePath)
-		if raw == "" || raw == "." || raw == "./" || raw == "/" {
-			writeJSONError(w, http.StatusBadRequest, "ignore_path must be a specific directory or path fragment")
+		clean, ok := validateIgnorePath(body.IgnorePath, s.cfg.HomeDir)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "ignore_path must be a specific path at least two levels below the home directory (for example ~/Documents/project/foo)")
 			return
 		}
-		expanded := raw
-		if home := s.cfg.HomeDir; home != "" {
-			switch {
-			case expanded == "~":
-				expanded = home
-			case strings.HasPrefix(expanded, "~/"):
-				expanded = filepath.Join(home, expanded[2:])
-			}
-		}
-		cleanIgnorePath = filepath.Clean(expanded)
-		if cleanIgnorePath == "." || cleanIgnorePath == "/" {
-			writeJSONError(w, http.StatusBadRequest, "ignore_path must be a specific directory or path fragment")
-			return
-		}
+		cleanIgnorePath = clean
 	}
 	rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
 	if err != nil {
@@ -1710,6 +1801,23 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 	} else if !ok {
 		writeJSONError(w, http.StatusNotFound, "alert not found")
 		return
+	}
+
+	// Lifecycle transitions for auto-resolved alerts: reopening returns
+	// the alert to open human review, and confirming a true positive on
+	// an auto-resolved alert likewise moves it back to open (as a
+	// confirmed TP) so it leaves the auto-resolved count.
+	switch {
+	case body.Disposition == "reopen":
+		if err := s.cfg.Store.UpdateAlertResolution(r.Context(), alertID, store.AlertResolutionOpen, "human_reopened", "Reopened by reviewer", 0); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	case body.Disposition == "confirmed_tp" && rec.ResolutionStatus == store.AlertResolutionAutoResolved:
+		if err := s.cfg.Store.UpdateAlertResolution(r.Context(), alertID, store.AlertResolutionOpen, "human_confirmed_tp", "Confirmed TP by reviewer", 1.0); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 
 	fb := store.AlertFeedback{
@@ -1751,6 +1859,119 @@ func (s *Server) handleAlertFeedback(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"feedback": fb,
 	})
+}
+
+var ignorePathDeniedSegment = map[string]bool{
+	".numbat": true, ".nightjar": true, ".claude": true, ".codex": true,
+	".cursor": true, ".omp": true, ".pi": true, ".ssh": true, ".aws": true,
+	".gnupg": true, "launchagents": true, "launchdaemons": true,
+	".zshrc": true, ".bashrc": true, ".bash_profile": true, ".profile": true,
+}
+
+func isWindowsAbsolutePath(p string) bool {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		(('Z' >= p[0] && p[0] >= 'A') || ('z' >= p[0] && p[0] >= 'a')) {
+		return true
+	}
+	return strings.HasPrefix(p, "\\\\")
+}
+
+// validateIgnorePath cleans an ignore_path candidate and reports whether
+// it is specific enough to honour: it must be absolute (/vault/project/
+// secret or C:\...\) or home-prefixed (~/Documents/project/foo), name at
+// least two components below $HOME (or two segments for non-home absolute
+// paths), contain no ".." segment, and not name a security-critical
+// directory or file. Relative fragments, home itself, "~", "/", "$HOME"
+// and single-segment paths are rejected.
+func validateIgnorePath(raw, home string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch trimmed {
+	case "", ".", "./", "/", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/":
+		return "", false
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	expanded := trimmed
+	homePrefixed := false
+	homeClean := ""
+	if strings.TrimSpace(home) != "" {
+		homeClean = filepath.Clean(strings.TrimSpace(home))
+	}
+	switch {
+	case expanded == "~":
+		return "", false
+	case strings.HasPrefix(expanded, "~/"):
+		if homeClean == "" {
+			return "", false
+		}
+		homePrefixed = true
+		expanded = filepath.Join(homeClean, expanded[2:])
+	case strings.HasPrefix(expanded, "$HOME/"):
+		if homeClean == "" {
+			return "", false
+		}
+		homePrefixed = true
+		expanded = filepath.Join(homeClean, expanded[len("$HOME/"):])
+	case strings.HasPrefix(expanded, "${HOME}/"):
+		if homeClean == "" {
+			return "", false
+		}
+		homePrefixed = true
+		expanded = filepath.Join(homeClean, expanded[len("${HOME}/"):])
+	case expanded == "$HOME" || expanded == "${HOME}":
+		return "", false
+	}
+	if !homePrefixed && !filepath.IsAbs(expanded) && !isWindowsAbsolutePath(expanded) {
+		return "", false
+	}
+	clean := filepath.Clean(expanded)
+	if clean == "." || clean == "/" || clean == "" {
+		return "", false
+	}
+	norm := strings.ReplaceAll(clean, "\\", "/")
+	lowerNorm := strings.ToLower(norm)
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." || ignorePathDeniedSegment[strings.ToLower(seg)] {
+			return "", false
+		}
+	}
+	for _, denied := range []string{"/etc", "/tmp", "/private/tmp", "/users/shared"} {
+		if lowerNorm == denied || strings.HasPrefix(lowerNorm, denied+"/") {
+			return "", false
+		}
+	}
+	sep := string(filepath.Separator)
+	segments := 0
+	for _, seg := range strings.Split(norm, "/") {
+		if seg != "" && seg != "." {
+			segments++
+		}
+	}
+	if homeClean != "" {
+		if clean == homeClean {
+			return "", false
+		}
+		if strings.HasPrefix(clean, homeClean+sep) {
+			below := strings.TrimPrefix(clean, homeClean+sep)
+			belowSegs := 0
+			for _, seg := range strings.Split(below, sep) {
+				if seg != "" && seg != "." {
+					belowSegs++
+				}
+			}
+			if 2 > belowSegs {
+				return "", false
+			}
+			return clean, true
+		}
+	}
+	if 2 > segments {
+		return "", false
+	}
+	return clean, true
 }
 
 // decodeStrictJSONBody decodes an optional JSON request body strictly
@@ -2539,6 +2760,147 @@ func (s *Server) handleAlertInvestigations(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"investigations": invs,
 	})
+}
+
+type iocCheckMode bool
+
+const (
+	cacheOnlyForIOCs iocCheckMode = true
+	liveForIOCs      iocCheckMode = false
+)
+
+func (s *Server) handleThreatIntelStatus(w http.ResponseWriter, r *http.Request) {
+	svc := s.threatIntelService()
+	if svc == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "threat-intel service not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, svc.Status(r.Context()))
+}
+
+// handleAlertIOCs serves both IOC enrichment reads: cacheOnlyForIOCs is
+// the instant, zero-network GET (SQLite ti_cache only, fired on alert
+// selection); liveForIOCs is the CSRF-protected POST (Handler middleware)
+// that runs live provider lookups and populates ti_cache.
+func (s *Server) handleAlertIOCs(mode iocCheckMode) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		svc := s.threatIntelService()
+		if svc == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "threat-intel service not configured")
+			return
+		}
+		alertID := strings.TrimSpace(r.PathValue("id"))
+		if alertID == "" {
+			writeJSONError(w, http.StatusBadRequest, "missing alert id")
+			return
+		}
+		if s.cfg.Store == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "store not configured")
+			return
+		}
+		rec, ok, err := s.cfg.Store.GetAlertByID(r.Context(), alertID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "alert not found")
+			return
+		}
+		events, err := s.cfg.Store.GetSessionTreeEvents(r.Context(), rec.SessionTreeID, rec.SessionKey)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ign := s.liveIgnorePaths(r.Context())
+		if mode == cacheOnlyForIOCs {
+			summary := svc.CheckEvents(r.Context(), events, ign, true)
+			writeJSON(w, http.StatusOK, summary)
+			return
+		}
+		// Live path: 20s deadline, per-alert single-flight, and a global
+		// cap of 2 concurrent live checks (429 when the cap is reached) so slow
+		// providers cannot stack up unbounded goroutines.
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		s.mu.Lock()
+		if s.iocInflight == nil {
+			s.iocInflight = make(map[string]*iocCall)
+		}
+		if call, ok := s.iocInflight[alertID]; ok {
+			s.mu.Unlock()
+			for {
+				if ctx.Err() != nil {
+					writeJSONError(w, http.StatusGatewayTimeout, "live IOC check timed out")
+					return
+				}
+				s.mu.Lock()
+				finished := call.finished
+				summary := call.summary
+				s.mu.Unlock()
+				if finished {
+					writeJSON(w, http.StatusOK, summary)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		s.mu.Unlock()
+		acquired := false
+		for {
+			cur := atomic.LoadInt32(&s.iocLive)
+			if cur >= 2 {
+				break
+			}
+			if atomic.CompareAndSwapInt32(&s.iocLive, cur, cur+1) {
+				acquired = true
+				break
+			}
+		}
+		if !acquired {
+			writeJSONError(w, http.StatusTooManyRequests, "too many live IOC checks in progress")
+			return
+		}
+		call := &iocCall{}
+		s.mu.Lock()
+		if existing, ok := s.iocInflight[alertID]; ok {
+			// Lost the race: another request became leader first.
+			s.mu.Unlock()
+			atomic.AddInt32(&s.iocLive, -1)
+			for {
+				if ctx.Err() != nil {
+					writeJSONError(w, http.StatusGatewayTimeout, "live IOC check timed out")
+					return
+				}
+				s.mu.Lock()
+				finished := existing.finished
+				summary := existing.summary
+				s.mu.Unlock()
+				if finished {
+					writeJSON(w, http.StatusOK, summary)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		s.iocInflight[alertID] = call
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			call.finished = true
+			if s.iocInflight[alertID] == call {
+				delete(s.iocInflight, alertID)
+			}
+			s.mu.Unlock()
+			atomic.AddInt32(&s.iocLive, -1)
+		}()
+		summary := svc.CheckEvents(ctx, events, ign, false)
+		s.mu.Lock()
+		call.summary = summary
+		call.finished = true
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, summary)
+	}
 }
 
 func (s *Server) handleAlertDeepTriage(w http.ResponseWriter, r *http.Request) {

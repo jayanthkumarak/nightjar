@@ -914,7 +914,7 @@ func TestCockpitFeedbackRejectsDotIgnorePath(t *testing.T) {
 		t.Fatalf("expected 400 for ignore_path '.', got %d", resp.StatusCode)
 	}
 
-	vaultPath := filepath.Join(string(filepath.Separator), "vault")
+	vaultPath := filepath.Join(string(filepath.Separator), "vault", "project", "secret")
 	feedbackBody := fmt.Sprintf(`{"disposition":"ignore_path","ignore_path":%q}`, vaultPath)
 	resp, err = http.Post(ts.URL+"/api/alerts/alt_fb_dot/feedback", "application/json", strings.NewReader(feedbackBody))
 	if err != nil {
@@ -2565,5 +2565,244 @@ func TestCockpitSurfaceCacheSiblingInvalidateAndCancelledClient(t *testing.T) {
 	})
 	if h := highlights(); !strings.Contains(h, "Ran destructive shell command") {
 		t.Fatalf("post-emit surface highlights=%q, want destructive (sibling invalidation + no cancelled-poison)", h)
+	}
+}
+
+func TestCockpitReopenAndAutoResolvedOverview(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	srv, err := cockpit.New(cockpit.Config{
+		Store:    st,
+		Budget:   decider.DefaultBudgetPolicy(),
+		RepoRoot: "../..",
+	})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	insert := func(id, session string, auto bool) {
+		rec := store.AlertRecord{
+			AlertID: id, SessionKey: session, Agent: "pi",
+			Severity: "medium", Reason: "guardian benign topic-only alert",
+			ResolutionStatus: store.AlertResolutionOpen,
+			CreatedAt:        now, UpdatedAt: now,
+		}
+		if auto {
+			rec.ResolutionStatus = store.AlertResolutionAutoResolved
+			rec.AutoResolved = true
+			rec.AutoResolveRule = "guardian_benign_topic_only"
+			rec.AutoResolveReason = "Guardian assessed benign topic-only activity"
+			rec.AutoResolveConfidence = 0.9
+		}
+		if err := st.UpsertAlert(context.Background(), rec); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", id, err)
+		}
+	}
+	insert("alt-auto-1", "sess-auto-1", true)
+	insert("alt-auto-2", "sess-auto-2", true)
+	insert("alt-open-1", "sess-open-1", false)
+
+	overview := func() cockpit.OverviewResponse {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/api/overview")
+		if err != nil {
+			t.Fatalf("GET /api/overview: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("overview status = %d, want 200", resp.StatusCode)
+		}
+		var ov cockpit.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		return ov
+	}
+	postFeedback := func(alertID, disposition string) {
+		t.Helper()
+		body := fmt.Sprintf("{\"disposition\":%q}", disposition)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/alerts/"+alertID+"/feedback", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
+		req.Header.Set("X-Nightjar-CSRF", fetchCSRFToken(t, ts.URL))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST feedback %s: %v", disposition, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST feedback %s status = %d, want 200", disposition, resp.StatusCode)
+		}
+	}
+
+	ov := overview()
+	if ov.OpenAlerts != 1 || ov.AutoResolvedAlerts != 2 {
+		t.Fatalf("overview before = open:%d auto:%d, want open:1 auto:2", ov.OpenAlerts, ov.AutoResolvedAlerts)
+	}
+
+	postFeedback("alt-auto-1", "reopen")
+	rec, ok, err := st.GetAlertByID(context.Background(), "alt-auto-1")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID reopened: ok=%v err=%v", ok, err)
+	}
+	if rec.ResolutionStatus != store.AlertResolutionOpen || rec.AutoResolved {
+		t.Fatalf("after reopen: status=%q auto=%v, want open/false", rec.ResolutionStatus, rec.AutoResolved)
+	}
+	ov = overview()
+	if ov.OpenAlerts != 2 || ov.AutoResolvedAlerts != 1 {
+		t.Fatalf("overview after reopen = open:%d auto:%d, want open:2 auto:1", ov.OpenAlerts, ov.AutoResolvedAlerts)
+	}
+
+	postFeedback("alt-auto-2", "confirmed_tp")
+	rec2, ok, err := st.GetAlertByID(context.Background(), "alt-auto-2")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID confirmed: ok=%v err=%v", ok, err)
+	}
+	if rec2.ResolutionStatus != store.AlertResolutionOpen || rec2.AutoResolved {
+		t.Fatalf("after confirmed_tp on auto alert: status=%q auto=%v, want open/false", rec2.ResolutionStatus, rec2.AutoResolved)
+	}
+	ov = overview()
+	if ov.OpenAlerts != 3 || ov.AutoResolvedAlerts != 0 {
+		t.Fatalf("overview after confirmed_tp = open:%d auto:%d, want open:3 auto:0", ov.OpenAlerts, ov.AutoResolvedAlerts)
+	}
+}
+
+// UI-04: broad ignore paths (home, single-segment, one level below
+// $HOME) are rejected with 400; specific deep paths are accepted.
+func TestCockpitFeedbackRejectsBroadIgnorePaths(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID: "alt_broad", SessionKey: "ses_broad", SessionTreeID: "tree_broad",
+		Agent: "pi", Severity: "high", Reason: "test", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{Store: st, HomeDir: "/Users/me"})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(path string) int {
+		body := fmt.Sprintf(`{"disposition":"ignore_path","ignore_path":%q}`, path)
+		resp, err := http.Post(ts.URL+"/api/alerts/alt_broad/feedback", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST ignore_path %q: %v", path, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, bad := range []string{"", ".", "/", "~", "~/", "$HOME", "${HOME}", "~/Documents", "/Users", "/Users/me", "/tmp", "/etc", "Documents", "~/.omp/agent/skills/foo", "Library/LaunchAgents", "../..", "/private/tmp", "~/.claude/settings.json", "~/.numbat/hooks.json", ".claude/settings.json", "/Users/Shared", "~/Library/LaunchAgents/com.example.plist", "~/.ssh/id_rsa", "~/.zshrc", "../project/secret", "~/Documents/../secret"} {
+		if code := post(bad); code != http.StatusBadRequest {
+			t.Errorf("ignore_path %q: got %d, want 400", bad, code)
+		}
+	}
+	for _, good := range []string{"~/Documents/project/foo", "/vault/project/secret", "$HOME/Documents/project/foo", "~/Documents/Research/MyApp/testdata"} {
+		if code := post(good); code != http.StatusOK {
+			t.Errorf("ignore_path %q: got %d, want 200", good, code)
+		}
+	}
+}
+
+// M-4: security-critical ignore paths are rejected even when specific
+// and absolute; a specific non-sensitive absolute path is accepted,
+// including a Windows-style absolute path.
+func TestCockpitFeedbackRejectsSecurityCriticalIgnorePaths(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+		AlertID: "alt_secignore", SessionKey: "ses_secignore", SessionTreeID: "tree_secignore",
+		Agent: "pi", Severity: "high", Reason: "test", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+	srv, err := cockpit.New(cockpit.Config{Store: st, HomeDir: "/Users/me"})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(path string) int {
+		body := fmt.Sprintf(`{"disposition":"ignore_path","ignore_path":%q}`, path)
+		resp, err := http.Post(ts.URL+"/api/alerts/alt_secignore/feedback", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST ignore_path %q: %v", path, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, bad := range []string{
+		"Library/LaunchAgents", "../..", "/private/tmp", "~/.claude/settings.json",
+		"~/.numbat/hooks.json", "/Users/Shared/project/secret", "/tmp/project/secret",
+		"/etc/project/secret", "~/Documents/project/.ssh/config",
+		"/Users/me/Library/LaunchDaemons/com.example.plist", "~/Documents/project/.bashrc",
+		"relative/project/secret", "/Users/me/.nightjar/state/secret",
+	} {
+		if code := post(bad); code != http.StatusBadRequest {
+			t.Errorf("ignore_path %q: got %d, want 400", bad, code)
+		}
+	}
+	for _, good := range []string{"~/Documents/Research/MyApp/testdata", `C:\Users\me\Documents\project\secret`} {
+		if code := post(good); code != http.StatusOK {
+			t.Errorf("ignore_path %q: got %d, want 200", good, code)
+		}
+	}
+}
+
+// UI-01: KPI critical/high counts exclude auto-resolved alerts
+// (resolution_status is the single source of truth).
+func TestCockpitOverviewCriticalExcludesAutoResolved(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	insert := func(id string, status string) {
+		if err := st.UpsertAlert(context.Background(), store.AlertRecord{
+			AlertID: id, SessionKey: "sess-" + id, Agent: "pi",
+			Severity: "critical", Reason: "test", ResolutionStatus: status,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertAlert %s: %v", id, err)
+		}
+	}
+	insert("alt-crit-open", store.AlertResolutionOpen)
+	insert("alt-crit-auto", store.AlertResolutionAutoResolved)
+	srv, err := cockpit.New(cockpit.Config{Store: st})
+	if err != nil {
+		t.Fatalf("cockpit.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET overview: %v", err)
+	}
+	defer resp.Body.Close()
+	var ov cockpit.OverviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.CriticalAlerts != 1 || ov.AutoResolvedAlerts != 1 || ov.OpenAlerts != 1 {
+		t.Fatalf("overview = critical:%d auto:%d open:%d, want 1/1/1", ov.CriticalAlerts, ov.AutoResolvedAlerts, ov.OpenAlerts)
 	}
 }

@@ -343,7 +343,7 @@ func Map(env Envelope, enr Enrichment) (Batch, error) {
 				SessionKey: ev.SessionKey, TS: ev.TS,
 				SignalID: ev.EventID, EventID: ev.EventID,
 				Source: "numbat_rule", Score: 1.0,
-				Category: rec.Category, Severity: rec.Severity,
+				Category: firstNonEmpty(rec.Category, rec.RuleID), Severity: rec.Severity,
 			}}
 		}
 		return out, nil
@@ -377,7 +377,7 @@ func mapEvent(env Envelope, rec record, rt, dedupe string, ts, received time.Tim
 	if rt == "finding" {
 		kind = firstNonEmpty(rec.ObservedEventType, kind)
 		target = firstNonEmpty(rec.ObservedCommand, rec.ObservedFilePath, rec.ObservedURL, target)
-		text = firstNonEmpty(rec.ObservedContentPrev, text, rec.Title)
+		text = firstNonEmpty(rec.ObservedContentPrev, text)
 		mcpSrv = firstNonEmpty(rec.ObservedMCPServer, mcpSrv)
 		mcpTool = firstNonEmpty(rec.ObservedMCPTool, mcpTool)
 		actor = firstNonEmpty(rec.ObservedActor, actor)
@@ -413,6 +413,9 @@ func mapEvent(env Envelope, rec record, rt, dedupe string, ts, received time.Tim
 		Raw:      string(env.Record), DedupeKey: dedupe,
 		Hostname: enr.Hostname, DeviceGroupID: enr.DeviceGroupID,
 		OSUserDisplayName: displayName, PolicyVersion: enr.PolicyVersion,
+	}
+	if rt == "finding" && ev.Text == "" && rec.Title != "" {
+		ev.Text = truncate(rec.Title, MaxToolFieldBytes)
 	}
 	if ev.ReceivedAt.IsZero() {
 		ev.ExpireAt = ts.Add(time.Duration(retention) * 24 * time.Hour)

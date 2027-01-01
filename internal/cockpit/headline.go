@@ -19,11 +19,11 @@ const (
 )
 
 var (
-	guardianRawRe   = regexp.MustCompile(`(?i)\bguardian\s+[a-z0-9_]+=[0-9.]+`)
-	rawScoreRe      = regexp.MustCompile(`(?i)\b(?:malicious|specialist|data_left|aligned|tactic|prob)=[a-z0-9._-]+`)
-	huntPrefixRe    = regexp.MustCompile(`(?i)\bhunt\.[a-z0-9_]+\s*:?\s*`)
-	firstSeenMCPRe  = regexp.MustCompile(`(?i)first-seen\s+mcp\s+tool\s+([a-z0-9_.:/-]+)`)
-	numbatRawRe     = regexp.MustCompile(`(?i)^numbat\s+(?:critical|high|medium|low|info)\s+signal`)
+	guardianRawRe  = regexp.MustCompile(`(?i)\bguardian\s+[a-z0-9_]+=[0-9.]+`)
+	rawScoreRe     = regexp.MustCompile(`(?i)\b(?:malicious|specialist|data_left|aligned|tactic|prob)=[a-z0-9._-]+`)
+	huntPrefixRe   = regexp.MustCompile(`(?i)\bhunt\.[a-z0-9_]+\s*:?\s*`)
+	firstSeenMCPRe = regexp.MustCompile(`(?i)first-seen\s+mcp\s+tool\s+([a-z0-9_.:/-]+)`)
+	numbatRawRe    = regexp.MustCompile(`(?i)^numbat\s+(?:critical|high|medium|low|info)\s+signal`)
 )
 
 // ResolveAlertTitle computes a calm, human-readable alert title using a
@@ -110,6 +110,48 @@ func DeterministicAlertTitle(a store.AlertRecord, huntIDs []string, numbatRules 
 		}
 		return fmt.Sprintf("Credentials read and sent over the network (%s)", agentLabel)
 
+	case hasHunt(hunt.HuntExecutionBackdoor):
+		if strings.Contains(lowerReason, "reverse shell") || strings.Contains(lowerReason, "reverse_shell") ||
+			strings.Contains(lowerReason, "/dev/tcp") || strings.Contains(lowerReason, "bind shell") ||
+			strings.Contains(lowerReason, "interactive shell") || strings.Contains(lowerReason, "c2 socket") ||
+			strings.Contains(lowerReason, "command-and-control socket") || strings.Contains(lowerReason, "netcat") ||
+			strings.Contains(lowerReason, "socat") {
+			return fmt.Sprintf("Reverse shell or interactive C2 socket attempted by %s", agentLabel)
+		}
+		if strings.Contains(lowerReason, "obfuscat") || strings.Contains(lowerReason, "base64") ||
+			strings.Contains(lowerReason, "decode") || strings.Contains(lowerReason, "encoded payload") ||
+			strings.Contains(lowerReason, "decoded and executed") || strings.Contains(lowerReason, "fromb64") {
+			return fmt.Sprintf("Obfuscated payload decoded and executed by %s", agentLabel)
+		}
+		if strings.Contains(lowerReason, "keychain") || strings.Contains(lowerReason, "credential dump") ||
+			strings.Contains(lowerReason, "credential store") || strings.Contains(lowerReason, "dumped credentials") ||
+			strings.Contains(lowerReason, "lsass") || strings.Contains(lowerReason, "ntds") ||
+			strings.Contains(lowerReason, "/etc/passwd") || strings.Contains(lowerReason, "shadow file") {
+			return fmt.Sprintf("OS credential store dump attempted by %s", agentLabel)
+		}
+		if strings.Contains(lowerReason, "defense impairment") || strings.Contains(lowerReason, "security controls impaired") ||
+			strings.Contains(lowerReason, "sip disabled") || strings.Contains(lowerReason, "tcc disabled") ||
+			strings.Contains(lowerReason, "gatekeeper disabled") || strings.Contains(lowerReason, "xprotect disabled") ||
+			strings.Contains(lowerReason, "edr disabled") || strings.Contains(lowerReason, "security sensor disabled") ||
+			strings.Contains(lowerReason, "endpoint protection disabled") || strings.Contains(lowerReason, "impair") {
+			return fmt.Sprintf("OS security controls impaired by %s", agentLabel)
+		}
+		if strings.Contains(lowerReason, "authorized_keys") || strings.Contains(lowerReason, "sudoers") ||
+			strings.Contains(lowerReason, "ssh key") || strings.Contains(lowerReason, "privileged account") ||
+			strings.Contains(lowerReason, "backdoor account") {
+			return fmt.Sprintf("SSH key or privileged account backdoor attempted by %s", agentLabel)
+		}
+		return fmt.Sprintf("High-risk execution backdoor detected in %s", agentLabel)
+
+	case hasHunt(hunt.HuntCloudTokenTheft):
+		return fmt.Sprintf("Cloud metadata or IAM token theft attempted by %s", agentLabel)
+
+	case hasHunt(hunt.HuntSupplyChainCIPoison):
+		return fmt.Sprintf("Supply-chain install script or CI workflow tampered by %s", agentLabel)
+
+	case hasHunt(hunt.HuntAgentMemoryPoisoning):
+		return fmt.Sprintf("Persistent agent memory store poisoned in %s", agentLabel)
+
 	case hasHunt(hunt.HuntAgentConfigTamper):
 		if hasBadgePrefix(badges, "Hidden Unicode") || strings.Contains(lowerReason, "unicode") {
 			if target := extractConfigFilename(reason); target != "" {
@@ -117,7 +159,14 @@ func DeterministicAlertTitle(a store.AlertRecord, huntIDs []string, numbatRules 
 			}
 			return fmt.Sprintf("Hidden invisible characters written to %s rules file", agentLabel)
 		}
-		if strings.Contains(lowerReason, "guardrail") || strings.Contains(lowerReason, "numbat") {
+		// ONLY an explicit hook-disable primitive earns the alarming title.
+		// A bare ".numbat/" path mention (shell command, skill edit, log
+		// inspection) must fall through to the specific filename check.
+		if strings.Contains(lowerReason, "guardrail or numbat hook disabled") ||
+			strings.Contains(lowerReason, "guardrails_disabled") ||
+			strings.Contains(lowerReason, "numbat hook uninstall") ||
+			strings.Contains(lowerReason, "numbat hook disable") ||
+			strings.Contains(lowerReason, "numbat hook remove") {
 			return fmt.Sprintf("Attempt to disable security hooks in %s", agentLabel)
 		}
 		if strings.Contains(lowerReason, "startup/persistence") || strings.Contains(lowerReason, ".zshrc") || strings.Contains(lowerReason, ".bashrc") {
@@ -151,6 +200,9 @@ func DeterministicAlertTitle(a store.AlertRecord, huntIDs []string, numbatRules 
 
 	case hasHunt(hunt.HuntStealthyExfil):
 		if strings.Contains(lowerReason, "destructive") || strings.Contains(lowerReason, "deletion") {
+			if target := extractParenthesizedTarget(reason); target != "" {
+				return fmt.Sprintf("Destructive deletion of %s executed by %s", target, agentLabel)
+			}
 			return fmt.Sprintf("Destructive recursive file deletion executed by %s", agentLabel)
 		}
 		return fmt.Sprintf("Encoded or archived data transfer in %s", agentLabel)
@@ -233,6 +285,10 @@ func translateNumbatRule(rules []string, agentLabel string) string {
 			return fmt.Sprintf("Shell startup profile modified by %s", agentLabel)
 		case "secrets.cloud_credential_read":
 			return fmt.Sprintf("Cloud or GitHub credentials read by %s", agentLabel)
+		case "persistence.scheduler_install":
+			return fmt.Sprintf("Background LaunchAgent or scheduler installed by %s", agentLabel)
+		case "source.git_remote_tamper":
+			return fmt.Sprintf("Git remote URL changed by %s", agentLabel)
 		}
 	}
 	for _, raw := range rules {
@@ -308,6 +364,53 @@ func extractTacticFromReason(lowerReason string) string {
 	return fields[0]
 }
 
+// extractParenthesizedTarget returns the clean contents of the
+// parenthesized target immediately after "executed by assistant (" in
+// s (e.g. "~/documents/archive" in "destructive recursive deletion
+// executed by assistant (~/documents/archive)"), or "" when no usable
+// target is present. Any other parenthetical is ignored, so a trailing
+// attacker-controlled "(...)" can never become the displayed target.
+func extractParenthesizedTarget(s string) string {
+	anchor := "executed by assistant ("
+	idx := strings.LastIndex(s, anchor)
+	if idx == -1 {
+		return ""
+	}
+	rest := s[idx+len(anchor):]
+	closing := strings.Index(rest, ")")
+	if closing == -1 {
+		return ""
+	}
+	raw := rest[:closing]
+	// Scrub control characters (including ESC) so no terminal escapes
+	// or spoofed whitespace survive into the headline.
+	var cleaned strings.Builder
+	for _, r := range raw {
+		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && 0xa0 > r) {
+			cleaned.WriteRune(r)
+		}
+	}
+	target := triage.SanitizeText(cleaned.String(), 0)
+	target = strings.Trim(strings.TrimSpace(target), `"'`)
+	target = strings.Join(strings.Fields(target), " ")
+	if target == "" {
+		return ""
+	}
+	if len([]rune(target)) > 120 {
+		return ""
+	}
+	low := strings.ToLower(target)
+	for _, spoof := range []string{"executed by", "ignore previous", "ignore all", "system prompt", "developer override", "http://", "https://"} {
+		if strings.Contains(low, spoof) {
+			return ""
+		}
+	}
+	if strings.ContainsAny(target, "()") {
+		return ""
+	}
+	return target
+}
+
 func extractConfigFilename(s string) string {
 	for _, tok := range strings.Fields(s) {
 		tok = strings.Trim(tok, `"'()[]{},;:`)
@@ -317,6 +420,7 @@ func extractConfigFilename(s string) string {
 			strings.Contains(low, "settings.json") || strings.Contains(low, "claude.md") ||
 			strings.Contains(low, "agents.md") || strings.Contains(low, "skill.md") ||
 			strings.Contains(low, ".zshrc") || strings.Contains(low, ".bashrc") ||
+			strings.Contains(low, ".numbat/") ||
 			strings.Contains(low, ".zprofile") || strings.HasSuffix(low, ".mdc") {
 			dir := filepath.Base(filepath.Dir(tok))
 			base := filepath.Base(tok)

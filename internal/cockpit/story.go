@@ -33,11 +33,34 @@ type GuardianHealthStatus struct {
 // what triggered it, whether the agent did what the user asked, what the
 // Guardian AI concluded (or why it did not score), and the session context.
 type IncidentStory struct {
-	Summary          string            `json:"summary"`
-	Trigger          TriggerBreakdown  `json:"trigger"`
-	IntentComparison *IntentComparison `json:"intent_comparison,omitempty"`
-	GuardianStory    GuardianNarrative `json:"guardian_story"`
-	SessionContext   SessionContextDTO `json:"session_context"`
+	Summary          string             `json:"summary"`
+	Trigger          TriggerBreakdown   `json:"trigger"`
+	IntentComparison *IntentComparison  `json:"intent_comparison,omitempty"`
+	Explainer        *ReviewerExplainer `json:"explainer,omitempty"`
+	GuardianStory    GuardianNarrative  `json:"guardian_story"`
+	SessionContext   SessionContextDTO  `json:"session_context"`
+}
+
+// ReviewerExplainer is a smooth, prompt-parsed, plain-English explanation
+// of one alert for the human reviewer: what actually happened, why
+// Nightjar flagged it, and how it compares to what was asked.
+type ReviewerExplainer struct {
+	SessionType      string           `json:"session_type"` // "human_prompt" | "subagent_delegation" | "system_suggestion" | "missing_prompt"
+	ParsedGoal       string           `json:"parsed_goal,omitempty"`
+	ActionVerb       string           `json:"action_verb"`
+	PlainExplainer   string           `json:"plain_explainer"`
+	LikelyAssessment string           `json:"likely_assessment"` // "likely_benign_fp" | "needs_verification" | "high_risk_action"
+	AssessmentLabel  string           `json:"assessment_label"`
+	MatchedTargets   []string         `json:"matched_targets,omitempty"`
+	UnmatchedTargets []string         `json:"unmatched_targets,omitempty"`
+	Checks           []ExplainerCheck `json:"checks,omitempty"`
+}
+
+// ExplainerCheck is one deterministic reviewer check with a calm status.
+type ExplainerCheck struct {
+	Label  string `json:"label"`
+	Status string `json:"status"` // "pass" | "warn" | "fail" | "info"
+	Detail string `json:"detail"`
 }
 
 // TriggerBreakdown names the detector that fired and the concrete action.
@@ -105,6 +128,35 @@ type sessionStoryInputs struct {
 	destructiveTarget     string
 	destructiveWhen       time.Time
 	destructiveHighlights []string
+	// Lightweight scrubbed session surface for the reviewer explainer.
+	// Every entry comes only from keep-filtered (non-ignored) events and
+	// is scrubbed before storage, exactly like the fields above.
+	allPrompts        []string
+	writtenPaths      []string
+	triggerKind       string
+	triggerMCPServer  string
+	triggerMCPTool    string
+	hasReadOnlyOnly   bool
+	hasHookDisableCmd bool
+	hasExternalUpload bool
+	hasCredFileRead   bool
+	// Scrubbed per-event trigger candidates so each alert can resolve
+	// its own trigger kind / MCP tool instead of the session-wide one.
+	triggerCandidates []alertTriggerCandidate
+}
+
+// alertTriggerCandidate is one scrubbed, ignore-filtered session event
+// retained (capped) for per-alert trigger resolution.
+type alertTriggerCandidate struct {
+	Kind       string
+	Action     string
+	Target     string
+	MCPServer  string
+	MCPTool    string
+	RuleID     string
+	Severity   string
+	Highlights []string
+	When       time.Time
 }
 
 var (
@@ -190,6 +242,18 @@ func buildSessionStoryInputs(evs []normalize.AgentEvent, ign []string) sessionSt
 	if len(prompts) > 0 {
 		out.userAskedFull = capRunes(strings.Join(prompts, "\n\n"), 4000)
 		out.userAskedShort = shortPromptPreview(out.userAskedFull)
+		// Explainer prompt corpus: every distinct scrubbed prompt until
+		// an 8,000-rune budget fills, so late-turn prompts in long
+		// sessions are still searched for target matches.
+		totalRunes := 0
+		for _, p := range prompts {
+			r := len([]rune(p))
+			if totalRunes+r > 8000 && len(out.allPrompts) > 0 {
+				break
+			}
+			out.allPrompts = append(out.allPrompts, p)
+			totalRunes += r
+		}
 	}
 
 	// Workspace: first non-empty project path among kept events.
@@ -255,6 +319,32 @@ func buildSessionStoryInputs(evs []normalize.AgentEvent, ign []string) sessionSt
 		out.destructiveWhen = tmp.triggerWhen
 		out.destructiveHighlights = tmp.triggerHighlights
 	}
+	for i := range kept {
+		if len(out.triggerCandidates) >= 512 {
+			break
+		}
+		ev := &kept[i]
+		if isUserPromptEvent(*ev) {
+			continue
+		}
+		var tmp sessionStoryInputs
+		applyTriggerEvent(scrubber, ev, &tmp)
+		if tmp.triggerKind == "" && tmp.triggerAction == "" && tmp.triggerTarget == "" {
+			continue
+		}
+		out.triggerCandidates = append(out.triggerCandidates, alertTriggerCandidate{
+			Kind:       tmp.triggerKind,
+			Action:     tmp.triggerAction,
+			Target:     tmp.triggerTarget,
+			MCPServer:  tmp.triggerMCPServer,
+			MCPTool:    tmp.triggerMCPTool,
+			RuleID:     strings.TrimSpace(ev.NumbatRuleID),
+			Severity:   strings.TrimSpace(ev.Severity),
+			Highlights: tmp.triggerHighlights,
+			When:       tmp.triggerWhen,
+		})
+	}
+	enrichSessionStorySurface(scrubber, kept, &out)
 	return out
 }
 
@@ -506,6 +596,17 @@ func storyCategories(ev normalize.AgentEvent) map[string]bool {
 	return cats
 }
 func applyTriggerEvent(scrubber *redact.Scrubber, ev *normalize.AgentEvent, out *sessionStoryInputs) {
+	out.triggerKind = ev.Kind
+	if strings.TrimSpace(ev.MCPTool) != "" || ev.Kind == "mcp.call" {
+		if clean, _ := scrubber.Text(ev.MCPServer); strings.TrimSpace(clean) != "" {
+			clean = triage.SanitizeText(clean, 0)
+			out.triggerMCPServer = capRunesWord(collapseWhitespace(clean), 120, false)
+		}
+		if clean, _ := scrubber.Text(ev.MCPTool); strings.TrimSpace(clean) != "" {
+			clean = triage.SanitizeText(clean, 0)
+			out.triggerMCPTool = capRunesWord(collapseWhitespace(clean), 200, false)
+		}
+	}
 	action := ev.ToolInput
 	if strings.TrimSpace(action) == "" {
 		action = ev.Text
@@ -795,6 +896,14 @@ func huntStoryLabel(id string) string {
 		return "MCP tool instructions hijacked the agent"
 	case "hunt.prompt_injection_chain":
 		return "Prompt injection tried to redirect the agent"
+	case "hunt.execution_backdoor":
+		return "High-risk execution backdoor (reverse shell, obfuscated payload, or credential dump)"
+	case "hunt.cloud_token_theft":
+		return "Cloud metadata or IAM token theft attempted"
+	case "hunt.supply_chain_ci_poison":
+		return "Supply-chain install script or CI workflow tampered"
+	case "hunt.agent_memory_poisoning":
+		return "Persistent agent memory store poisoned"
 	}
 	return humanizeStoryID(id)
 }
@@ -920,6 +1029,23 @@ func storyTrigger(ea EnrichedAlert, surf sessionSurfaceSummary, scrubber *redact
 	highlights = append(highlights, surf.triggerHighlights...)
 	action := surf.triggerAction
 	target := surf.triggerTarget
+	// Per-alert trigger: when a stored session event matches this
+	// alert's hunts/rules, its action/target (not the session-wide
+	// trigger) is the concrete evidence for this alert.
+	if cand, ok := matchAlertTriggerCandidate(ea, action, target, surf); ok && !storyIsDestructiveDeletion(ea) {
+		if cand.Action != "" {
+			action = cand.Action
+		}
+		if cand.Target != "" {
+			target = cand.Target
+		}
+		if !cand.When.IsZero() {
+			when = cand.When.UTC().Format(time.RFC3339)
+		}
+		if len(cand.Highlights) > 0 {
+			highlights = append([]string(nil), cand.Highlights...)
+		}
+	}
 	if storyIsDestructiveDeletion(ea) && surf.destructiveAction != "" {
 		action = surf.destructiveAction
 		target = surf.destructiveTarget
@@ -1335,9 +1461,11 @@ func buildIncidentStory(ea EnrichedAlert, surf sessionSurfaceSummary) *IncidentS
 		short = shortPromptPreview(full)
 	}
 
+	explainer := buildReviewerExplainer(ea, trigger, surf, scrubber)
+
 	var intent *IntentComparison
 	if full != "" || strings.TrimSpace(ea.TrustedIntent) != "" {
-		agentDid := cleanStoryText(scrubber, ea.Title)
+		agentDid := explainerAgentDid(ea, trigger, alertEffectiveSurface(ea, trigger, surf), explainer, scrubber)
 		if agentDid == "" {
 			agentDid = trigger.Label
 		}
@@ -1373,6 +1501,7 @@ func buildIncidentStory(ea EnrichedAlert, surf sessionSurfaceSummary) *IncidentS
 	story := &IncidentStory{
 		Trigger:          trigger,
 		IntentComparison: intent,
+		Explainer:        explainer,
 		GuardianStory:    guardian,
 		SessionContext: SessionContextDTO{
 			Agent:        agent,

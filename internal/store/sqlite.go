@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -105,6 +106,20 @@ CREATE TABLE IF NOT EXISTS decider_cache (
 	created_at     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ti_cache (
+	provider     TEXT NOT NULL,
+	ioc_type     TEXT NOT NULL,
+	ioc_value    TEXT NOT NULL,
+	verdict      TEXT NOT NULL,
+	score        REAL NOT NULL DEFAULT 0,
+	provider_ref TEXT NOT NULL DEFAULT '',
+	detail_json  TEXT NOT NULL DEFAULT '',
+	fetched_at   TEXT NOT NULL DEFAULT '',
+	expires_at   TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (provider, ioc_type, ioc_value)
+);
+CREATE INDEX IF NOT EXISTS idx_ti_cache_expires ON ti_cache(expires_at);
+
 CREATE TABLE IF NOT EXISTS alerts (
 	alert_id            TEXT PRIMARY KEY,
 	session_key         TEXT NOT NULL UNIQUE,
@@ -120,6 +135,11 @@ CREATE TABLE IF NOT EXISTS alerts (
 	triage_l3_json      TEXT NOT NULL DEFAULT '',
 	triage_disagreement INTEGER NOT NULL DEFAULT 0,
 	disagreement_reason TEXT,
+	resolution_status   TEXT NOT NULL DEFAULT 'open',
+	auto_resolved       INTEGER NOT NULL DEFAULT 0,
+	auto_resolve_rule   TEXT NOT NULL DEFAULT '',
+	auto_resolve_reason TEXT NOT NULL DEFAULT '',
+	auto_resolve_confidence REAL NOT NULL DEFAULT 0,
 	created_at          TEXT NOT NULL,
 	updated_at          TEXT NOT NULL
 );
@@ -256,7 +276,7 @@ CREATE INDEX IF NOT EXISTS idx_investigations_epoch ON investigations(created_ep
 CREATE INDEX IF NOT EXISTS idx_sessions_unscored ON sessions(unscored_reason) WHERE unscored_reason != '';
 `
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 4
 
 // schemaV2Indexes are created for existing databases when the stored
 // user_version predates currentSchemaVersion (and, via sqliteSchema, for
@@ -316,30 +336,90 @@ func isMemoryPath(path string) bool {
 // receives the pragmas via _pragma query params so they apply per-connection
 // without a connector hook. Path handling uses url.URL escaping so spaces
 // and other special characters survive.
-func readerDSN(path string) string {
-	if strings.HasPrefix(path, "file:") {
-		u, err := url.Parse(path)
-		if err != nil {
-			return path
-		}
-		q := u.Query()
-		for _, p := range []string{"query_only(1)", "busy_timeout(5000)", "cache_size(-32000)", "temp_store(MEMORY)", "mmap_size(268435456)"} {
-			q.Add("_pragma", p)
-		}
-		u.RawQuery = q.Encode()
-		return u.String()
-	}
-	abs := path
-	if a, err := filepath.Abs(path); err == nil {
-		abs = a
-	}
-	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+func addReaderPragmas(u *url.URL) {
 	q := u.Query()
 	for _, p := range []string{"query_only(1)", "busy_timeout(5000)", "cache_size(-32000)", "temp_store(MEMORY)", "mmap_size(268435456)"} {
 		q.Add("_pragma", p)
 	}
 	u.RawQuery = q.Encode()
-	return u.String()
+}
+
+// readerDSN builds the DSN for the read-only pool. It returns ok=false
+// for a malformed file: URI so OpenSQLite falls back to the writer pool
+// (rdb = db) instead of opening a corrupt multi-connection reader pool.
+func readerDSN(path string) (string, bool) {
+	if len(path) >= 5 && strings.EqualFold(path[:5], "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", false
+		}
+		if u.Host != "" {
+			// Preserve the host verbatim (file://host/share/db);
+			// canonicalFileURI must never corrupt it to file:////host.
+			addReaderPragmas(u)
+			return u.String(), true
+		}
+		if u.Opaque != "" {
+			// url.Parse does not validate percent escapes in the
+			// opaque part (file:%zz parses cleanly), so validate here.
+			decoded, err := url.PathUnescape(u.Opaque)
+			if err != nil {
+				return "", false
+			}
+			// Relative file:rel.db form: resolve to an absolute
+			// canonical file:///... URI.
+			abs, err := filepath.Abs(decoded)
+			if err != nil {
+				return "", false
+			}
+			slash := filepath.ToSlash(abs)
+			if !strings.HasPrefix(slash, "/") {
+				slash = "/" + slash
+			}
+			nu := &url.URL{Scheme: "file", Path: slash}
+			// Preserve the caller's original query params (vfs=,
+			// cache=, _pragma=, ...) onto the canonical URI.
+			origQuery := u.Query()
+			nu.RawQuery = origQuery.Encode()
+			addReaderPragmas(nu)
+			return canonicalFileURI(nu.String()), true
+		}
+		addReaderPragmas(u)
+		return canonicalFileURI(u.String()), true
+	}
+	if strings.HasPrefix(path, `\\`) {
+		// UNC path \\server\share\db: refuse WAL multi-connection
+		// reader pool on SMB/UNC network shares where WAL is unsafe.
+		// Falls back to the single writer connection (rdb = db).
+		return "", false
+	}
+	abs := path
+	if a, err := filepath.Abs(path); err == nil {
+		abs = a
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := &url.URL{Scheme: "file", Path: slash}
+	addReaderPragmas(u)
+	return canonicalFileURI(u.String()), true
+}
+
+// canonicalFileURI rewrites a "file:/..." URI to the canonical RFC 8089
+// "file:///...". On Windows, url.URL with Path "/C:/Users/..." may render
+// as "file:/C:/..." which modernc.org/sqlite fails to open (falling back
+// to the writer pool); "file:///C:/Users/..." is the SQLite URI form that
+// parses to zFile="C:/Users/...". On Unix it yields "file:///tmp/..." too.
+func canonicalFileURI(s string) string {
+	// file:///... and file://host/... are already canonical.
+	if strings.HasPrefix(s, "file://") {
+		return s
+	}
+	if strings.HasPrefix(s, "file:/") {
+		return "file://" + strings.TrimPrefix(s, "file:")
+	}
+	return s
 }
 
 // sqlPlaceholders returns a comma-separated list of n "?" placeholders
@@ -501,6 +581,18 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite alerts migrate: %w", err)
 		}
+		for _, stmt := range []string{
+			"ALTER TABLE alerts ADD COLUMN resolution_status TEXT NOT NULL DEFAULT 'open'",
+			"ALTER TABLE alerts ADD COLUMN auto_resolved INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE alerts ADD COLUMN auto_resolve_rule TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE alerts ADD COLUMN auto_resolve_reason TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE alerts ADD COLUMN auto_resolve_confidence REAL NOT NULL DEFAULT 0",
+		} {
+			if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				_ = db.Close()
+				return nil, fmt.Errorf("sqlite alerts v3 migrate: %w", err)
+			}
+		}
 		if _, err := db.Exec("ALTER TABLE events ADD COLUMN ts_epoch INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite events migrate: %w", err)
@@ -514,7 +606,17 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 				return nil, fmt.Errorf("sqlite events index migrate: %w", err)
 			}
 		}
-		if _, err := db.Exec("PRAGMA user_version = 2;"); err != nil {
+		if currentSchemaVersion > userVersion {
+			if _, err := db.Exec("CREATE TABLE IF NOT EXISTS ti_cache (provider TEXT NOT NULL, ioc_type TEXT NOT NULL, ioc_value TEXT NOT NULL, verdict TEXT NOT NULL, score REAL NOT NULL DEFAULT 0, provider_ref TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (provider, ioc_type, ioc_value))"); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("sqlite ti_cache migrate: %w", err)
+			}
+			if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_ti_cache_expires ON ti_cache(expires_at)"); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("sqlite ti_cache index migrate: %w", err)
+			}
+		}
+		if _, err := db.Exec("PRAGMA user_version = " + strconv.Itoa(currentSchemaVersion) + ";"); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite schema version: %w", err)
 		}
@@ -525,13 +627,15 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 	}
 	st := &SQLiteStore{db: db, rdb: db}
 	if !isMemoryPath(path) {
-		if rdb, err := sql.Open("sqlite", readerDSN(path)); err == nil {
-			rdb.SetMaxOpenConns(4)
-			rdb.SetMaxIdleConns(4)
-			if err := rdb.Ping(); err != nil {
-				_ = rdb.Close()
-			} else {
-				st.rdb = rdb
+		if dsn, ok := readerDSN(path); ok {
+			if rdb, err := sql.Open("sqlite", dsn); err == nil {
+				rdb.SetMaxOpenConns(4)
+				rdb.SetMaxIdleConns(4)
+				if err := rdb.Ping(); err != nil {
+					_ = rdb.Close()
+				} else {
+					st.rdb = rdb
+				}
 			}
 		}
 	}
@@ -1365,6 +1469,65 @@ func (s *SQLiteStore) PutDeciderCache(ctx context.Context, e DeciderCacheEntry) 
 	return err
 }
 
+func (s *SQLiteStore) GetTICache(ctx context.Context, provider, iocType, iocValue string, now time.Time) (*TICacheEntry, bool, error) {
+	var e TICacheEntry
+	var fetched, expires string
+	err := s.rdb.QueryRowContext(ctx, `
+		SELECT provider, ioc_type, ioc_value, verdict, score, provider_ref, detail_json, fetched_at, expires_at
+		FROM ti_cache WHERE provider = ? AND ioc_type = ? AND ioc_value = ?`, provider, iocType, iocValue).
+		Scan(&e.Provider, &e.IOCType, &e.IOCValue, &e.Verdict, &e.Score, &e.ProviderRef, &e.DetailJSON, &fetched, &expires)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	e.FetchedAt = parseTS(fetched)
+	e.ExpiresAt = parseTS(expires)
+	if !now.IsZero() && !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
+		return nil, false, nil
+	}
+	return &e, true, nil
+}
+
+func (s *SQLiteStore) PutTICache(ctx context.Context, entry TICacheEntry) error {
+	if entry.FetchedAt.IsZero() {
+		entry.FetchedAt = time.Now().UTC()
+	}
+	if entry.ExpiresAt.IsZero() {
+		ttl := 24 * time.Hour
+		if entry.Verdict == "error" || entry.Verdict == "unknown" {
+			ttl = 1 * time.Minute
+		}
+		entry.ExpiresAt = entry.FetchedAt.Add(ttl)
+	}
+	nowStr := fmtTS(entry.FetchedAt)
+	// Opportunistically purge expired rows so ti_cache (whose keys are
+	// attacker-influenced) never grows unboundedly.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM ti_cache WHERE expires_at \u003c ?", nowStr); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT OR REPLACE INTO ti_cache (provider, ioc_type, ioc_value, verdict, score, provider_ref, detail_json, fetched_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)", entry.Provider, entry.IOCType, entry.IOCValue, entry.Verdict, entry.Score, entry.ProviderRef, entry.DetailJSON, fmtTS(entry.FetchedAt), fmtTS(entry.ExpiresAt)); err != nil {
+		return err
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ti_cache").Scan(&count); err != nil {
+		return err
+	}
+	if count > 10000 {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM ti_cache WHERE rowid IN (SELECT rowid FROM ti_cache ORDER BY fetched_at ASC LIMIT ?)", count-10000); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) TICacheStats(ctx context.Context, now time.Time) (int, int, error) {
+	var active, malicious int
+	err := s.rdb.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN verdict = 'malicious' THEN 1 ELSE 0 END), 0) FROM ti_cache WHERE expires_at > ?", fmtTS(now)).Scan(&active, &malicious)
+	return active, malicious, err
+}
+
 func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 	now := time.Now().UTC()
 	if a.CreatedAt.IsZero() {
@@ -1377,12 +1540,29 @@ func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 	if a.TriageDisagreement {
 		disagree = 1
 	}
+	if a.ResolutionStatus == "" {
+		a.ResolutionStatus = AlertResolutionOpen
+	}
+	autoResolved := 0
+	if a.AutoResolved {
+		autoResolved = 1
+	}
+	// Human-locked rows (human_reopened, human_confirmed_tp, or a human
+	// "resolved" disposition) keep their resolution fields across benign
+	// re-evaluations: an intermediate non-auto upsert must not wipe the
+	// marker and let the next upsert auto-resolve. The lock breaks when
+	// the verdict is confirmed_malicious, the floor is high/critical,
+	// severity escalates, or the hunt set changes (new hunt fired). A
+	// benign re-eval (excluded.auto_resolved = 1) against a
+	// human_reopened/human_confirmed_tp open row therefore still keeps
+	// 'open' plus the human marker.
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO alerts (
 			alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 			reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-			triage_disagreement, disagreement_reason, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			triage_disagreement, disagreement_reason, resolution_status, auto_resolved,
+			auto_resolve_rule, auto_resolve_reason, auto_resolve_confidence, created_at, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_key) DO UPDATE SET
 			alert_id            = COALESCE(NULLIF(excluded.alert_id, ''), alerts.alert_id),
 			session_tree_id     = COALESCE(NULLIF(excluded.session_tree_id, ''), alerts.session_tree_id),
@@ -1397,25 +1577,67 @@ func (s *SQLiteStore) UpsertAlert(ctx context.Context, a AlertRecord) error {
 			triage_l3_json      = CASE WHEN excluded.triage_l3_json != '' THEN excluded.triage_l3_json ELSE alerts.triage_l3_json END,
 			triage_disagreement = CASE WHEN excluded.triage_l2_json != '' OR excluded.triage_l3_json != '' THEN excluded.triage_disagreement ELSE alerts.triage_disagreement END,
 			disagreement_reason = CASE WHEN excluded.triage_l2_json != '' OR excluded.triage_l3_json != '' THEN (CASE WHEN excluded.triage_disagreement = 0 THEN '' ELSE excluded.disagreement_reason END) ELSE alerts.disagreement_reason END,
+			resolution_status   = CASE WHEN excluded.verdict != 'confirmed_malicious' AND LOWER(excluded.severity_floor) NOT IN ('high', 'critical') AND NOT (CASE excluded.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END > CASE alerts.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AND COALESCE(excluded.hunt_ids_json, '') = COALESCE(alerts.hunt_ids_json, '') AND (alerts.auto_resolve_rule IN ('human_reopened', 'human_confirmed_tp') OR alerts.resolution_status = 'resolved') THEN alerts.resolution_status ELSE excluded.resolution_status END,
+			auto_resolved       = CASE WHEN excluded.verdict != 'confirmed_malicious' AND LOWER(excluded.severity_floor) NOT IN ('high', 'critical') AND NOT (CASE excluded.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END > CASE alerts.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AND COALESCE(excluded.hunt_ids_json, '') = COALESCE(alerts.hunt_ids_json, '') AND (alerts.auto_resolve_rule IN ('human_reopened', 'human_confirmed_tp') OR alerts.resolution_status = 'resolved') THEN alerts.auto_resolved ELSE excluded.auto_resolved END,
+			auto_resolve_rule   = CASE WHEN excluded.verdict != 'confirmed_malicious' AND LOWER(excluded.severity_floor) NOT IN ('high', 'critical') AND NOT (CASE excluded.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END > CASE alerts.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AND COALESCE(excluded.hunt_ids_json, '') = COALESCE(alerts.hunt_ids_json, '') AND (alerts.auto_resolve_rule IN ('human_reopened', 'human_confirmed_tp') OR alerts.resolution_status = 'resolved') THEN alerts.auto_resolve_rule ELSE excluded.auto_resolve_rule END,
+			auto_resolve_reason = CASE WHEN excluded.verdict != 'confirmed_malicious' AND LOWER(excluded.severity_floor) NOT IN ('high', 'critical') AND NOT (CASE excluded.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END > CASE alerts.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AND COALESCE(excluded.hunt_ids_json, '') = COALESCE(alerts.hunt_ids_json, '') AND (alerts.auto_resolve_rule IN ('human_reopened', 'human_confirmed_tp') OR alerts.resolution_status = 'resolved') THEN alerts.auto_resolve_reason ELSE excluded.auto_resolve_reason END,
+			auto_resolve_confidence = CASE WHEN excluded.verdict != 'confirmed_malicious' AND LOWER(excluded.severity_floor) NOT IN ('high', 'critical') AND NOT (CASE excluded.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END > CASE alerts.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AND COALESCE(excluded.hunt_ids_json, '') = COALESCE(alerts.hunt_ids_json, '') AND (alerts.auto_resolve_rule IN ('human_reopened', 'human_confirmed_tp') OR alerts.resolution_status = 'resolved') THEN alerts.auto_resolve_confidence ELSE excluded.auto_resolve_confidence END,
 			updated_at          = excluded.updated_at`,
 		a.AlertID, a.SessionKey, a.SessionTreeID, a.Agent, a.Verdict, a.Severity, a.SeverityFloor,
 		a.Reason, a.HuntIDsJSON, a.DeciderJSON, a.TriageL2JSON, a.TriageL3JSON,
-		disagree, a.DisagreementReason, fmtTS(a.CreatedAt), fmtTS(a.UpdatedAt))
+		disagree, a.DisagreementReason, a.ResolutionStatus, autoResolved,
+		a.AutoResolveRule, a.AutoResolveReason, a.AutoResolveConfidence, fmtTS(a.CreatedAt), fmtTS(a.UpdatedAt))
+	return err
+}
+
+// UpdateAlertResolution sets the lifecycle resolution fields for one alert.
+// Status must be one of open, auto_resolved, or resolved. Reopening with
+// an empty rule always records "human_reopened" (including reopening a
+// manually resolved alert) so a later re-evaluation cannot silently
+// re-auto-resolve it. auto_resolved is 1 iff status is auto_resolved.
+func (s *SQLiteStore) UpdateAlertResolution(ctx context.Context, alertID, status, rule, reason string, confidence float64) error {
+	switch status {
+	case AlertResolutionOpen, AlertResolutionAutoResolved, AlertResolutionResolved:
+	default:
+		return fmt.Errorf("invalid alert resolution status %q", status)
+	}
+	if status == AlertResolutionOpen && rule == "" {
+		rule = "human_reopened"
+	}
+	autoResolved := 0
+	if status == AlertResolutionAutoResolved {
+		autoResolved = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE alerts SET
+			resolution_status = ?,
+			auto_resolved = ?,
+			auto_resolve_rule = ?,
+			auto_resolve_reason = ?,
+			auto_resolve_confidence = ?,
+			updated_at = ?
+		WHERE alert_id = ?`,
+		status, autoResolved, rule, reason, confidence, fmtTS(time.Now().UTC()), alertID)
 	return err
 }
 
 func scanAlert(sc scanner) (AlertRecord, error) {
 	var a AlertRecord
-	var disagree int
+	var disagree, autoResolved int
 	var created, updated string
 	if err := sc.Scan(
 		&a.AlertID, &a.SessionKey, &a.SessionTreeID, &a.Agent, &a.Verdict, &a.Severity, &a.SeverityFloor,
 		&a.Reason, &a.HuntIDsJSON, &a.DeciderJSON, &a.TriageL2JSON, &a.TriageL3JSON,
-		&disagree, &a.DisagreementReason, &created, &updated,
+		&disagree, &a.DisagreementReason, &a.ResolutionStatus, &autoResolved,
+		&a.AutoResolveRule, &a.AutoResolveReason, &a.AutoResolveConfidence, &created, &updated,
 	); err != nil {
 		return AlertRecord{}, err
 	}
 	a.TriageDisagreement = disagree != 0
+	a.AutoResolved = autoResolved != 0
+	if a.ResolutionStatus == "" {
+		a.ResolutionStatus = AlertResolutionOpen
+	}
 	a.CreatedAt = parseTS(created)
 	a.UpdatedAt = parseTS(updated)
 	return a, nil
@@ -1428,7 +1650,9 @@ func (s *SQLiteStore) ListAlerts(ctx context.Context, limit int) ([]AlertRecord,
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), COALESCE(resolution_status, 'open'),
+		       COALESCE(auto_resolved, 0), COALESCE(auto_resolve_rule, ''), COALESCE(auto_resolve_reason, ''),
+		       COALESCE(auto_resolve_confidence, 0), created_at, updated_at
 		FROM alerts ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -1449,7 +1673,9 @@ func (s *SQLiteStore) GetAlertBySession(ctx context.Context, sessionKey string) 
 	row := s.rdb.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), COALESCE(resolution_status, 'open'),
+		       COALESCE(auto_resolved, 0), COALESCE(auto_resolve_rule, ''), COALESCE(auto_resolve_reason, ''),
+		       COALESCE(auto_resolve_confidence, 0), created_at, updated_at
 		FROM alerts WHERE session_key = ?`, sessionKey)
 	a, err := scanAlert(row)
 	if err == sql.ErrNoRows {
@@ -1465,7 +1691,9 @@ func (s *SQLiteStore) GetAlertByID(ctx context.Context, alertID string) (AlertRe
 	row := s.rdb.QueryRowContext(ctx, `
 		SELECT alert_id, session_key, session_tree_id, agent, verdict, severity, severity_floor,
 		       reason, hunt_ids_json, decider_json, triage_l2_json, triage_l3_json,
-		       triage_disagreement, COALESCE(disagreement_reason, ''), created_at, updated_at
+		       triage_disagreement, COALESCE(disagreement_reason, ''), COALESCE(resolution_status, 'open'),
+		       COALESCE(auto_resolved, 0), COALESCE(auto_resolve_rule, ''), COALESCE(auto_resolve_reason, ''),
+		       COALESCE(auto_resolve_confidence, 0), created_at, updated_at
 		FROM alerts WHERE alert_id = ?`, alertID)
 	a, err := scanAlert(row)
 	if err == sql.ErrNoRows {
@@ -1855,7 +2083,9 @@ func (s *SQLiteStore) BackfillCandidates(ctx context.Context, limit int) ([]Aler
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT a.alert_id, a.session_key, a.session_tree_id, a.agent, a.verdict, a.severity, a.severity_floor,
 		       a.reason, a.hunt_ids_json, a.decider_json, a.triage_l2_json, a.triage_l3_json,
-		       a.triage_disagreement, COALESCE(a.disagreement_reason, ''), a.created_at, a.updated_at
+		       a.triage_disagreement, COALESCE(a.disagreement_reason, ''), COALESCE(a.resolution_status, 'open'),
+		       COALESCE(a.auto_resolved, 0), COALESCE(a.auto_resolve_rule, ''), COALESCE(a.auto_resolve_reason, ''),
+		       COALESCE(a.auto_resolve_confidence, 0), a.created_at, a.updated_at
 		FROM alerts a
 		JOIN sessions s ON s.session_key = a.session_key
 		WHERE s.unscored_reason IN ('budget_exceeded', 'decider_error')

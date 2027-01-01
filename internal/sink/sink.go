@@ -70,6 +70,9 @@ type MacOSNotifySink struct {
 }
 
 func (s *MacOSNotifySink) Emit(ctx context.Context, alert store.AlertRecord) error {
+	if alert.AutoResolved || alert.ResolutionStatus == store.AlertResolutionAutoResolved {
+		return nil
+	}
 	if !s.Enabled || runtime.GOOS != "darwin" {
 		return nil
 	}
