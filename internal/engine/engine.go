@@ -2903,18 +2903,32 @@ func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRe
 		if strings.Contains(t, "$") {
 			return "", false
 		}
+		isRootedSlash := strings.HasPrefix(t, "/") || strings.HasPrefix(t, `\`)
 		if !filepath.IsAbs(t) {
-			relClean := filepath.Clean(t)
-			if relClean == ".." || strings.HasPrefix(relClean, ".."+string(filepath.Separator)) {
-				return "", false
+			if isRootedSlash {
+				// On Windows, filepath.IsAbs("/etc/passwd") is false because
+				// there is no drive letter. Never rebase rooted POSIX or
+				// backslash-rooted paths under baseDir: allow only verified
+				// temp paths (still subject to surface/hook checks below).
+				if !hunt.IsTempOnlyPath(t) {
+					return "", false
+				}
+				t = filepath.Clean(t)
+			} else {
+				relClean := filepath.Clean(t)
+				if relClean == ".." || strings.HasPrefix(relClean, ".."+string(filepath.Separator)) {
+					return "", false
+				}
+				t = filepath.Join(baseDir, t)
+				t = filepath.Clean(t)
 			}
-			t = filepath.Join(baseDir, t)
+		} else {
+			t = filepath.Clean(t)
 		}
-		t = filepath.Clean(t)
 		resolvedT := t
 		if r, err := filepath.EvalSymlinks(t); err == nil {
 			resolvedT = filepath.Clean(r)
-		} else {
+		} else if !isRootedSlash || filepath.IsAbs(t) {
 			dir := filepath.Dir(t)
 			remainder := filepath.Base(t)
 			for {
