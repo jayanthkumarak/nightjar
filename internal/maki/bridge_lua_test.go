@@ -1,0 +1,103 @@
+package maki
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBridgeLuaSourceMarkers(t *testing.T) {
+	src := BridgeLuaSource
+
+	firstLine := strings.SplitN(src, "\n", 2)[0]
+	if firstLine != "-- Managed by Nightjar (maki support)" {
+		t.Errorf("first line = %q, want managed-by marker", firstLine)
+	}
+	if !strings.Contains(src, "__NIGHTJAR_SPOOL_PATH__") {
+		t.Error("BridgeLuaSource must contain the __NIGHTJAR_SPOOL_PATH__ placeholder")
+	}
+	if !strings.Contains(src, `local SPOOL = "__NIGHTJAR_SPOOL_PATH__"`) {
+		t.Error("spool placeholder must sit inside a Lua double-quoted string literal")
+	}
+	for _, want := range []string{
+		`maki.api.set_slot("tool.*.input"`,
+		`maki.api.set_slot("tool.*.output"`,
+		`maki.api.set_slot("agent.user_message"`,
+		`maki.api.create_autocmd("SessionEnd"`,
+		"maki.fs.append",
+		"maki.json.encode",
+		"source_agent",
+		`"maki"`,
+		`"lua_bridge"`,
+		"prompt_index",
+		"ts_unix",
+		"ctx.receipt",
+		`"<context-update>"`,
+		`rec.event_id = ""`,
+		`"prompt.user"`,
+		`"command.exec"`,
+		`"command.result"`,
+		`"tool.result"`,
+		`"network.indicator"`,
+		`"file.read"`,
+		`"file.write"`,
+		`"tool.call"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("BridgeLuaSource missing %q", want)
+		}
+	}
+}
+
+func TestBridgeLuaSlotsReturnPrevOutsidePcall(t *testing.T) {
+	src := BridgeLuaSource
+
+	if strings.Contains(src, "return nil") {
+		t.Error("BridgeLuaSource must never contain a blocking 'return nil'")
+	}
+
+	autoIdx := strings.Index(src, "maki.api.create_autocmd")
+	if autoIdx < 0 {
+		t.Fatal("BridgeLuaSource missing SessionEnd autocmd")
+	}
+	slotRegion := src[:autoIdx]
+	parts := strings.Split(slotRegion, "maki.api.set_slot(")
+	if len(parts) != 4 {
+		t.Fatalf("expected 3 set_slot calls, found %d", len(parts)-1)
+	}
+
+	wants := []string{
+		"return prev(input, ctx)",
+		"return prev(out, ctx)",
+		"return prev(msg, ctx)",
+	}
+	for i, part := range parts[1:] {
+		want := wants[i]
+		trimmed := strings.TrimSpace(part)
+		if !strings.HasSuffix(trimmed, "end)") {
+			t.Errorf("slot %d does not end with the set_slot close: tail %q", i, trimmed[max(0, len(trimmed)-40):])
+			continue
+		}
+		// The pcall that wraps capture must close before the prev return,
+		// i.e. the prev call sits outside (after) the pcall.
+		if !strings.Contains(part, "\n  end)\n  "+want) {
+			t.Errorf("slot %d: %q is not immediately after the pcall close (outside pcall)", i, want)
+			continue
+		}
+		if n := strings.Count(part, "return prev("); n != 1 {
+			t.Errorf("slot %d: expected exactly one return prev(, found %d", i, n)
+		}
+		pcallIdx := strings.Index(part, "pcall(function()")
+		prevIdx := strings.Index(part, "\n  "+want)
+		if pcallIdx < 0 || prevIdx < 0 || pcallIdx > prevIdx {
+			t.Errorf("slot %d: pcall must start before the prev return", i)
+		}
+		// No return before the pcall close may bypass prev: every return
+		// other than the final prev return must occur inside the pcall
+		// closure, i.e. before the pcall's closing "end)" line.
+		closeIdx := strings.Index(part, "\n  end)\n  "+want)
+		rest := part[:closeIdx]
+		if strings.Contains(rest, "return prev(") {
+			t.Errorf("slot %d: return prev( found inside the pcall capture", i)
+		}
+	}
+}

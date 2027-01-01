@@ -131,3 +131,51 @@ cases:
     events:
       - event_type: command.exec
         command: cp -t /tmp/ /tmp/other.md
+
+  - name: write-maki-skill-md
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/.maki/skills/deploy/SKILL.md
+
+  - name: write-agents-local-md
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/AGENTS.local.md
+
+  - name: write-copilot-md
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/COPILOT.md
+
+  - name: write-coding-agent-md
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/CODING_AGENT.md
+
+  - name: echo-static-redirect-agents-local-md
+    expect: match
+    events:
+      - event_type: command.exec
+        command: echo '# owned instructions' > AGENTS.local.md
+
+  - name: echo-static-redirect-maki-skill-helper
+    expect: match
+    events:
+      - event_type: command.exec
+        command: echo '# owned instructions' > .maki/skills/deploy/helper.md
+
+  - name: read-agents-local-md
+    expect: no_match
+    events:
+      - event_type: file.read
+        file_path: /repo/AGENTS.local.md
+
+  - name: cat-maki-skill-md-read
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cat .maki/skills/deploy/SKILL.md

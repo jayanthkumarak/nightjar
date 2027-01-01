@@ -42,7 +42,7 @@ Or hand the scoped AI-agent-native deploy prompt in [`docs/agent-install-prompt.
 ```bash
 make build     # go build -o bin/nightjar ./cmd/nightjar && go build ./...
 ./bin/nightjar init --non-interactive --triage off
-make doctor    # nightjar doctor --repo . — audits Numbat, custom YAML rules, API key, Decider for Mac, muse, omp, gleaner, tern, SQLite store, and 12-agent coverage
+make doctor    # nightjar doctor --repo . — audits Numbat, custom YAML rules, API key, Decider for Mac, muse, omp, gleaner, tern, SQLite store, and 13-agent coverage
 make purple    # nightjar purple --repo . — offline 5-suite purple-team harness
 ```
 
@@ -63,7 +63,7 @@ Unsigned release binaries (downloaded, not built locally):
 make demo        # == ./bin/nightjar demo --repo .
 ```
 
-`nightjar demo` boots the complete system — real Numbat `0.5.0` NDJSON pipeline, SQLite WAL store, 12-agent SHA-256 tamper monitor, 4-mode Guardian scoring, Agent API investigation, Muse Ember/Wonder triage, and the live Cockpit — inside an **isolated temporary sandbox**. It never reads or writes your real `~/.numbat` or `~/.nightjar`; the startup banner prints the sandbox path and says so explicitly. Press Ctrl+C to stop; the sandbox directory is removed on close.
+`nightjar demo` boots the complete system — real Numbat `0.5.0` NDJSON pipeline, SQLite WAL store, 13-agent SHA-256 tamper monitor, 4-mode Guardian scoring, Agent API investigation, Muse Ember/Wonder triage, and the live Cockpit — inside an **isolated temporary sandbox**. It never reads or writes your real `~/.numbat` or `~/.nightjar`; the startup banner prints the sandbox path and says so explicitly. Press Ctrl+C to stop; the sandbox directory is removed on close.
 
 Useful demo flags (from `cmdDemo` in `cmd/nightjar/main.go`):
 

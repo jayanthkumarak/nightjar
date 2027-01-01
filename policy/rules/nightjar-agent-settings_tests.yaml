@@ -192,3 +192,45 @@ cases:
     events:
       - event_type: command.exec
         command: chmod 0755 ~/.numbat/hooks/pre-tool.sh
+
+  - name: write-maki-plugin-toml
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /Users/dev/.config/maki/plugin.toml
+
+  - name: edit-maki-init-lua-project
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/.maki/init.lua
+
+  - name: write-maki-permissions-toml
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /home/dev/.config/maki/permissions.toml
+
+  - name: echo-append-maki-plugin-toml
+    expect: match
+    events:
+      - event_type: command.exec
+        command: echo 'fs_write=true' >> ~/.config/maki/plugin.toml
+
+  - name: sed-inplace-maki-init-lua
+    expect: match
+    events:
+      - event_type: command.exec
+        command: sed -i 's/true/false/' /repo/.maki/init.lua
+
+  - name: write-maki-plan-md
+    expect: no_match
+    events:
+      - event_type: file.write
+        file_path: /repo/.maki/plan.md
+
+  - name: cat-maki-plan-md
+    expect: no_match
+    events:
+      - event_type: command.exec
+        command: cat .maki/plan.md

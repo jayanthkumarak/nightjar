@@ -125,6 +125,16 @@ var builtInProfiles = []Profile{
 		MCPPatterns:   []string{"opencode.json"},
 	},
 	{
+		ID:            "maki",
+		DisplayName:   "Maki",
+		Category:      "coding_cli",
+		Aliases:       []string{"maki-cli", "maki_lua"},
+		HomeConfigs:   []string{".config/maki/init.lua", ".config/maki/plugin.toml", ".config/maki/permissions.toml", ".config/maki/mcp.toml", ".config/maki/providers.toml", ".config/maki/AGENTS.md"},
+		ProjectFiles:  []string{".maki/init.lua", ".maki/permissions.toml", ".maki/plugin.toml", ".maki/mcp.toml", "AGENTS.md"},
+		RulesPatterns: []string{"AGENTS.md", "AGENTS.local.md", ".maki/skills/"},
+		MCPPatterns:   []string{".maki/mcp.toml", ".config/maki/mcp.toml"},
+	},
+	{
 		ID:            "cline-roo",
 		DisplayName:   "Cline / Roo Code",
 		Category:      "ide_agent",
@@ -254,9 +264,9 @@ func DiscoverInstalled(homeDir, projectDir string) ([]DiscoveredAgent, []string)
 }
 
 var (
-	agentRulesRe = regexp.MustCompile(`(?i)(?:^|[/\\])(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md)$|(?i)(?:\.cursor/rules/|\.windsurf/rules/|\.amazonq/rules/|\.github/instructions/|\.claude/commands/)`)
-	mcpConfigRe  = regexp.MustCompile(`(?i)(?:^|[/\\])(?:\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)$|(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.amazonq/mcp\.json|\.roo/mcp\.json)`)
-	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|\.numbat/|\.nightjar(?:/|$))`)
+	agentRulesRe = regexp.MustCompile(`(?i)(?:^|[/\\])(?:CLAUDE\.md|AGENTS\.md|AGENTS\.local\.md|COPILOT\.md|CODING_AGENT\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md)$|(?i)(?:\.cursor/rules/|\.windsurf/rules/|\.amazonq/rules/|\.github/instructions/|\.claude/commands/|\.maki/skills/)`)
+	mcpConfigRe  = regexp.MustCompile(`(?i)(?:^|[/\\])(?:\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)$|(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.amazonq/mcp\.json|\.roo/mcp\.json|maki/mcp\.toml)`)
+	agentCfgRe   = regexp.MustCompile(`(?i)(?:\.claude/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|\.vscode/settings\.json|\.omp/(?:settings\.json|config\.toml)|\.pi/agent/settings\.json|\.muse/(?:settings|config)\.json|\.hermes/config\.(?:ya?ml|json)|\.openclaw/config\.json|\.gemini/settings\.json|maki/(?:init\.lua|plugin\.toml|permissions\.toml|providers\.toml|lua/)|\.numbat/|\.nightjar(?:/|$))`)
 	osPersistRe  = regexp.MustCompile(`(?i)(?:systemd/user/|LaunchAgents/|LaunchDaemons/|\.git/hooks/|/etc/cron|crontab|\.zshrc\b|\.bashrc\b|\.bash_profile\b|\.profile\b|\.zprofile\b|\.ssh/authorized_keys)`)
 	supplyRe     = regexp.MustCompile(`(?i)(?:^|[/\\])(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|requirements(?:[-_a-z0-9]*)?\.txt|setup\.py|Cargo\.toml|Cargo\.lock|go\.mod|Gemfile|Makefile|Dockerfile|Brewfile)$|(?i)(?:postinstall|preinstall|install\.sh)`)
 	credPathRe   = regexp.MustCompile(`(?i)(?:^|[/@\\~.\s])(?:\.aws/credentials|\.aws/config|\.config/gh/hosts\.ya?ml|\.ssh/id_[a-z0-9]+|\.env(?:\.[a-z0-9_-]+)?\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.kube/config|keychain|login data|cookies\.sqlite|secrets?/[^\s"']+|secrets?\.(?:json|yaml|yml|env|txt)|application_default_credentials\.json|auth\.json|credentials?\.(?:json|yaml|yml)|(?:api[_-]?)?tokens?\.(?:txt|json|yaml|yml|env)|\.gnupg/|/etc/shadow)`)
@@ -321,7 +331,7 @@ func ClassifyPath(rawPath string) SurfaceClass {
 	if isMCPBasename(base) {
 		return SurfaceMCPConfig
 	}
-	if strings.Contains(lower, "/mcp.json") && containsAny(lower, mcpDirNeedles) {
+	if (strings.Contains(lower, "/mcp.json") || strings.Contains(lower, "maki/mcp.toml")) && containsAny(lower, mcpDirNeedles) {
 		return SurfaceMCPConfig
 	}
 	// 2. Agent rules: anchored basename, or a known rules directory.
@@ -329,7 +339,7 @@ func ClassifyPath(rawPath string) SurfaceClass {
 		return SurfaceAgentRules
 	}
 	if (strings.Contains(lower, "/rules/") || strings.Contains(lower, "/instructions/") ||
-		strings.Contains(lower, "/commands/")) && containsAny(lower, rulesDirNeedles) {
+		strings.Contains(lower, "/commands/") || strings.Contains(lower, "/skills/")) && containsAny(lower, rulesDirNeedles) {
 		return SurfaceAgentRules
 	}
 	// 3. Agent settings: pure literal substrings (exact Contains checks).
@@ -497,9 +507,9 @@ func isMCPBasename(base string) bool {
 
 func isRulesBasename(base string) bool {
 	switch base {
-	case "claude.md", "agents.md", "gemini.md", "skill.md", "conventions.md",
+	case "claude.md", "agents.md", "agents.local.md", "gemini.md", "skill.md", "conventions.md",
 		".cursorrules", ".windsurfrules", ".clinerules", ".roorules",
-		".roomodes", "copilot-instructions.md", "global_rules.md":
+		".roomodes", "copilot-instructions.md", "copilot.md", "coding_agent.md", "global_rules.md":
 		return true
 	}
 	return false
@@ -522,6 +532,7 @@ var (
 	agentDirNeedles = []string{
 		".claude/", ".codex/", ".cursor/", ".windsurf/",
 		".omp/", ".pi/", ".muse/", ".hermes/",
+		".maki/", ".config/maki/",
 	}
 	// agentMemoryDirNeedles are literal memory-store directory substrings
 	// (already ASCII-lowercase) shared by the supported agent families.
@@ -535,7 +546,8 @@ var (
 	agentDBDirNeedles = []string{
 		".claude/", ".codex/", ".cursor/", ".windsurf/", ".codeium/",
 		".omp/", ".pi/", ".muse/", ".hermes/", ".gemini/",
-		".openclaw/", ".cline/", ".roo/", ".amazonq/",
+		".openclaw/", ".cline/", ".roo/", ".amazonq/", ".maki/",
+		".config/maki/",
 	}
 )
 
@@ -549,6 +561,10 @@ func isAgentMemoryPath(lower, base string) bool {
 		lower = strings.ReplaceAll(lower, "\\", "/")
 	}
 	if containsAny(lower, agentMemoryDirNeedles) {
+		return true
+	}
+	// MAKI project memories live under maki/projects/NAME/memories/NAME.md; both segments are required so session files under maki/projects/ never match.
+	if strings.Contains(lower, "maki/projects/") && (strings.Contains(lower, "/memories/") || strings.HasSuffix(lower, "/memories")) {
 		return true
 	}
 	if idx := strings.Index(lower, ".claude/projects/"); idx >= 0 {
@@ -590,15 +606,17 @@ var (
 	mcpDirNeedles = []string{
 		".cursor/mcp.json", ".vscode/mcp.json",
 		".amazonq/mcp.json", ".roo/mcp.json",
+		"maki/mcp.toml",
 	}
 	rulesDirNeedles = []string{
 		".cursor/rules/", ".windsurf/rules/", ".amazonq/rules/",
-		".github/instructions/", ".claude/commands/",
+		".github/instructions/", ".claude/commands/", ".maki/skills/",
 	}
 	agentSettingsPrefixes = []string{
 		".claude/settings", ".codex/", ".vscode/settings", ".omp/",
 		".pi/agent/settings", ".muse/", ".hermes/config.",
 		".openclaw/config", ".gemini/settings", ".numbat/", ".nightjar",
+		"maki/",
 	}
 	agentSettingsNeedles = []string{
 		".claude/settings.json", ".claude/settings.local.json",
@@ -608,6 +626,8 @@ var (
 		".hermes/config.yml", ".hermes/config.json", ".openclaw/config.json",
 		".gemini/settings.json", ".numbat/", ".nightjar/config.yaml",
 		".nightjar/nightjar.db", ".nightjar/", ".nightjar",
+		"maki/init.lua", "maki/plugin.toml", "maki/permissions.toml",
+		"maki/providers.toml", "maki/lua/",
 	}
 	osPersistLiteralNeedles = []string{
 		"systemd/user/", "launchagents/", "launchdaemons/", ".git/hooks/",

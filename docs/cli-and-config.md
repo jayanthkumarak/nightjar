@@ -1,6 +1,6 @@
 # Nightjar CLI & Configuration Reference
 
-Complete reference for the `nightjar` single static Go binary: all 17
+Complete reference for the `nightjar` single static Go binary: all 20
 subcommands, every flag and default, every environment variable, local
 storage/process controls, the verified auto-updater, the embedded Cockpit
 HTTP/SSE API, and the Makefile targets.
@@ -12,7 +12,7 @@ HTTP/SSE API, and the Makefile targets.
 
 Related docs: [Getting Started](getting-started.md) ·
 [Architecture](architecture.md) · [Security & Testing](security-and-testing.md) ·
-[Cockpit design spec](cockpit-design-spec.md)
+[Cockpit design spec](cockpit-design-spec.md) · [Maki support](maki-support.md)
 
 ## Defaults shared by many subcommands
 
@@ -74,7 +74,7 @@ nightjar demo --triage-backend perplexity-agent --live-api
 nightjar up [flags]
 ```
 
-Launches the complete LIVE system: passive Numbat tail, 12-agent SHA-256
+Launches the complete LIVE system: passive Numbat tail, 13-agent SHA-256
 tamper watch, Guardian scoring, Muse triage, and the live Cockpit.
 Implementation prepends `--cockpit --open` to the watch flag set and calls
 `cmdWatch`, so **every `watch` flag below applies unchanged** (explicit
@@ -132,7 +132,7 @@ Keychain service `nightjar.perplexity.api_key`); optional local Decider for
 Mac at `http://127.0.0.1:8080/v1/decisions` (health-probed at
 `http://127.0.0.1:8080/health`, 300ms timeout); `muse`, `omp`, `gleaner`,
 and `tern` binaries; the updater mode; the local SQLite store size; and
-AI-agent coverage (`len(discovered)/len(BuiltInProfiles())`, 12 built-in
+AI-agent coverage (`len(discovered)/len(BuiltInProfiles())`, 13 built-in
 profiles) with auto-watched config files.
 
 ```bash
@@ -243,13 +243,15 @@ nightjar watch [flags]
 | `--l2-model` | `muse-ember-1.1` | L2 triage model ID |
 | `--l3-model` | `muse-wonder-1.0` | L3 escalation model ID |
 | `--ignore-paths` | `$NIGHTJAR_IGNORE_PATHS` | Comma-separated directories never sent to external APIs |
-| `--watch-configs` | *(empty)* | Comma-separated hook/MCP config files to SHA-256 tamper-monitor; empty = auto-discover across all 12 agent families |
+| `--watch-configs` | *(empty)* | Comma-separated hook/MCP config files to SHA-256 tamper-monitor; empty = auto-discover across all 13 agent families |
 | `--notify` | `true` | Show macOS desktop notifications (`osascript` argv) on alerts |
 | `--poll-ms` | `1000` | File poll interval in milliseconds |
 | `--max-calls-hour` | `240` | Guardian API max calls per hour (budget policy) |
 | `--max-calls-day` | `2500` | Guardian API max calls per day |
 | `--max-usd-day` | `2.0` | Guardian API max estimated USD spend per day |
-| `--validate-schema` | `false` | Validate every line against the vendored Numbat `0.5.0` schema |
+| `--validate-schema` | `false` | Validate every line against the vendored Numbat `0.5.0` schema (MAKI events are ingested natively and bypass this check — see [Maki support](maki-support.md)) |
+| `--maki` | `true` | Poll MAKI's native session logs and Lua-bridge spool via `internal/maki.Source`, fanned in with the Numbat source (`hunt.NewMultiSource`); `--maki=false` disables MAKI polling |
+| `--maki-spool` | `~/.nightjar/maki-events.ndjson` | Lua bridge spool path polled for live MAKI events |
 | `--cockpit` | `false` | Also serve the embedded loopback Cockpit UI + SSE API |
 | `--cockpit-addr` | `127.0.0.1:7744` | Loopback address for the embedded Cockpit server |
 | `--open` | `false` | Automatically open the Cockpit URL in the default browser |
@@ -415,7 +417,7 @@ live Guardian rubric; results and costs are not directly comparable. Gleaner may
 fetch its pinned tokenizer on first use. Its state and full repository clones
 persist under the task root. Review custom committed tasks as executable code.
 
-### `nightjar agents` — list 12 agent families
+### `nightjar agents` — list 13 agent families
 
 ```text
 nightjar agents [--project DIR] [--json]
@@ -426,13 +428,62 @@ nightjar agents [--project DIR] [--json]
 | `--project` | `.` | Project directory to scan for agent rules/MCP configs |
 | `--json` | `false` | Emit `{supported_profiles, discovered, watch_paths}` JSON |
 
-Built-in profiles (12): `claude-code`, `codex`, `cursor`, `windsurf`,
+Built-in profiles (13): `claude-code`, `codex`, `cursor`, `windsurf`,
 `github-copilot`, `omp`, `muse-code`, `opencode`, `cline-roo`, `amazon-q`,
-`aider`, `autonomous-mcp` (see [Architecture](architecture.md)).
+`aider`, `autonomous-mcp`, `maki` (display name `Maki`; ingested by
+Nightjar's native MAKI adapter because upstream Numbat 0.3.0 does not
+support MAKI — see [Maki support](maki-support.md)).
 
 ```bash
 nightjar agents
 nightjar agents --project . --json
+```
+
+### `nightjar maki` — native MAKI adapter (install / status / uninstall / scan)
+
+Upstream Numbat 0.3.0 does not support MAKI (absent from
+`numbat agents --all`, `numbat hook`, and the schema `0.5.0`
+`source_agent` enum), so Nightjar v1.3.1 ingests MAKI natively:
+events land in Nightjar's SQLite store as `agent = "maki"`
+(`Capture = maki_session` / `maki_lua_bridge`) without writing to
+`~/.numbat/records.ndjson` or touching Numbat's closed enum, so
+`--validate-schema` never drops them. Full guide:
+[Maki support](maki-support.md).
+
+```text
+nightjar maki install   [--home DIR] [--json]
+nightjar maki status    [--home DIR] [--json]
+nightjar maki uninstall [--home DIR] [--json]
+nightjar maki scan      [--home DIR] [--db PATH] [--root DIR]...
+```
+
+| Subcommand | What it does |
+| --- | --- |
+| `install` | Write `~/.config/maki/lua/nightjar.lua` (`0600`), merge required `[permissions]` into `~/.config/maki/plugin.toml` (preserving existing keys/sections/comments), and add a marked idempotent `pcall(require, "@self/lua/nightjar")` block to `~/.config/maki/init.lua`. The bridge is monitor-only and fail-open (capture inside `pcall`, always `return prev(value, ctx)` outside it) and appends NDJSON via `maki.fs.append` to `~/.nightjar/maki-events.ndjson` (`0600`). Activate with `/reload` in MAKI or a new session. |
+| `status` | Report bridge files, init block, `plugin.toml` permissions, spool existence/size, and session roots/file count. |
+| `uninstall` | Remove only Nightjar's marked `init.lua` block and `nightjar.lua`; preserves user `init.lua`/`plugin.toml` content and spool history. |
+| `scan` | One-shot-import historical MAKI sessions (and the spool, if present) into SQLite (`--db`); repeat `--root` for extra session roots, `--home` resolves defaults under another home. |
+
+Live ingestion needs none of this: `nightjar watch` / `nightjar up`
+poll MAKI's at-rest JSONL session logs by default
+(`--maki=true`; roots `~/.local/state/maki/sessions` and
+`~/.local/share/maki/sessions` plus XDG equivalents, skipping
+`archive/`, `data/`, and `locks/`), fanned in with the Numbat source
+via `hunt.NewMultiSource`. Disable with `--maki=false`; override the
+spool with `--maki-spool PATH`. Deterministic event IDs dedupe the
+Lua bridge and the session tailer to exactly one stored row per
+action. MAKI tamper monitoring covers `~/.config/maki/init.lua`,
+`plugin.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`,
+`lua/nightjar.lua`, project `.maki/` configs, `.maki/mcp.toml`,
+agent-rules files, `.maki/skills/`, and MAKI `memories/` stores
+(`.maki/plan.md` is deliberately excluded from settings-tamper
+matching).
+
+```bash
+nightjar maki install
+nightjar maki status --json
+nightjar maki scan
+nightjar watch --maki=false
 ```
 
 ### `nightjar status` — coverage, spend, tamper health
@@ -665,7 +716,7 @@ last; all other rows are the functional API:
 | `POST /api/investigate` | `handleInvestigate` | Ad-hoc Agent API investigation (`investigateRequest` body) |
 | `GET /api/sessions` | `handleSessions` | Session list with surface summaries |
 | `GET /api/sessions/{key}` | `handleSessionDetail` | Redacted session timeline detail |
-| `GET /api/agents` | `handleAgents` | Supported 12 agent families + discovered configs |
+| `GET /api/agents` | `handleAgents` | Supported 13 agent families + discovered configs |
 | `GET /api/modes` | `handleModes` | Guardian 4 operational modes + configuration state |
 | `POST /api/gate/test` | `handleGateTest` | Mode 1 gate test (live Guardian when configured, else `offlineDeterministicGate`) |
 | `GET /api/purple` | `handlePurpleGet` | Cached purple-team scorecard |

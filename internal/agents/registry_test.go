@@ -10,7 +10,7 @@ import (
 func TestBuiltInProfilesBroadCoverage(t *testing.T) {
 	profiles := BuiltInProfiles()
 	if len(profiles) < 12 {
-		t.Fatalf("expected at least 12 built-in agent profiles, got %d", len(profiles))
+		t.Fatalf("expected 13 built-in agent profiles, got %d", len(profiles))
 	}
 
 	cases := map[string]string{
@@ -21,12 +21,30 @@ func TestBuiltInProfilesBroadCoverage(t *testing.T) {
 		"copilot":    "github-copilot",
 		"roo-code":   "cline-roo",
 		"hermes":     "autonomous-mcp",
+		"maki":       "maki",
+		"maki-cli":   "maki",
+		"maki_lua":   "maki",
 		"custom-bot": "custom-bot",
 	}
 	for raw, want := range cases {
 		if got := NormalizeAgentName(raw); got != want {
 			t.Errorf("NormalizeAgentName(%q) = %q, want %q", raw, got, want)
 		}
+	}
+	if len(profiles) != 13 {
+		t.Fatalf("expected 13 built-in agent profiles, got %d", len(profiles))
+	}
+	foundMaki := false
+	for _, p := range profiles {
+		if p.ID == "maki" {
+			foundMaki = true
+			if p.DisplayName != "Maki" {
+				t.Errorf("maki profile DisplayName = %q, want %q", p.DisplayName, "Maki")
+			}
+		}
+	}
+	if !foundMaki {
+		t.Errorf("expected built-in maki profile")
 	}
 }
 
@@ -88,6 +106,11 @@ func TestClassifyPathAgentMemory(t *testing.T) {
 		{"/repo/.claude/projects/foo/MEMORY.md", SurfaceAgentMemory},
 		{`C:\Users\u\.claude\projects\foo\memory\notes.md`, SurfaceAgentMemory},
 		{"/home/u/.CLAUDE/projects/foo/Memory/Notes.md", SurfaceAgentMemory},
+		{"/home/u/.local/state/maki/projects/abc123/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.local/share/maki/projects/abc/memories/deploy.md", SurfaceAgentMemory},
+		{"/home/u/.maki/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.config/maki/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.local/state/maki/projects/abc/sessions/xyz.jsonl", SurfaceNone},
 	}
 	for _, tc := range tests {
 		if got := ClassifyPath(tc.path); got != tc.want {
@@ -304,5 +327,162 @@ func TestCountHiddenUnicodeFastPaths(t *testing.T) {
 		if got := CountHiddenUnicode(tc.in); got != tc.want {
 			t.Errorf("CountHiddenUnicode(%q) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestClassifyPathMaki(t *testing.T) {
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"/repo/.maki/mcp.toml", SurfaceMCPConfig},
+		{"/home/u/.config/maki/mcp.toml", SurfaceMCPConfig},
+		{"~/.config/maki/mcp.toml", SurfaceMCPConfig},
+		{"/tmp/random/mcp.toml", SurfaceNone},
+		{"/home/u/.config/maki/init.lua", SurfaceAgentSettings},
+		{"/repo/.maki/init.lua", SurfaceAgentSettings},
+		{"/home/u/.config/maki/plugin.toml", SurfaceAgentSettings},
+		{"/repo/.maki/plugin.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/permissions.toml", SurfaceAgentSettings},
+		{"/repo/.maki/permissions.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/providers.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/lua/nightjar.lua", SurfaceAgentSettings},
+		{"/tmp/random/plugin.toml", SurfaceNone},
+		{"/repo/docs/maki_notes.md", SurfaceNone},
+		{"/repo/AGENTS.local.md", SurfaceAgentRules},
+		{"/repo/COPILOT.md", SurfaceAgentRules},
+		{"/repo/CODING_AGENT.md", SurfaceAgentRules},
+		{"/repo/.maki/skills/deploy/tpl.md", SurfaceAgentRules},
+		{"/repo/.maki/skills/deploy/SKILL.md", SurfaceAgentRules},
+		{"/repo/docs/skills/tpl.md", SurfaceNone},
+		{"/home/u/.local/state/maki/projects/abc123/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.local/state/maki/projects/abc/sessions/xyz.jsonl", SurfaceNone},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyPathMakiFastFallbackEquivalence(t *testing.T) {
+	tests := []struct {
+		path string
+		want SurfaceClass
+	}{
+		{"/repo/.maki/mcp.toml", SurfaceMCPConfig},
+		{"/home/u/.config/maki/mcp.toml", SurfaceMCPConfig},
+		{"~/.config/maki/mcp.toml", SurfaceMCPConfig},
+		{".maki/mcp.toml", SurfaceMCPConfig},
+		{".config/maki/mcp.toml", SurfaceMCPConfig},
+		{"/repo/maki/mcp.toml", SurfaceMCPConfig},
+		{"/HOME/U/.CONFIG/MAKI/MCP.TOML", SurfaceMCPConfig},
+		{`C:\Users\u\.config\maki\mcp.toml`, SurfaceMCPConfig},
+		{"/x/.maki/mcp.toml/CLAUDE.md", SurfaceMCPConfig},
+		{"/tmp/random/mcp.toml", SurfaceNone},
+		{"/repo/mcp.toml", SurfaceNone},
+		{"/home/u/.config/maki/init.lua", SurfaceAgentSettings},
+		{"/repo/.maki/init.lua", SurfaceAgentSettings},
+		{".maki/init.lua", SurfaceAgentSettings},
+		{".config/maki/init.lua", SurfaceAgentSettings},
+		{"/home/u/.config/maki/plugin.toml", SurfaceAgentSettings},
+		{"/repo/.maki/plugin.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/permissions.toml", SurfaceAgentSettings},
+		{"/repo/.maki/permissions.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/providers.toml", SurfaceAgentSettings},
+		{"/repo/.maki/providers.toml", SurfaceAgentSettings},
+		{"/home/u/.config/maki/lua/nightjar.lua", SurfaceAgentSettings},
+		{"/repo/.maki/lua/nightjar.lua", SurfaceAgentSettings},
+		{"/home/u/.config/maki/lua/helper.lua", SurfaceAgentSettings},
+		{"/HOME/U/.CONFIG/MAKI/INIT.LUA", SurfaceAgentSettings},
+		{`C:\Users\u\.config\maki\plugin.toml`, SurfaceAgentSettings},
+		{"/tmp/random/plugin.toml", SurfaceNone},
+		{"/repo/plugin.toml", SurfaceNone},
+		{"/repo/init.lua", SurfaceNone},
+		{"/repo/.maki/other.lua", SurfaceNone},
+		{"/home/u/.config/maki/unknown.toml", SurfaceNone},
+		{"/repo/docs/maki_notes.md", SurfaceNone},
+		{"/repo/AGENTS.local.md", SurfaceAgentRules},
+		{"/repo/COPILOT.md", SurfaceAgentRules},
+		{"/repo/CODING_AGENT.md", SurfaceAgentRules},
+		{"/repo/coding_agent.md", SurfaceAgentRules},
+		{"/repo/.maki/skills/deploy/tpl.md", SurfaceAgentRules},
+		{"/repo/.maki/skills/deploy/SKILL.md", SurfaceAgentRules},
+		{"/home/u/.config/maki/AGENTS.md", SurfaceAgentRules},
+		{"/repo/docs/skills/tpl.md", SurfaceNone},
+		{"/repo/.maki/skillsX/tpl.md", SurfaceNone},
+		{"/repo/AGENTS.local.md.bak", SurfaceNone},
+		{"/repo/XCOPILOT.md", SurfaceNone},
+		{"/home/u/.local/state/maki/projects/abc123/memories/notes.md", SurfaceAgentMemory},
+		{"/home/u/.local/share/maki/projects/abc/memories/deploy.md", SurfaceAgentMemory},
+		{"/home/u/.local/state/maki/projects/abc/memories/", SurfaceAgentMemory},
+		{"/home/u/.maki/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.config/maki/MEMORY.md", SurfaceAgentMemory},
+		{"/home/u/.local/state/maki/projects/abc/sessions/xyz.jsonl", SurfaceNone},
+		{"/repo/maki/projects/docs/memories.md", SurfaceNone},
+		{"/repo/docs/memory.md", SurfaceNone},
+		{"/repo/CLAUDE.md", SurfaceAgentRules},
+		{"/home/u/.cursor/mcp.json", SurfaceMCPConfig},
+		{"/home/u/.claude/settings.json", SurfaceAgentSettings},
+		{"/home/u/.zshrc", SurfaceOSPersistence},
+		{"/repo/package.json", SurfaceSupplyChain},
+		{"/home/u/.aws/credentials", SurfaceCredential},
+		{"/home/u/.codex/memories/notes.md", SurfaceAgentMemory},
+	}
+	for _, tc := range tests {
+		if got := ClassifyPath(tc.path); got != tc.want {
+			t.Errorf("ClassifyPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+		// A leading segment holding U+212A KELVIN SIGN or U+017F LATIN
+		// SMALL LETTER LONG S forces the case-insensitive regex
+		// fallback branch. Both runes fold to plain ASCII letters in a
+		// segment that cannot create or remove any surface below, so
+		// the fallback result must equal the fast-path result exactly.
+		for _, fold := range []string{"\u212A", "\u017F"} {
+			folded := "/" + fold + "/" + strings.TrimPrefix(tc.path, "/")
+			if got := ClassifyPath(folded); got != tc.want {
+				t.Errorf("ClassifyPath fold-fallback (%q) = %q, want %q", folded, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestDiscoverInstalledMaki(t *testing.T) {
+	home := t.TempDir()
+	for _, rel := range []string{".config/maki/init.lua", ".config/maki/mcp.toml"} {
+		full := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	found, paths := DiscoverInstalled(home, "")
+	var makiPaths []string
+	for _, d := range found {
+		if d.Profile.ID == "maki" {
+			makiPaths = d.ExistingPaths
+		}
+	}
+	if len(makiPaths) != 2 {
+		t.Fatalf("expected maki profile with 2 existing paths, got %v (found=%v)", makiPaths, found)
+	}
+	wantInit := filepath.Join(home, ".config/maki/init.lua")
+	wantMCP := filepath.Join(home, ".config/maki/mcp.toml")
+	if makiPaths[0] != wantInit || makiPaths[1] != wantMCP {
+		t.Errorf("maki ExistingPaths = %v, want [%s %s]", makiPaths, wantInit, wantMCP)
+	}
+	seenInit, seenMCP := false, false
+	for _, p := range paths {
+		if p == wantInit {
+			seenInit = true
+		}
+		if p == wantMCP {
+			seenMCP = true
+		}
+	}
+	if !seenInit || !seenMCP {
+		t.Errorf("watch paths %v missing maki init or mcp path", paths)
 	}
 }

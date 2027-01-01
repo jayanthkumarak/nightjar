@@ -51,10 +51,13 @@ var (
 	egressCmdLowerRe         = regexp.MustCompile(`\b(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|dig|nslookup|socat)\b|(?:python3?\s+-c|node\s+-e).*(?:urllib|requests|http\.client|fetch\(|https?://)|python3?\s+[\s\S]*?(?:urllib|requests|socket|https?://)|\bruby\s+-e\b|\bperl\s+-e\b|\bphp\s+-r\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	explicitEgressCmdLowerRe = regexp.MustCompile(`\baws\s+s3\s+(?:cp|sync|mv)\b|\bgcloud\s+storage\s+cp\b|\bgit\s+push\b|\bssh\s+\S+@`)
 	shellWriteRe             = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\binstall\b|sed\s+-i|\bcat\b\s*>)`)
-	mcpConfigTokenRe         = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json)`)
-	agentRulesTokenRe        = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/)`)
-	agentSettingsTokenRe     = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|\.nightjar(?:/|\b)|hooks\.json)`)
-	hiddenRuneReplacer       = strings.NewReplacer(
+	mcpConfigTokenRe         = regexp.MustCompile(`(?i)(?:\.cursor/mcp\.json|\.vscode/mcp\.json|\.?mcp\.json|mcp[_-]config\.json|mcp[_-]settings\.json|mcp[_-]servers\.json|claude_desktop_config\.json|opencode\.json|\.maki/mcp\.toml|\.config/maki/mcp\.toml)`)
+	agentRulesTokenRe        = regexp.MustCompile(`(?i)(?:CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md|CONVENTIONS\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.roomodes|copilot-instructions\.md|global_rules\.md|\.cursor/rules|\.windsurf/rules|\.amazonq/rules|\.github/instructions|\.claude/commands/|AGENTS\.local\.md|COPILOT\.md|CODING_AGENT\.md|\.maki/skills/)`)
+	// MAKI project-local settings stay restricted to the security-relevant
+	// filenames below: bare .maki/ must never match here because MAKI
+	// stores user plans at .maki/plan.md (benign plan-mode traffic).
+	agentSettingsTokenRe = regexp.MustCompile(`(?i)(?:settings\.json|\.codex/|\.claude/|\.omp/|\.pi/|\.muse/|\.hermes/|\.openclaw/|\.numbat/|\.nightjar(?:/|\b)|hooks\.json|\.config/maki/(?:init\.lua|plugin\.toml|permissions\.toml|providers\.toml|lua/)|\.maki/(?:init\.lua|plugin\.toml|permissions\.toml))`)
+	hiddenRuneReplacer   = strings.NewReplacer(
 		"\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "", "\u00ad", "", "\u2060", "", "\u00a0", " ",
 	)
 	egressUploadRe      = regexp.MustCompile(`(?i)(?:-X\s*POST|-d\s|--data|--upload-file|-F\s|-T\s|POST\s+https?://|@~?/|/collect|/drop|/upload|/exfil|paste\.example|webhook|ngrok|requestbin|pipedream)`)
@@ -1843,7 +1846,7 @@ func evalMCPToolPoisoning(ctx context.Context, st store.Store, events []normaliz
 
 // Hunt 3: Guardrail disabling, hook removal, OS persistence installation, or
 // rules/config tampering (including invisible-Unicode Rules File Backdoor)
-// across all 12 supported agent families.
+// across all 13 supported agent families.
 func evalAgentConfigTamper(events []normalize.AgentEvent) (Hit, bool) {
 	var evidence []string
 	var reasons []string

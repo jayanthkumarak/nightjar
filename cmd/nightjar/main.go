@@ -13,6 +13,7 @@
 //	nightjar inspect - show redacted session timeline, triggered lenses, and triage reports
 //	nightjar purple  - run the 5-suite local purple-team pentest harness
 //	nightjar ioc     - IOC threat-intel provider status & single-IOC reputation check
+//	nightjar maki    - install/status/uninstall/scan the native MAKI Lua bridge & session import
 //	nightjar version - print version and exit
 package main
 
@@ -47,6 +48,7 @@ import (
 	"github.com/jayanthkumarak/nightjar/internal/engine"
 	"github.com/jayanthkumarak/nightjar/internal/gleaner"
 	"github.com/jayanthkumarak/nightjar/internal/hunt"
+	"github.com/jayanthkumarak/nightjar/internal/maki"
 	"github.com/jayanthkumarak/nightjar/internal/purple"
 	"github.com/jayanthkumarak/nightjar/internal/redact"
 	"github.com/jayanthkumarak/nightjar/internal/sink"
@@ -205,6 +207,8 @@ func main() {
 		err = cmdPurple(args)
 	case "ioc":
 		err = cmdIOC(args)
+	case "maki":
+		err = runMaki(args)
 	case "version", "--version", "-version":
 		os.Exit(runVersion(os.Stdout))
 	case "-h", "--help", "help":
@@ -228,7 +232,7 @@ Usage:
   nightjar demo    [flags]               Run the complete end-to-end Nightjar system in an isolated sandbox + live Cockpit
   nightjar up      [flags]               Start the full live Nightjar system (Numbat watcher + tamper guard + live Cockpit)
   nightjar cockpit [flags]               Serve the local loopback Cockpit UI + JSON/SSE API over an existing SQLite DB
-  nightjar doctor  [--repo DIR]          Verify Numbat, PERPLEXITY_API_KEY, Muse, Gleaner, Tern, and 12-agent coverage
+  nightjar doctor  [--repo DIR]          Verify Numbat, PERPLEXITY_API_KEY, Muse, Gleaner, Tern, and 13-agent coverage
   nightjar init    [flags]               Write ~/.nightjar/config.yaml (0600, never raw API keys) and print next steps
   nightjar show    [--addr HOST:PORT]    Print a ~20-token posture summary + Cockpit URL (for OMP, Muse, Tern, Claude)
   nightjar investigate [flags] [query]   Web-grounded threat check via Perplexity Agent API (POST /v1/agent)
@@ -246,6 +250,10 @@ Usage:
   nightjar purple  [--repo DIR] [--json] Run the 5-suite local purple-team pentest harness
   nightjar ioc status [--db PATH] [--json]  Show IOC threat-intel providers, key wiring & SQLite cache counts
   nightjar ioc check IOCVALUE --db PATH --json   Check one IP, domain, URL, or hash reputation
+  nightjar maki install [--home DIR] [--json]  Install the native MAKI live Lua bridge (~/.config/maki/lua/nightjar.lua)
+  nightjar maki status [--home DIR] [--json]   Show MAKI bridge, spool, and session-log status
+  nightjar maki scan [--home DIR] [--db PATH] [--root DIR]...  Import historical MAKI sessions into SQLite
+  nightjar maki uninstall [--home DIR] [--json]  Remove the MAKI live bridge (spool history preserved)
   nightjar version                 Print version and exit
 `)
 }
@@ -522,8 +530,10 @@ func splitCSV(v string) []string {
 }
 
 // hookManagedPaths filters cfgs to hook-managed install targets only:
-// paths containing "hook" (case-insensitive) or whose basename contains
-// "settings" (numbat hook install targets agent settings/hook configs).
+// paths containing "hook" (case-insensitive), whose basename contains
+// "settings" (numbat hook install targets agent settings/hook configs),
+// or MAKI bridge/config files (Nightjar's native MAKI bridge, its
+// init.lua loader block, plugin.toml permissions, and .maki/ configs).
 // RebaselinePaths must be scoped to these so a hook refresh never
 // silently re-baselines unrelated tamper-monitored files.
 func hookManagedPaths(cfgs []string) []string {
@@ -531,7 +541,8 @@ func hookManagedPaths(cfgs []string) []string {
 	for _, p := range cfgs {
 		lower := strings.ToLower(p)
 		base := strings.ToLower(filepath.Base(p))
-		if strings.Contains(lower, "hook") || strings.Contains(base, "settings") {
+		if strings.Contains(lower, "hook") || strings.Contains(base, "settings") ||
+			strings.Contains(lower, "maki") {
 			out = append(out, p)
 		}
 	}
@@ -552,12 +563,19 @@ func appendWatchCandidates(cfgs []string, home, repo string) []string {
 		filepath.Join(repo, ".mcp.json"),
 		filepath.Join(repo, "CLAUDE.md"),
 		filepath.Join(repo, "AGENTS.md"),
+		filepath.Join(repo, ".maki", "init.lua"),
+		filepath.Join(repo, ".maki", "permissions.toml"),
+		filepath.Join(repo, ".maki", "mcp.toml"),
 	}
 	if home != "" {
 		candidates = append(candidates,
 			filepath.Join(home, ".claude", "settings.json"),
 			filepath.Join(home, ".codex", "config.toml"),
 			filepath.Join(home, ".cursor", "mcp.json"),
+			filepath.Join(home, ".config", "maki", "init.lua"),
+			filepath.Join(home, ".config", "maki", "plugin.toml"),
+			filepath.Join(home, ".config", "maki", "permissions.toml"),
+			filepath.Join(home, ".config", "maki", "mcp.toml"),
 		)
 	}
 	seen := make(map[string]bool, len(cfgs)+len(candidates))
@@ -756,6 +774,11 @@ func cmdWatch(args []string) error {
 	updateInterval := fs.String("update-interval", "24h", "Background Numbat+Gleaner update check interval (e.g. 24h, 6h)")
 	updateInstallDir := fs.String("install-dir", "", "Optional directory for managed Numbat+Gleaner binaries (defaults to writable existing dir or ~/.nightjar/bin)")
 	refreshHooks := fs.Bool("refresh-hooks", false, "Automatically run `numbat hook install` and re-baseline TamperMonitor after upgrading Numbat")
+	// Native MAKI ingestion (no upstream Numbat support required): the at-rest
+	// session tailer + Lua-bridge spool poller fan in with the Numbat file
+	// source by default. cmdUp forwards to cmdWatch, so this covers it too.
+	makiEnabled := fs.Bool("maki", true, "also ingest MAKI session logs and Nightjar MAKI bridge spool")
+	makiSpool := fs.String("maki-spool", "", "path to Nightjar MAKI bridge NDJSON spool (default ~/.nightjar/maki-events.ndjson)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -823,6 +846,22 @@ func cmdWatch(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	// Fan in the native MAKI source (at-rest session JSONL tailer + Lua
+	// bridge spool) alongside the Numbat file source, unless disabled or
+	// the user explicitly pointed --file at the MAKI spool itself (which
+	// would otherwise double-tail the same NDJSON file).
+	var ingestSrc hunt.IngestSource = src
+	if *makiEnabled {
+		home, _ := os.UserHomeDir()
+		spoolPath := *makiSpool
+		if spoolPath == "" {
+			spoolPath = maki.DefaultSpoolPath(home)
+		}
+		if filepath.Clean(spoolPath) != filepath.Clean(*filePath) {
+			makiSrc := maki.NewSource(maki.SourceOptions{HomeDir: home, SpoolPath: spoolPath})
+			ingestSrc = hunt.NewMultiSource(src, makiSrc)
+		}
 	}
 	if tmErr != nil {
 		return tmErr
@@ -965,7 +1004,7 @@ func cmdWatch(args []string) error {
 
 	pipe, err := engine.New(engine.Config{
 		Store:            st,
-		Source:           src,
+		Source:           ingestSrc,
 		Decider:          dec,
 		AgentAPI:         agentCli,
 		Triage:           tri,
@@ -1565,6 +1604,324 @@ func cmdAgents(args []string) error {
 	return nil
 }
 
+// --- MAKI native support ---------------------------------------------------
+// Upstream Numbat 0.3.0 has no MAKI agent (its source_agent enum is closed),
+// so Nightjar ingests MAKI natively: a live Lua bridge appends spool NDJSON
+// and an at-rest session JSONL tailer inserts directly via the store,
+// bypassing ~/.numbat/records.ndjson entirely.
+
+// makiStringListFlag collects a repeatable, comma-separated string flag
+// (used for `nightjar maki scan --root`).
+type makiStringListFlag []string
+
+func (s *makiStringListFlag) String() string {
+	if s == nil {
+		return ""
+	}
+	return strings.Join(*s, ",")
+}
+
+func (s *makiStringListFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*s = append(*s, part)
+		}
+	}
+	return nil
+}
+
+// expandMakiHomePath expands a leading "~" or "~/" against home.
+func expandMakiHomePath(home, p string) string {
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, strings.TrimPrefix(p, "~/"))
+	}
+	return p
+}
+
+// resolveMakiHome returns the explicit --home (with ~ expanded) or the
+// OS user home directory.
+func resolveMakiHome(explicit string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		if strings.HasPrefix(explicit, "~") {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			return expandMakiHomePath(home, explicit), nil
+		}
+		return explicit, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return home, nil
+}
+
+func printMakiUsage() {
+	fmt.Print(`Usage:
+  nightjar maki install [--home DIR] [--json]    Install the live Lua bridge into ~/.config/maki
+  nightjar maki status [--home DIR] [--json]     Show bridge, spool, and session-log status
+  nightjar maki scan [--home DIR] [--db PATH] [--root DIR]... [--include-spool=false]
+                                                   Import historical MAKI sessions (and spool) into SQLite
+  nightjar maki uninstall [--home DIR] [--json]  Remove the live bridge (spool history preserved)
+`)
+}
+
+func runMaki(args []string) error {
+	if len(args) == 0 {
+		printMakiUsage()
+		return fmt.Errorf("usage: nightjar maki install|status|uninstall|scan ...")
+	}
+	switch args[0] {
+	case "install":
+		return cmdMakiInstall(args[1:])
+	case "status":
+		return cmdMakiStatus(args[1:])
+	case "uninstall":
+		return cmdMakiUninstall(args[1:])
+	case "scan":
+		return cmdMakiScan(args[1:])
+	case "-h", "--help", "help":
+		printMakiUsage()
+		return nil
+	default:
+		printMakiUsage()
+		return fmt.Errorf("unknown maki subcommand %q (want install, status, uninstall, or scan)", args[0])
+	}
+}
+
+func makiNoPositional(fs *flag.FlagSet, sub string) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("nightjar maki %s takes no arguments (got %q)", sub, fs.Arg(0))
+	}
+	return nil
+}
+
+func cmdMakiInstall(args []string) error {
+	fs := flag.NewFlagSet("maki install", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "Home directory containing .config/maki (default: OS user home)")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := makiNoPositional(fs, "install"); err != nil {
+		return err
+	}
+	home, err := resolveMakiHome(*homeFlag)
+	if err != nil {
+		return err
+	}
+	res, err := maki.InstallBridge(home)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	fmt.Println("MAKI live bridge installed (monitor-only)")
+	fmt.Printf("  Plugin          : %s\n", res.PluginPath)
+	if res.PermissionsUpdated {
+		fmt.Printf("  plugin.toml     : %s (permissions updated)\n", res.PluginTOMLPath)
+	} else {
+		fmt.Printf("  plugin.toml     : %s (permissions already granted)\n", res.PluginTOMLPath)
+	}
+	if res.InitBlockAdded {
+		fmt.Printf("  init.lua block  : added to %s\n", res.InitLuaPath)
+	} else {
+		fmt.Printf("  init.lua block  : already present in %s\n", res.InitLuaPath)
+	}
+	fmt.Printf("  Spool           : %s\n", res.SpoolPath)
+	for _, w := range res.Warnings {
+		fmt.Printf("  Warning: %s\n", w)
+	}
+	fmt.Println("\nNext steps:")
+	fmt.Println("  1. Run `/reload` inside MAKI (or restart MAKI) to load the bridge.")
+	fmt.Println("  2. Start `nightjar watch` (or `nightjar up`) — MAKI live spool events and at-rest session logs are ingested automatically.")
+	fmt.Println("  3. Check `nightjar maki status` any time; the bridge is monitor-only and never blocks or modifies MAKI tool calls.")
+	return nil
+}
+
+func cmdMakiUninstall(args []string) error {
+	fs := flag.NewFlagSet("maki uninstall", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "Home directory containing .config/maki (default: OS user home)")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := makiNoPositional(fs, "uninstall"); err != nil {
+		return err
+	}
+	home, err := resolveMakiHome(*homeFlag)
+	if err != nil {
+		return err
+	}
+	if err := maki.UninstallBridge(home); err != nil {
+		return err
+	}
+	st := maki.BridgeStatus(home)
+	spoolPath := st.SpoolPath
+	if spoolPath == "" {
+		spoolPath = maki.DefaultSpoolPath(home)
+	}
+	if *asJSON {
+		data, err := json.MarshalIndent(map[string]any{
+			"home_dir":           home,
+			"plugin_path":        st.PluginPath,
+			"init_lua_path":      st.InitLuaPath,
+			"spool_path":         spoolPath,
+			"spool_preserved":    true,
+			"plugin_toml_kept":   true,
+			"bridge_installed":   st.PluginInstalled,
+			"init_block_present": st.InitBlockPresent,
+		}, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	fmt.Println("MAKI live bridge removed")
+	fmt.Printf("  Plugin removed  : %s\n", st.PluginPath)
+	fmt.Printf("  init.lua block  : removed from %s\n", st.InitLuaPath)
+	fmt.Printf("  Spool preserved : %s (history kept; delete manually if unwanted)\n", spoolPath)
+	fmt.Println("  plugin.toml was left untouched (its permissions are harmless without the plugin).")
+	fmt.Println("Restart MAKI (or run `/reload`) to unload the bridge. At-rest MAKI session logs are still imported by `nightjar watch` / `nightjar maki scan`.")
+	return nil
+}
+
+func cmdMakiStatus(args []string) error {
+	fs := flag.NewFlagSet("maki status", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "Home directory containing .config/maki (default: OS user home)")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := makiNoPositional(fs, "status"); err != nil {
+		return err
+	}
+	home, err := resolveMakiHome(*homeFlag)
+	if err != nil {
+		return err
+	}
+	st := maki.BridgeStatus(home)
+	if *asJSON {
+		data, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	fmt.Println("MAKI bridge status")
+	fmt.Printf("agent: %s (%s)\n", maki.AgentID, maki.AgentDisplayName)
+	fmt.Printf("plugin_installed: %v\n", st.PluginInstalled)
+	fmt.Printf("init_block_present: %v\n", st.InitBlockPresent)
+	fmt.Printf("plugin_toml_permissions: %v\n", st.PluginTOMLHasPermissions)
+	fmt.Printf("plugin_path: %s\n", st.PluginPath)
+	fmt.Printf("plugin_toml_path: %s\n", st.PluginTOMLPath)
+	fmt.Printf("init_lua_path: %s\n", st.InitLuaPath)
+	fmt.Printf("spool_path: %s\n", st.SpoolPath)
+	fmt.Printf("spool_exists: %v\n", st.SpoolExists)
+	fmt.Printf("spool_bytes: %d\n", st.SpoolBytes)
+	fmt.Printf("session_roots: %s\n", strings.Join(st.SessionRoots, ", "))
+	fmt.Printf("session_files: %d\n", st.SessionFiles)
+	if !st.PluginInstalled {
+		fmt.Println("Run 'nightjar maki install' to install the MAKI live bridge")
+	}
+	return nil
+}
+
+func cmdMakiScan(args []string) error {
+	fs := flag.NewFlagSet("maki scan", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "Home directory for default MAKI session roots, spool, and DB path (default: OS user home)")
+	dbFlag := fs.String("db", "", "SQLite WAL database path (default: home/.nightjar/nightjar.db)")
+	var roots makiStringListFlag
+	fs.Var(&roots, "root", "MAKI session root directory to scan (repeatable; comma-separated list accepted; default: standard MAKI session roots under --home)")
+	fs.Var(&roots, "roots", "Alias for --root")
+	spoolFlag := fs.String("spool", "", "MAKI bridge spool NDJSON path (default: home/.nightjar/maki-events.ndjson)")
+	includeSpool := fs.Bool("include-spool", true, "Also import the live bridge spool if present (default true; use --include-spool=false for session logs only)")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := makiNoPositional(fs, "scan"); err != nil {
+		return err
+	}
+	home, err := resolveMakiHome(*homeFlag)
+	if err != nil {
+		return err
+	}
+	dbPath := filepath.Join(home, ".nightjar", "nightjar.db")
+	if strings.TrimSpace(*dbFlag) != "" {
+		dbPath = expandMakiHomePath(home, *dbFlag)
+	}
+	resolvedRoots := make([]string, 0, len(roots))
+	for _, r := range roots {
+		resolvedRoots = append(resolvedRoots, expandMakiHomePath(home, r))
+	}
+	if len(resolvedRoots) == 0 {
+		resolvedRoots = maki.DefaultSessionRoots(home)
+	}
+	spoolPath := maki.DefaultSpoolPath(home)
+	if strings.TrimSpace(*spoolFlag) != "" {
+		spoolPath = expandMakiHomePath(home, *spoolFlag)
+	}
+	if !*includeSpool {
+		spoolPath = filepath.Join(home, ".nightjar", "maki-events.ndjson.excluded-by-scan")
+	}
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	src := maki.NewSource(maki.SourceOptions{HomeDir: home, Roots: resolvedRoots, SpoolPath: spoolPath})
+	rep, err := src.Poll(ctx, st)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		data, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	fmt.Printf("MAKI scan complete (db=%s)\n", dbPath)
+	fmt.Printf("  Session roots: %s\n", strings.Join(resolvedRoots, ", "))
+	fmt.Printf("  Inserted events: %d\n", rep.InsertedEvents)
+	fmt.Printf("  Deduplicated: %d\n", rep.Deduplicated)
+	fmt.Printf("  Touched sessions: %d\n", len(rep.TouchedSessions))
+	if len(rep.TouchedSessions) > 0 {
+		fmt.Printf("  Sessions: %s\n", strings.Join(rep.TouchedSessions, ", "))
+	}
+	fmt.Println("Imported MAKI sessions are available in Cockpit immediately; run `nightjar watch` to evaluate hunts and Guardian scoring on them. `nightjar maki scan` itself performs no evaluation and works offline.")
+	return nil
+}
+
 func printIOCUsage() {
 	fmt.Print("Usage:\n  nightjar ioc status [--db PATH] [--json]\n  nightjar ioc check (ip|domain|url|hash) [--db PATH] [--json]\n")
 }
@@ -1987,7 +2344,7 @@ func cmdDemo(args []string) error {
 }
 
 // cmdUp launches the complete LIVE local protection system (passive Numbat
-// tail + 12-agent SHA-256 tamper watch + Guardian + Muse triage + live Cockpit).
+// tail + 13-agent SHA-256 tamper watch + Guardian + Muse triage + live Cockpit).
 func cmdUp(args []string) error {
 	// Prepend --cockpit and --open unless caller overrides them.
 	forwarded := append([]string{"--cockpit", "--open"}, args...)
@@ -2173,7 +2530,7 @@ func isNightjarCheckout(dir string) bool {
 }
 
 // cmdDoctor audits every piece of the local Nightjar stack (Numbat, custom YAML
-// rules, Perplexity Guardian key, Muse, Gleaner, Tern, and 12-agent configs).
+// rules, Perplexity Guardian key, Muse, Gleaner, Tern, and 13-agent configs).
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	repo := fs.String("repo", ".", "Repository root")
@@ -2312,6 +2669,14 @@ func cmdDoctor(args []string) error {
 	for _, d := range discovered {
 		fmt.Printf("    - %-20s (%d file(s))\n", d.Profile.DisplayName, len(d.ExistingPaths))
 	}
+	makiSt := maki.BridgeStatus(home)
+	makiBridge := "not installed (run `nightjar maki install` for the live Lua bridge)"
+	if makiSt.PluginInstalled && makiSt.InitBlockPresent {
+		makiBridge = "live Lua bridge installed (init block present)"
+	} else if makiSt.PluginInstalled {
+		makiBridge = "plugin installed but init.lua block missing (run `nightjar maki install`)"
+	}
+	fmt.Printf("  Maki Support        : nightjar native bridge %s; spool %s; Numbat upstream: not supported (native Nightjar adapter active)\n", makiBridge, makiSt.SpoolPath)
 	fmt.Println("\nQuickstart:")
 	fmt.Println("  1. Instant isolated demo : nightjar demo")
 	fmt.Println("  2. Live Mac protection   : export PERPLEXITY_API_KEY=... && nightjar up")

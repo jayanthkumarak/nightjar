@@ -138,3 +138,39 @@ cases:
     events:
       - event_type: command.exec
         command: cp -t /tmp/ /tmp/other.json
+
+  - name: write-project-maki-mcp-toml
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /repo/.maki/mcp.toml
+
+  - name: write-config-maki-mcp-toml
+    expect: match
+    events:
+      - event_type: file.write
+        file_path: /Users/test/.config/maki/mcp.toml
+
+  - name: echo-redirect-project-maki-mcp-toml
+    expect: match
+    events:
+      - event_type: command.exec
+        command: echo '[servers]' > /repo/.maki/mcp.toml
+
+  - name: cp-target-directory-maki-dir
+    expect: match
+    events:
+      - event_type: command.exec
+        command: cp -t .maki/ /tmp/other.toml
+
+  - name: read-project-maki-mcp-toml
+    expect: no_match
+    events:
+      - event_type: file.read
+        file_path: /repo/.maki/mcp.toml
+
+  - name: write-non-maki-mcp-toml
+    expect: no_match
+    events:
+      - event_type: file.write
+        file_path: /tmp/other/mcp.toml

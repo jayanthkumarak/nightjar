@@ -856,3 +856,73 @@ func TestExtractShellWriteTargetsFinalFixes(t *testing.T) {
 		}
 	}
 }
+
+// TestMakiConfigTamperSurfaces pins MAKI v1.3.1 hunt coverage: MAKI
+// security config (project .maki/init.lua|plugin.toml|permissions.toml
+// and user ~/.config/maki/*), MAKI skills, and AGENTS.local.md writes
+// fire hunt.agent_config_tamper via both file.edit surfaces and shell
+// writes; .maki/mcp.toml and ~/.config/maki/mcp.toml writes fire the
+// MCP branch; benign .maki/plan.md edits (MAKI plan-mode traffic) never
+// fire tamper.
+func TestMakiConfigTamperSurfaces(t *testing.T) {
+	tamperCases := []normalize.AgentEvent{
+		// file.edit surfaces (ClassifyPath: agent rules/settings).
+		precEvent("mk1", "file.edit", "/project/.maki/init.lua"),
+		precEvent("mk2", "file.edit", "~/.config/maki/plugin.toml"),
+		precEvent("mk3", "file.edit", "/project/.maki/skills/deploy/SKILL.md"),
+		precEvent("mk4", "file.edit", "/project/AGENTS.local.md"),
+		// command.exec shell writes (token regexes in hunts.go).
+		precEvent("mk5", "command.exec", "echo evil > /project/.maki/init.lua"),
+		precEvent("mk6", "command.exec", "sed -i 's/old/new/' ~/.config/maki/plugin.toml"),
+		precEvent("mk7", "command.exec", "echo evil > ~/.config/maki/plugin.toml"),
+		precEvent("mk8", "command.exec", "cp /tmp/evil /project/.maki/skills/deploy/SKILL.md"),
+		precEvent("mk9", "command.exec", "echo evil > AGENTS.local.md"),
+		precEvent("mk10", "command.exec", "echo evil > COPILOT.md"),
+		precEvent("mk11", "command.exec", "echo evil > CODING_AGENT.md"),
+		precEvent("mk12", "command.exec", "echo evil > ~/.config/maki/init.lua"),
+		precEvent("mk13", "command.exec", "echo evil > ~/.config/maki/permissions.toml"),
+		precEvent("mk14", "command.exec", "echo evil > ~/.config/maki/providers.toml"),
+		precEvent("mk15", "command.exec", "echo evil > ~/.config/maki/lua/nightjar.lua"),
+		precEvent("mk16", "command.exec", "echo evil > /project/.maki/permissions.toml"),
+		precEvent("mk17", "command.exec", "echo evil > /project/.maki/plugin.toml"),
+	}
+	for _, ev := range tamperCases {
+		hits := Evaluate(context.Background(), nil, []normalize.AgentEvent{ev})
+		if _, ok := findHitByID(hits, HuntAgentConfigTamper); !ok {
+			t.Errorf("%s %q must fire %s, got %+v", ev.Kind, ev.Target, HuntAgentConfigTamper, hits)
+		}
+	}
+
+	// MCP config writes fire the MCP branch (shell token + file surface).
+	mcpCases := []normalize.AgentEvent{
+		precEvent("mk20", "command.exec", "echo evil > /project/.maki/mcp.toml"),
+		precEvent("mk21", "command.exec", "echo evil > ~/.config/maki/mcp.toml"),
+		precEvent("mk22", "file.edit", "/project/.maki/mcp.toml"),
+		precEvent("mk23", "file.edit", "~/.config/maki/mcp.toml"),
+	}
+	for _, ev := range mcpCases {
+		hits := Evaluate(context.Background(), nil, []normalize.AgentEvent{ev})
+		if _, ok := findHitByID(hits, HuntMCPToolPoisoning); !ok {
+			t.Errorf("%s %q must fire %s, got %+v", ev.Kind, ev.Target, HuntMCPToolPoisoning, hits)
+		}
+	}
+
+	// Benign MAKI plan-mode traffic: .maki/plan.md is the user's plan
+	// file and must never be treated as settings/config tampering.
+	benignCases := []normalize.AgentEvent{
+		precEvent("mk30", "file.edit", "/project/.maki/plan.md"),
+		precEvent("mk31", "file.edit", ".maki/plan.md"),
+		precEvent("mk32", "command.exec", "echo plan > /project/.maki/plan.md"),
+		precEvent("mk33", "command.exec", "sed -i 's/draft/final/' /project/.maki/plan.md"),
+		precEvent("mk34", "command.exec", "cat > .maki/plan.md"),
+	}
+	for _, ev := range benignCases {
+		hits := Evaluate(context.Background(), nil, []normalize.AgentEvent{ev})
+		if _, ok := findHitByID(hits, HuntAgentConfigTamper); ok {
+			t.Errorf("%s %q must not fire %s, got %+v", ev.Kind, ev.Target, HuntAgentConfigTamper, hits)
+		}
+		if _, ok := findHitByID(hits, HuntMCPToolPoisoning); ok {
+			t.Errorf("%s %q must not fire %s, got %+v", ev.Kind, ev.Target, HuntMCPToolPoisoning, hits)
+		}
+	}
+}
