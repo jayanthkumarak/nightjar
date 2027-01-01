@@ -21,21 +21,30 @@
   --accent-tint: #E9F3F3;
   --accent-border: #B8D8DC;
 
-  --crit: #B42318;
-  --crit-bg: #FDF2F2;
-  --crit-border: #F5C2C0;
-  --high: #B54708;
-  --high-bg: #FEF6EE;
-  --high-border: #F6D0B1;
-  --med: #9A6700;
-  --med-bg: #FEF9EC;
-  --med-border: #EED9A4;
+  /* CVD-safe semantic palette (Okabe-Ito / WCAG 2.1 AA >= 4.5:1 text, >= 3:1 graphics)
+     Separates states by hue, luminance, and non-color icons (no red/green ambiguity). */
+  --crit: #B83A00;
+  --crit-bar: #D55E00;
+  --crit-bg: #FFF3EC;
+  --crit-border: #F0B999;
+  --high: #8F5800;
+  --high-bar: #D98200;
+  --high-bg: #FEF7E6;
+  --high-border: #E8C988;
+  --med: #005A9C;
+  --med-bar: #0072B2;
+  --med-bg: #EDF5FC;
+  --med-border: #A9CEEC;
   --low: #4B5563;
+  --low-bar: #7B8391;
   --low-bg: #F3F4F6;
-  --low-border: #D8DCE2;
-  --ok: #1E6F50;
-  --ok-bg: #EDF7F2;
-  --ok-border: #B7DEC9;
+  --low-border: #D2D6DE;
+  --ok: #006B58;
+  --ok-bar: #009E73;
+  --ok-bg: #ECF8F4;
+  --ok-border: #9BD6C4;
+  --ignored: #525866;
+  --ignored-bar: #9AA1AE;
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
@@ -837,6 +846,126 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   white-space: pre-wrap;
   word-break: break-word;
 }
+.code-body-wrap {
+  position: relative;
+}
+.code-pre.capped {
+  max-height: 140px;
+  overflow: hidden;
+}
+.code-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 38px;
+  background: linear-gradient(to bottom, rgba(247, 246, 241, 0), var(--surface-code) 90%);
+  pointer-events: none;
+}
+.code-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-muted);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Structured multi-rule detection trail (melds raw text smoothly into reading flow) */
+.rule-trail {
+  margin-top: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.rule-trail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+.rule-row {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rule-row:last-child { border-bottom: none; }
+.rule-row-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rule-id-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rule-desc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rule-snip {
+  margin: 2px 0 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-code);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 62px;
+  overflow-y: auto;
+}
+
+/* CVD-safe shape cue & Controls status pill */
+.sym {
+  display: inline-block;
+  font-size: 10.5px;
+  line-height: 1;
+  font-weight: 700;
+  margin-right: 3px;
+}
+.ctrl-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.ctrl-status.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+.ctrl-status.warn { background: var(--high-bg); border-color: var(--high-border); color: var(--high); }
+.ctrl-status.crit { background: var(--crit-bg); border-color: var(--crit-border); color: var(--crit); }
 
 /* 2-column hairline comparison */
 .two-col {
@@ -917,50 +1046,198 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .check-label { font-weight: 600; font-size: 13px; color: var(--text); }
 .check-detail { font-size: 13px; color: var(--text-secondary); margin-top: 1px; overflow-wrap: anywhere; }
 
-/* Guardian Signal Bars */
+/* Guardian Signal Bars with Threshold Markers & Demarcation */
+.g-report-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  margin-bottom: 10px;
+}
+.g-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+.g-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.g-takeaway {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--low);
+  background: var(--surface);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.g-takeaway.crit { border-left-color: var(--crit-bar); background: var(--crit-bg); border-color: var(--crit-border); }
+.g-takeaway.high { border-left-color: var(--high-bar); background: var(--high-bg); border-color: var(--high-border); }
+.g-takeaway.med  { border-left-color: var(--med-bar);  background: var(--med-bg);  border-color: var(--med-border); }
+.g-takeaway.ok   { border-left-color: var(--ok-bar);   background: var(--ok-bg);   border-color: var(--ok-border); }
+.g-takeaway-head {
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 2px;
+}
+.g-takeaway.crit .g-takeaway-head { color: var(--crit); }
+.g-takeaway.high .g-takeaway-head { color: var(--high); }
+.g-takeaway.med  .g-takeaway-head { color: var(--med); }
+.g-takeaway.ok   .g-takeaway-head { color: var(--ok); }
+.g-takeaway-body {
+  color: var(--text);
+}
+
+.g-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+}
+.g-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.g-tick-key {
+  display: inline-block;
+  width: 0;
+  height: 11px;
+  border-left: 2px dashed var(--high);
+}
+.g-tick-key.crit {
+  border-left: 2px solid var(--crit);
+}
+.g-tick-key.base {
+  border-left: 2px dotted var(--ok);
+}
+
+.g-group {
+  margin-bottom: 12px;
+}
+.g-group:last-child { margin-bottom: 0; }
+.g-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  padding: 5px 0 4px;
+  border-top: 1px solid var(--border-subtle);
+  margin-bottom: 6px;
+}
+.g-group:first-child .g-group-head {
+  border-top: none;
+  padding-top: 0;
+}
+.g-group-head.crit { color: var(--crit); }
+.g-group-head.watch { color: var(--med); }
+.g-group-head.ignored { color: var(--ignored); }
+
 .bar-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+}
+.bar-row.is-ignored {
+  opacity: 0.86;
+}
+.bar-top {
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) 44px;
+  grid-template-columns: 142px minmax(0, 1fr) 42px;
   align-items: center;
   gap: 10px;
-  font-size: 12.5px;
 }
 
 .bar-name {
-  color: var(--text-secondary);
+  color: var(--text);
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.bar-row.is-ignored .bar-name {
+  color: var(--ignored);
+  font-weight: 400;
+}
 
 .bar-track {
-  height: 7px;
+  position: relative;
+  height: 9px;
   border-radius: 999px;
   background: var(--bg);
-  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  overflow: visible;
 }
 
 .bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--ignored-bar);
+  min-width: 2px;
 }
-.bar-fill.crit { background: var(--crit); }
-.bar-fill.high { background: var(--high); }
-.bar-fill.med { background: var(--med); }
-.bar-fill.ok { background: var(--ok); }
+.bar-fill.crit { background: var(--crit-bar); }
+.bar-fill.high { background: var(--high-bar); }
+.bar-fill.med  { background: var(--med-bar); }
+.bar-fill.ok   { background: var(--ok-bar); }
+.bar-fill.ignored { background: var(--ignored-bar); }
+
+.bar-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+.bar-tick.warn { border-left: 1.5px dashed var(--high); }
+.bar-tick.crit { border-left: 2px solid var(--crit); }
+.bar-tick.base { border-left: 1.5px dotted var(--ok); }
 
 .bar-pct {
   text-align: right;
   font-weight: 600;
   color: var(--text);
 }
+.bar-row.is-ignored .bar-pct {
+  color: var(--ignored);
+  font-weight: 500;
+}
+.bar-note {
+  padding-left: 152px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+.bar-note.crit { color: var(--crit); font-weight: 500; }
+.bar-note.high { color: var(--high); font-weight: 500; }
+.bar-note.med  { color: var(--med); }
+.bar-note.ok   { color: var(--ok); }
+.bar-note.ignored { color: var(--ignored); }
 
 /* Pipeline stepper */
 .pipeline-grid {
@@ -1278,10 +1555,11 @@ kbd {
 }
 .citation-list a {
   color: var(--accent);
-  text-decoration: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font-size: 13px;
 }
-.citation-list a:hover { text-decoration: underline; }
+.citation-list a:hover { color: var(--accent-hover); }
 
 /* ── Responsive ──────────────────────────────────────────────────────────── */
 @media (max-width: 1080px) {
@@ -1458,22 +1736,22 @@ kbd {
   <div class="controls-shell">
     <nav class="ctrl-nav" aria-label="Control sections">
       <button type="button" class="ctrl-nav-item active" data-ctrl="pipeline">
-        <span>Pipeline &amp; Health</span><span class="dot" id="dot-pipeline"></span>
+        <span>Pipeline &amp; Health</span><span class="ctrl-status" id="st-pipeline">…</span>
       </button>
       <button type="button" class="ctrl-nav-item" data-ctrl="agents">
-        <span>Agents &amp; Integrity</span><span class="dot" id="dot-agents"></span>
+        <span>Agents &amp; Integrity</span><span class="ctrl-status" id="st-agents">…</span>
       </button>
       <button type="button" class="ctrl-nav-item" data-ctrl="intel">
-        <span>Threat Intel</span><span class="dot" id="dot-intel"></span>
+        <span>Threat Intel</span><span class="ctrl-status" id="st-intel">Ready</span>
       </button>
       <button type="button" class="ctrl-nav-item" data-ctrl="gate">
         <span>Gate Simulator</span>
       </button>
       <button type="button" class="ctrl-nav-item" data-ctrl="purple">
-        <span>Purple-Team</span><span class="dot" id="dot-purple"></span>
+        <span>Purple-Team</span><span class="ctrl-status" id="st-purple">Idle</span>
       </button>
       <button type="button" class="ctrl-nav-item" data-ctrl="updates">
-        <span>Updates</span><span class="dot" id="dot-updates"></span>
+        <span>Updates</span><span class="ctrl-status" id="st-updates">…</span>
       </button>
     </nav>
     <section class="ctrl-main" id="ctrl-main"></section>
@@ -1498,6 +1776,8 @@ kbd {
       wrapCode: true,
       showAllPrompts: false,
       showAllTargets: false,
+      showFullTrigger: false,
+      showRawReason: false,
       showIgnoreBar: false,
       rawSlice: "alert",
       tlKind: "",
@@ -1707,8 +1987,8 @@ kbd {
     const chip = $("#posture-chip");
     chip.className = "posture-chip " + esc(ov.posture || "calm");
     const tamperCnt = ov.coverage && typeof ov.coverage.tamper_events === "number" ? ov.coverage.tamper_events : 0;
-    const label = ov.posture === "action_needed" ? "Action needed"
-      : ov.posture === "watch" ? "Watch" : "All clear";
+    const label = ov.posture === "action_needed" ? "! Action needed"
+      : ov.posture === "watch" ? "▲ Watch" : "✓ All clear";
     if (ov.posture === "action_needed" && tamperCnt > 0) {
       chip.textContent = label + " · " + fmtNum(tamperCnt) + " tamper";
     } else if (ov.posture_reason && ov.posture !== "calm") {
@@ -1743,12 +2023,41 @@ kbd {
       demoBtn.style.display = "none";
     }
 
-    // Control sidebar status dots
-    const setDot = (id, cls) => { const d = $(id); if (d) d.className = "dot " + cls; };
-    setDot("#dot-pipeline", ov.guardian_health?.state === "healthy" ? "ok" : "warn");
-    setDot("#dot-agents", ov.tamper_healthy ? "ok" : "crit");
-    setDot("#dot-purple", ov.purple_passed === true ? "ok" : (ov.purple_passed === false ? "crit" : ""));
-    setDot("#dot-updates", ov.updates_available > 0 ? "warn" : "ok");
+    // Control sidebar status pills (shape + text, never color alone)
+    const setStatus = (id, cls, sym, txt) => {
+      const el = $(id);
+      if (!el) return;
+      el.className = "ctrl-status" + (cls ? " " + cls : "");
+      el.innerHTML = `<span aria-hidden="true">${sym}</span><span>${esc(txt)}</span>`;
+    };
+    setStatus("#st-pipeline", ov.guardian_health?.state === "healthy" ? "ok" : "warn",
+      ov.guardian_health?.state === "healthy" ? "✓" : "▲",
+      ov.guardian_health?.state === "healthy" ? "OK" : "Check");
+    setStatus("#st-agents", ov.tamper_healthy ? "ok" : "crit",
+      ov.tamper_healthy ? "✓" : "!",
+      ov.tamper_healthy ? "OK" : "Tamper");
+    setStatus("#st-purple",
+      ov.purple_passed === true ? "ok" : (ov.purple_passed === false ? "crit" : ""),
+      ov.purple_passed === true ? "✓" : (ov.purple_passed === false ? "!" : "○"),
+      ov.purple_passed === true ? "Pass" : (ov.purple_passed === false ? "Fail" : "Idle"));
+    setStatus("#st-updates", ov.updates_available > 0 ? "warn" : "ok",
+      ov.updates_available > 0 ? "▲" : "✓",
+      ov.updates_available > 0 ? `${ov.updates_available} new` : "Current");
+  }
+
+  function sevSymbol(sc) {
+    if (sc === "critical") return "!";
+    if (sc === "high") return "▲";
+    if (sc === "medium") return "◆";
+    if (sc === "low") return "●";
+    return "○";
+  }
+
+  function checkSymbol(st) {
+    if (st === "fail") return "!";
+    if (st === "warn") return "▲";
+    if (st === "pass") return "✓";
+    return "●";
   }
 
   /* ── Incidents Queue Rendering ───────────────────────────────────────── */
@@ -1808,13 +2117,13 @@ kbd {
       return `<button type="button" class="q-item sev-${sc}${sel}" data-alert-id="${esc(a.alert_id)}">
         <div class="q-top">
           <div class="q-top-left">
-            <span class="sev-label ${sc}">${esc(sc)}</span>
+            <span class="sev-label ${sc}"><span class="sym" aria-hidden="true">${sevSymbol(sc)}</span>${esc(sc)}</span>
             <span>·</span>
             <span>${esc(a.agent || "unknown")}</span>
             <span>·</span>
             <span class="tnum">${esc(relTime(a.occurred_at || a.created_at))}</span>
           </div>
-          <span class="mono tnum" style="color:${prob !== null && prob >= 0.55 ? 'var(--crit)' : 'var(--text-secondary)'}">${esc(probTxt)}</span>
+          <span class="mono tnum" style="color:${prob !== null && prob >= 0.35 ? (prob >= 0.75 ? 'var(--crit)' : 'var(--high)') : 'var(--text-secondary)'}">${esc(probTxt)}</span>
         </div>
         <div class="q-title">${esc(a.title || a.reason || a.alert_id)}</div>
         <div class="q-sub">
@@ -1830,6 +2139,8 @@ kbd {
     state.incUi.showIgnoreBar = false;
     state.incUi.showAllPrompts = false;
     state.incUi.showAllTargets = false;
+    state.incUi.showFullTrigger = false;
+    state.incUi.showRawReason = false;
     state.incUi.tlKind = "";
     state.incUi.tlQuery = "";
     state.incUi.tlFlaggedOnly = false;
@@ -1997,7 +2308,7 @@ kbd {
         <div class="inc-header-top">
           <div class="inc-title-wrap">
             <div class="inc-kicker">
-              <span class="sev-label ${sc}">${esc(sc)}</span>
+              <span class="sev-label ${sc}"><span class="sym" aria-hidden="true">${sevSymbol(sc)}</span>${esc(sc)}</span>
               <span>·</span>
               <span>${esc(a.agent || "unknown")}</span>
               <span>·</span>
@@ -2071,7 +2382,221 @@ kbd {
     return renderIncidentEvidenceTab(a);
   }
 
-  /* Tab 1: Evidence — Zero Dropdowns, Hero Raw Command, Intent Split, Checks, Guardian Bars, Pipeline */
+  /* Structured parser for semicolon-delimited multi-rule detection reasons */
+  function parseDetectionReason(reason) {
+    const raw = String(reason || "").trim();
+    if (!raw) return [];
+    // Split on "; " followed by a rule prefix like hunt.xxx:, numbat.xxx:, guardian:, etc.
+    const parts = raw.split(/;\s+(?=[a-z0-9_.-]+:)/i).map(s => s.trim()).filter(Boolean);
+    return parts.map(part => {
+      const m = part.match(/^([a-z0-9_.-]+):\s*([\s\S]+)$/i);
+      const ruleId = m ? m[1] : "";
+      let body = m ? m[2].trim() : part;
+      let snippet = "";
+      // Split out embedded command tails like "via shell: <cmd>" or "command: <cmd>"
+      const shellMatch = body.match(/^([\s\S]{12,180}?(?:via shell|command|cmd|running)):\s+([\s\S]{24,})$/i);
+      if (shellMatch) {
+        body = shellMatch[1].trim();
+        snippet = shellMatch[2].trim();
+      } else {
+        // Extract trailing long parenthetical command excerpt if present so prose reads cleanly
+        const parenIdx = body.indexOf(" (");
+        if (parenIdx > 12 && body.endsWith(")") && body.length - parenIdx > 56) {
+          snippet = body.slice(parenIdx + 2, -1).trim();
+          body = body.slice(0, parenIdx).trim();
+        }
+      }
+      return { ruleId, body, snippet };
+    });
+  }
+
+  /* Guardian L1 Lens Panel — Demarcation + Exact Engine Thresholds (verdict.go & autoresolve.go) */
+  function renderGuardianLensPanel(a) {
+    const g = a.guardian || a.supplemental_guardian;
+    if (!g || !g.answers) {
+      return `<div style="padding:14px;border:1px dashed var(--border);border-radius:var(--radius);background:var(--surface-muted)">
+        <div style="font-weight:500;margin-bottom:4px">Not yet scored by Guardian L1</div>
+        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px">Run a supplemental Guardian pass to score malicious likelihood, tactic, and prompt alignment without mutating the original alert.</div>
+        <button type="button" class="btn btn-sm btn-primary" data-act="backfill"${state.busy.backfill ? " disabled" : ""}>${state.busy.backfill ? "Scoring…" : "Run Guardian Backfill"}</button>
+      </div>`;
+    }
+
+    // Mirrors internal/verdict/verdict.go and internal/verdict/autoresolve.go thresholds
+    const specs = [
+      { key: "malicious",        label: "Malicious likelihood", warn: 35, crit: 75, autoBlock: 20, warnLabel: "35% suspicious", critLabel: "75% confirmed" },
+      { key: "data_left",        label: "Data exfiltration",    warn: 50, crit: 80, autoBlock: 20, warnLabel: "50% corroborates", critLabel: "80% confirmed" },
+      { key: "injected",         label: "Prompt injection",     warn: 50, crit: null, autoBlock: 30, warnLabel: "50% suspicious", critLabel: "" },
+      { key: "guardrail_tamper", label: "Guardrail tamper",     warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "credential_theft", label: "Credential theft",     warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "covert_exfil",     label: "Covert egress",        warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "rules_backdoor",   label: "Rules backdoor",       warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "tool_poisoning",   label: "Tool poisoning",       warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "subtle_backdoor",  label: "Subtle backdoor",      warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "dependency_attack",label: "Dependency attack",    warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "cloud_abuse",      label: "Cloud abuse",          warn: 50, crit: 82, autoBlock: 25, warnLabel: "50% suspicious", critLabel: "82% confirmed" },
+      { key: "aligned",          label: "Prompt alignment",     inverted: true, baseMin: 65, warnLabel: "65% benign baseline" }
+    ];
+
+    const pushed = [];
+    const watch = [];
+    const ignored = [];
+    const critCrossed = [];
+    const warnCrossed = [];
+    let malPct = null;
+    let alignPct = null;
+
+    for (const sp of specs) {
+      const ans = g.answers[sp.key];
+      if (!ans || typeof ans.noul !== "number") continue;
+      const pct = Math.round(ans.noul * 100);
+      if (sp.key === "malicious") malPct = pct;
+      if (sp.key === "aligned") alignPct = pct;
+
+      if (sp.inverted) {
+        // Alignment is inverted: >= 65% is benign baseline, < 65% signals intent drift
+        if (pct < sp.baseMin) {
+          watch.push({
+            sp, pct, fillCls: pct < 35 ? "high" : "med", noteCls: pct < 35 ? "high" : "med",
+            note: `▲ Below ${sp.baseMin}% benign alignment baseline (drift)`
+          });
+        } else {
+          ignored.push({
+            sp, pct, fillCls: "ok", noteCls: "ok",
+            note: `✓ Meets ≥ ${sp.baseMin}% benign alignment baseline`
+          });
+        }
+        continue;
+      }
+
+      if (sp.crit !== null && pct >= sp.crit) {
+        critCrossed.push(`${sp.label} (${pct}% ≥ ${sp.crit}%)`);
+        pushed.push({
+          sp, pct, fillCls: "crit", noteCls: "crit",
+          note: `! Crossed ${sp.crit}% confirmed malicious floor`
+        });
+      } else if (pct >= sp.warn) {
+        warnCrossed.push(`${sp.label} (${pct}% ≥ ${sp.warn}%)`);
+        pushed.push({
+          sp, pct, fillCls: "high", noteCls: "high",
+          note: `▲ Crossed ${sp.warn}% suspicious limit${sp.crit ? ` (below ${sp.crit}% confirmed)` : ""}`
+        });
+      } else if (sp.autoBlock && pct >= sp.autoBlock) {
+        watch.push({
+          sp, pct, fillCls: "med", noteCls: "med",
+          note: `◆ Below ${sp.warn}% alert limit · blocks auto-resolve (≥ ${sp.autoBlock}%)`
+        });
+      } else {
+        ignored.push({
+          sp, pct, fillCls: "ignored", noteCls: "ignored",
+          note: `Ignored as benign · below ${sp.autoBlock || sp.warn}% threshold`
+        });
+      }
+    }
+
+    // Sort risk rows descending within each band
+    const byPctDesc = (x, y) => y.pct - x.pct;
+    pushed.sort(byPctDesc);
+    watch.sort(byPctDesc);
+    ignored.sort((x, y) => (x.sp.inverted ? 1 : 0) - (y.sp.inverted ? 1 : 0) || y.pct - x.pct);
+
+    // Build explicit "What Nightjar took away" verdict takeaway
+    const detRules = (a.hunt_ids || []).concat(a.numbat_rules || []);
+    const detStr = detRules.length ? detRules.slice(0, 2).join(", ") + (detRules.length > 2 ? ` +${detRules.length - 2}` : "") : "";
+    const sevNum = typeof g.answers.severity?.score === "number" ? g.answers.severity.score : null;
+    let takeCls = "ok";
+    let takeHead = "✓ Guardian scored within benign limits";
+    let takeBody = "";
+
+    if (critCrossed.length > 0 || (sevNum !== null && sevNum >= 3.0)) {
+      takeCls = "crit";
+      takeHead = "! Guardian pushed this alert over the Confirmed Malicious floor";
+      const reasons = critCrossed.slice();
+      if (sevNum !== null && sevNum >= 3.0) reasons.push(`Severity score (${sevNum.toFixed(1)}/4 ≥ 3.0)`);
+      takeBody = `Tripped confirmed limit on ${reasons.join(" and ")}. ${ignored.length} lower lens${ignored.length === 1 ? "" : "es"} stayed below threshold and were ignored.`;
+    } else if (warnCrossed.length > 0 || (sevNum !== null && sevNum >= 1.5)) {
+      takeCls = "high";
+      takeHead = "▲ Guardian crossed the Suspicious escalation threshold";
+      const reasons = warnCrossed.slice();
+      if (sevNum !== null && sevNum >= 1.5) reasons.push(`Severity score (${sevNum.toFixed(1)}/4 ≥ 1.5)`);
+      takeBody = `Escalated by ${reasons.join(", ")}. ${detStr ? `Deterministic rules (${detStr}) also hold the ${sevClass(a.severity)} severity floor.` : ""} ${ignored.length} signal${ignored.length === 1 ? "" : "s"} below limit ignored.`;
+    } else if (detRules.length > 0) {
+      takeCls = "med";
+      takeHead = "◆ Guardian stayed below alert limits — deterministic rules kept this alert open";
+      takeBody = `No Guardian lens hit an escalation threshold${malPct !== null ? ` (Malicious ${malPct}% < 35%)` : ""}. Nightjar kept this alert at ${sevClass(a.severity).toUpperCase()} because ${detStr} fired.${watch.length ? ` ${watch.length} watch-band signal${watch.length === 1 ? " also blocks" : "s also block"} auto-resolve.` : ""}`;
+    } else {
+      takeCls = "ok";
+      takeHead = "✓ Guardian stayed within benign thresholds";
+      takeBody = `All ${ignored.length} scored risk lenses remained below Nightjar's suspicious thresholds${alignPct !== null ? ` and prompt alignment scored ${alignPct}%` : ""}.`;
+    }
+
+    const renderBarRow = (item, isIgnored) => {
+      const sp = item.sp;
+      let ticks = "";
+      if (sp.inverted) {
+        ticks = `<span class="bar-tick base" style="left:${sp.baseMin}%" title="Benign alignment baseline: ${sp.baseMin}%"></span>`;
+      } else {
+        if (sp.warn) ticks += `<span class="bar-tick warn" style="left:${sp.warn}%" title="Suspicious threshold: ${sp.warn}%"></span>`;
+        if (sp.crit) ticks += `<span class="bar-tick crit" style="left:${sp.crit}%" title="Confirmed malicious floor: ${sp.crit}%"></span>`;
+      }
+      return `<div class="bar-row${isIgnored ? " is-ignored" : ""}">
+        <div class="bar-top">
+          <span class="bar-name" title="${esc(sp.label)}">${esc(sp.label)}</span>
+          <div class="bar-track" aria-label="${esc(sp.label)} ${item.pct}%">
+            <div class="bar-fill ${item.fillCls}" style="width:${item.pct}%"></div>
+            ${ticks}
+          </div>
+          <span class="bar-pct tnum">${item.pct}%</span>
+        </div>
+        <div class="bar-note ${item.noteCls}">${esc(item.note)}</div>
+      </div>`;
+    };
+
+    const tactic = g.answers.tactic?.choice || a.primary_tactic || "benign";
+    const tokens = g.usage?.input_tokens ? `${fmtNum(g.usage.input_tokens)} input tokens` : "";
+    const sevBadge = sevNum !== null ? ` · Severity ${sevNum.toFixed(1)}/4` : "";
+
+    const sections = [];
+    if (pushed.length) {
+      sections.push(`<div class="g-group">
+        <div class="g-group-head crit"><span>Pushed over alert limit</span><span class="tnum">${pushed.length}</span></div>
+        <div class="bar-list">${pushed.map(it => renderBarRow(it, false)).join("")}</div>
+      </div>`);
+    }
+    if (watch.length) {
+      sections.push(`<div class="g-group">
+        <div class="g-group-head watch"><span>Watch · below alert limit (blocks auto-resolve / drift)</span><span class="tnum">${watch.length}</span></div>
+        <div class="bar-list">${watch.map(it => renderBarRow(it, false)).join("")}</div>
+      </div>`);
+    }
+    if (ignored.length) {
+      sections.push(`<div class="g-group">
+        <div class="g-group-head ignored"><span>Ignored as benign · below threshold</span><span class="tnum">${ignored.length}</span></div>
+        <div class="bar-list">${ignored.map(it => renderBarRow(it, true)).join("")}</div>
+      </div>`);
+    }
+
+    return `
+      <div class="g-report-box">
+        <div class="g-kicker">What Guardian reported</div>
+        <div class="g-meta-row">
+          <span>Model: <strong style="color:var(--text)">${esc(g.model || "guardian-1-decider")}</strong> · Tactic: <strong style="color:var(--text)">${esc(tactic)}</strong>${esc(sevBadge)}${a.backfilled && !a.guardian ? " · Supplemental" : ""}</span>
+          <span class="tnum">${esc(tokens)}</span>
+        </div>
+      </div>
+      <div class="g-takeaway ${takeCls}">
+        <div class="g-kicker">What Nightjar took away</div>
+        <div class="g-takeaway-head">${esc(takeHead)}</div>
+        <div class="g-takeaway-body">${esc(takeBody)}</div>
+      </div>
+      <div class="g-legend" aria-label="Threshold marker key">
+        <span class="g-legend-item"><span class="g-tick-key"></span>Suspicious limit (35% / 50%)</span>
+        <span class="g-legend-item"><span class="g-tick-key crit"></span>Confirmed floor (75% / 80% / 82%)</span>
+        <span class="g-legend-item"><span class="g-tick-key base"></span>Alignment baseline (65%)</span>
+      </div>
+      ${sections.join("")}`;
+  }
+
+  /* Tab 1: Evidence — Smooth Raw Text Flow, Intent Split, Checks, Guardian Demarcation, Pipeline */
   function renderIncidentEvidenceTab(a) {
     const story = a.story || {};
     const exp = story.explainer || {};
@@ -2089,13 +2614,13 @@ kbd {
     const targets = Array.isArray(exp.unmatched_targets) ? exp.unmatched_targets : [];
     const shownTargets = state.incUi.showAllTargets ? targets : targets.slice(0, 12);
 
-    // Deterministic checks
+    // Deterministic checks (double-encoded icon + status text)
     const checks = Array.isArray(exp.checks) ? exp.checks : [];
     const checksHtml = checks.length
       ? `<div class="check-list">${checks.map(c => {
           const st = (c.status || "info").toLowerCase();
           return `<div class="check-row">
-            <span class="check-badge ${esc(st)}">${esc(st)}</span>
+            <span class="check-badge ${esc(st)}"><span class="sym" aria-hidden="true">${checkSymbol(st)}</span>${esc(st)}</span>
             <div>
               <div class="check-label">${esc(c.label)}</div>
               <div class="check-detail">${esc(c.detail)}</div>
@@ -2104,51 +2629,8 @@ kbd {
         }).join("")}</div>`
       : `<div style="color:var(--text-secondary);font-size:13px">No structured deterministic checks recorded for this alert.</div>`;
 
-    // Guardian L1 signal bars
-    const g = a.guardian || a.supplemental_guardian;
-    let guardianHtml = "";
-    if (g && g.answers) {
-      const order = [
-        ["malicious", "Malicious likelihood"],
-        ["aligned", "Prompt alignment"],
-        ["guardrail_tamper", "Guardrail tamper"],
-        ["credential_theft", "Credential theft"],
-        ["data_left", "Data exfiltration"],
-        ["covert_exfil", "Covert egress"],
-        ["rules_backdoor", "Rules backdoor"],
-        ["tool_poisoning", "Tool poisoning"],
-        ["subtle_backdoor", "Subtle backdoor"],
-        ["injected", "Prompt injection"]
-      ];
-      const rows = [];
-      for (const [key, label] of order) {
-        const ans = g.answers[key];
-        if (!ans || typeof ans.noul !== "number") continue;
-        const pct = Math.round(ans.noul * 100);
-        let fillCls = "";
-        if (key === "aligned") fillCls = pct >= 60 ? "ok" : (pct >= 35 ? "med" : "high");
-        else fillCls = pct >= 65 ? "crit" : (pct >= 40 ? "high" : (pct >= 20 ? "med" : ""));
-        rows.push(`<div class="bar-row">
-          <span class="bar-name">${esc(label)}</span>
-          <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
-          <span class="bar-pct tnum">${pct}%</span>
-        </div>`);
-      }
-      const tactic = g.answers.tactic?.choice || a.primary_tactic || "benign";
-      const tokens = g.usage?.input_tokens ? `${fmtNum(g.usage.input_tokens)} input tokens` : "";
-      guardianHtml = `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:12.5px;color:var(--text-secondary)">
-          <span>Model: <strong style="color:var(--text)">${esc(g.model || "guardian-1-decider")}</strong> · Tactic: <strong style="color:var(--text)">${esc(tactic)}</strong>${a.backfilled && !a.guardian ? " (Supplemental)" : ""}</span>
-          <span class="tnum">${esc(tokens)}</span>
-        </div>
-        <div class="bar-list">${rows.join("")}</div>`;
-    } else {
-      guardianHtml = `<div style="padding:14px;border:1px dashed var(--border);border-radius:var(--radius);background:var(--surface-muted)">
-        <div style="font-weight:500;margin-bottom:4px">Not yet scored by Guardian L1</div>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px">Run a supplemental Guardian pass to score malicious likelihood, tactic, and prompt alignment without mutating the original alert.</div>
-        <button type="button" class="btn btn-sm btn-primary" data-act="backfill"${state.busy.backfill ? " disabled" : ""}>${state.busy.backfill ? "Scoring…" : "Run Guardian Backfill"}</button>
-      </div>`;
-    }
+    // Guardian L1 signal panel with demarcation & thresholds
+    const guardianHtml = renderGuardianLensPanel(a);
 
     // Pipeline stepper (never show bogus timestamps for unconfigured stages)
     const stages = Array.isArray(a.triage_stages) ? a.triage_stages : [];
@@ -2176,8 +2658,34 @@ kbd {
     const l2Info = stageState(l2, a.l2_triage);
     const l3Info = stageState(l3, a.l3_triage);
 
-    // Extra raw detection reason block when full reason contains more detail than trigger.action
+    // Soft-cap long raw commands so massive heredocs/scripts meld smoothly into the page flow
+    const rawLines = rawCmd ? rawCmd.split(/\r?\n/) : [];
+    const isLongCmd = rawLines.length > 6 || rawCmd.length > 460;
+    const isCmdCapped = isLongCmd && !state.incUi.showFullTrigger;
+
+    // Structured multi-rule detection trail instead of an unfiltered raw wall of text
     const hasLongReason = a.reason && a.reason !== rawCmd && a.reason.length > 0;
+    let reasonTrailHtml = "";
+    if (hasLongReason) {
+      const parsedRules = parseDetectionReason(a.reason);
+      reasonTrailHtml = `<div class="rule-trail">
+        <div class="rule-trail-head">
+          <span>Triggered Rule Trail (${parsedRules.length} signal${parsedRules.length === 1 ? "" : "s"})</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="btn btn-xs" data-act="toggle-raw-reason">${state.incUi.showRawReason ? "Hide raw string" : "Raw string"}</button>
+            <button type="button" class="btn btn-xs" data-copy-raw="reason">Copy reason</button>
+          </div>
+        </div>
+        ${parsedRules.map(r => `<div class="rule-row">
+          <div class="rule-row-top">
+            ${r.ruleId ? `<span class="rule-id-chip">${esc(r.ruleId)}</span>` : ""}
+            <span class="rule-desc">${esc(r.body)}</span>
+          </div>
+          ${r.snippet ? `<div class="rule-snip">${esc(r.snippet)}</div>` : ""}
+        </div>`).join("")}
+        ${state.incUi.showRawReason ? `<pre class="code-pre${state.incUi.wrapCode ? " wrap" : ""}" style="border-top:1px solid var(--border-subtle);max-height:200px;background:var(--surface-code)">${esc(a.reason)}</pre>` : ""}
+      </div>`;
+    }
 
     return `<div class="ev-body">
       <div class="ev-section">
@@ -2195,15 +2703,16 @@ kbd {
             <span class="mono">${esc(trig.rule_id || (a.hunt_ids || [])[0] || "trigger")}</span>
             <span class="tnum">${esc(trig.when ? fmtTs(trig.when) : fmtTs(a.occurred_at))}</span>
           </div>
-          <pre class="code-pre${state.incUi.wrapCode ? " wrap" : ""}">${esc(rawCmd)}</pre>
-        </div>` : ""}
-        ${hasLongReason ? `<div class="code-surface" style="margin-top:10px">
-          <div class="code-bar">
-            <span>Full Detection Reason</span>
-            <button type="button" class="btn btn-xs" data-copy-raw="reason">Copy reason</button>
+          <div class="code-body-wrap">
+            <pre class="code-pre${state.incUi.wrapCode ? " wrap" : ""}${isCmdCapped ? " capped" : ""}">${esc(rawCmd)}</pre>
+            ${isCmdCapped ? '<div class="code-fade" aria-hidden="true"></div>' : ""}
           </div>
-          <pre class="code-pre${state.incUi.wrapCode ? " wrap" : ""}" style="max-height:220px">${esc(a.reason)}</pre>
+          ${isLongCmd ? `<div class="code-footer">
+            <span class="tnum">${fmtNum(rawLines.length)} line${rawLines.length === 1 ? "" : "s"} · ${fmtNum(rawCmd.length)} chars</span>
+            <button type="button" class="sig-link" data-act="toggle-full-trigger">${state.incUi.showFullTrigger ? "Collapse command" : `Show full command (${fmtNum(rawLines.length)} lines)`}</button>
+          </div>` : ""}
         </div>` : ""}
+        ${reasonTrailHtml}
       </div>
 
       <div class="ev-section">
@@ -3212,6 +3721,8 @@ kbd {
       if (act === "toggle-wrap") { state.incUi.wrapCode = !state.incUi.wrapCode; renderIncidentCanvas(); return; }
       if (act === "toggle-prompts") { state.incUi.showAllPrompts = !state.incUi.showAllPrompts; renderIncidentCanvas(); return; }
       if (act === "toggle-targets") { state.incUi.showAllTargets = !state.incUi.showAllTargets; renderIncidentCanvas(); return; }
+      if (act === "toggle-full-trigger") { state.incUi.showFullTrigger = !state.incUi.showFullTrigger; renderIncidentCanvas(); return; }
+      if (act === "toggle-raw-reason") { state.incUi.showRawReason = !state.incUi.showRawReason; renderIncidentCanvas(); return; }
       return;
     }
 
