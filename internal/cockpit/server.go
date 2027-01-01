@@ -952,9 +952,9 @@ func (s *Server) buildOverviewFresh(ctx context.Context) (OverviewResponse, bool
 	recordErr(covErr)
 	cacheStats, cacheErr := s.cfg.Store.CacheStats(ctx)
 	recordErr(cacheErr)
-	alerts, alertsErr := s.cfg.Store.ListAlerts(ctx, 200)
+	alerts, alertsErr := s.cfg.Store.ListAlerts(ctx, 500)
 	recordErr(alertsErr)
-	feedback, fbErr := s.cfg.Store.ListAlertFeedback(ctx, "", 200)
+	feedback, fbErr := s.cfg.Store.ListAlertFeedback(ctx, "", 500)
 	recordErr(fbErr)
 	gates, gatesErr := s.cfg.Store.ListGateEvents(ctx, 200)
 	recordErr(gatesErr)
@@ -1244,8 +1244,8 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	limit := 100
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			if n > 200 {
-				n = 200
+			if n > 500 {
+				n = 500
 			}
 			limit = n
 		}
@@ -1259,7 +1259,7 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	allFB, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 300)
+	allFB, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 500)
 	fbByAlert := make(map[string][]store.AlertFeedback)
 	for _, fb := range allFB {
 		fbByAlert[fb.AlertID] = append(fbByAlert[fb.AlertID], fb)
@@ -2394,8 +2394,8 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	gates, _ := s.cfg.Store.ListGateEvents(ctx, 30)
-	alerts, _ := s.cfg.Store.ListAlerts(ctx, 200)
-	feedback, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 50)
+	alerts, _ := s.cfg.Store.ListAlerts(ctx, 500)
+	feedback, _ := s.cfg.Store.ListAlertFeedback(ctx, "", 500)
 	cov, _ := s.cfg.Store.Coverage(ctx, s.now())
 	cacheStats, _ := s.cfg.Store.CacheStats(ctx)
 

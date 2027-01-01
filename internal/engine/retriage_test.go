@@ -344,3 +344,52 @@ func TestRetriageStoredOpenAlertsNilStore(t *testing.T) {
 		t.Fatal("expected error for nil store, got nil")
 	}
 }
+
+// TestRetriageTriageDisagreementNotAutoResolved verifies that a stored open
+// alert whose base verdict re-evaluates benign but carries an active triage
+// disagreement is never silently auto-resolved.
+func TestRetriageTriageDisagreementNotAutoResolved(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "nightjar.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	if _, err := st.AppendBatch(ctx, normalize.Batch{Events: []normalize.AgentEvent{
+		retriageTestEvent("td1", "ses_retriage_td", "ses_retriage_td", "tree_retriage_td", base, "file.read", "internal/main.go"),
+	}}); err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	// Stored Guardian scores elevated threat while L2 returns likely_benign ->
+	// ReconcileTriage sets TriageDisagreement=true.
+	decJSON := `{"model":"guardian-1-decider","answers":{"malicious":{"type":"noul","noul":0.85},"tactic":{"type":"choice","choice":"exfiltration"}}}`
+	l2JSON := `{"triage_disposition":"likely_benign","severity":"info","summary":"looks ok","confidence":0.9}`
+	if err := st.UpsertAlert(ctx, store.AlertRecord{
+		AlertID: "alt_retriage_td", SessionKey: "ses_retriage_td", SessionTreeID: "tree_retriage_td",
+		Agent: "claude-code", Verdict: "suspicious", Severity: "high",
+		Reason: "triage disagreement", HuntIDsJSON: `[]`,
+		DeciderJSON:      decJSON,
+		TriageL2JSON:     l2JSON,
+		ResolutionStatus: store.AlertResolutionOpen,
+		CreatedAt:        base, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("UpsertAlert: %v", err)
+	}
+
+	res, err := RetriageStoredOpenAlerts(ctx, st, 2000, true)
+	if err != nil {
+		t.Fatalf("RetriageStoredOpenAlerts: %v", err)
+	}
+	if res.Benign != 0 || res.AutoResolved != 0 || res.Updated != 0 || res.LeftOpen != 1 {
+		t.Fatalf("triage disagreement row must stay open: %+v", res)
+	}
+	row, ok, err := st.GetAlertByID(ctx, "alt_retriage_td")
+	if err != nil || !ok {
+		t.Fatalf("GetAlertByID: ok=%v err=%v", ok, err)
+	}
+	if row.ResolutionStatus != store.AlertResolutionOpen {
+		t.Fatalf("resolution_status = %q, want open", row.ResolutionStatus)
+	}
+}

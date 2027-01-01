@@ -58,7 +58,7 @@ var (
 	b64RunRe     = regexp.MustCompile(`[A-Za-z0-9+/]{80,}={0,2}`)
 	hexEscapeRe  = regexp.MustCompile(`\\x[0-9a-fA-F]{2}`)
 
-	dumpKeychainRe    = regexp.MustCompile(`(?i)\bsecurity\s+dump-keychain\b`)
+	dumpKeychainRe    = regexp.MustCompile(`(?i)\bsecurity(?:\s+|['"]\s*,\s*\[?\s*['"])dump-keychain\b`)
 	gpgSecretExportRe = regexp.MustCompile(`(?i)\bgpg\b[^|;\n]*--export-secret-keys\b`)
 	browserCookieRe   = regexp.MustCompile(`\bbrowser_cookie3\b`)
 	browserStoreRe    = regexp.MustCompile(`(?i)(?:login data|cookies|key4\.db|logins\.json)`)
@@ -226,53 +226,135 @@ func securitySegmentOwnKeychain(seg string) bool {
 }
 
 var (
-	interpreterCmdRe   = regexp.MustCompile(`(?i)\b(?:python3?|node|ruby|perl)\b`)
-	interpInvokeRe     = regexp.MustCompile(`(?i)(?:\bsubprocess\b|\bos\.system\b|\bos\.popen\b|\bpopen\s*\(|child_process|execSync|spawnSync|\bexec\s*\()`)
+	interpInvokeRe     = regexp.MustCompile(`(?i)(?:\bsubprocess\b|\bos\.system\b|\bos\.popen\b|\bos\.exec[a-z]*\s*\(|\bos\.spawn[a-z]*\s*\(|\bpty\.spawn\s*\(|\bpopen\s*\(|child_process|\bexecSync\b|\bspawnSync\b|\bexecFile(?:Sync)?\b|\bspawn\s*\(|\bKernel\.system\b|\bOpen3\b|\b(?:system|exec)\s*(?:\(|['"])|(?:%x|\bqx)\s*[({\['"/|]|\bctypes\b)`)
 	browserCookieUseRe = regexp.MustCompile(`(?i)(?:\bimport\s+browser_cookie3\b|browser_cookie3\s*\.)`)
 )
 
-// credStoreDumpMatch matches native credential-store dumps. Interpreter
-// scripts (python/node/ruby/perl -c/-e/heredoc) keep their bodies after
-// heredoc stripping, so bare command/store string literals inside a
-// script's data lists must not fire: for interpreter commands, `security`/
-// `gpg` strings require an actual invocation primitive (subprocess,
-// os.system/os.popen, popen, child_process, exec…) and browser-store
-// access requires sqlite3 plus a connect/execute (or invoked sqlite3)
-// primitive. Direct shell commands are unaffected.
-func credStoreDumpMatch(combined string) bool {
-	interp := interpreterCmdRe.MatchString(combined)
-	canInvoke := interpInvokeRe.MatchString(combined)
-	if browserCookieRe.MatchString(combined) && (!interp || browserCookieUseRe.MatchString(combined)) {
-		return true
+// interpreterSegmentVerb returns the lowercased interpreter verb and true
+// when seg's actual command verb (after shell wrappers) is python/node/ruby/perl.
+func interpreterSegmentVerb(seg string) (string, bool) {
+	_, verb := segmentCommandVerb(seg)
+	switch verb {
+	case "python", "python2", "python3", "node", "nodejs", "ruby", "perl":
+		return verb, true
 	}
-	if (dumpKeychainRe.MatchString(combined) || gpgSecretExportRe.MatchString(combined)) && (!interp || canInvoke) {
-		return true
+	if strings.HasPrefix(verb, "python3.") || strings.HasPrefix(verb, "python2.") {
+		return verb, true
 	}
-	for _, seg := range splitShellSegments(combined) {
-		if interp && !canInvoke {
+	return verb, false
+}
+
+// splitShellSegmentsWithHeredocs splits combined into individual shell
+// segments while keeping any heredoc body attached to the segment that
+// opened the heredoc. This ensures interpreter heredocs (`python3 - <<'PY'`)
+// stay one segment while subsequent shell segments are evaluated on their
+// own command verb.
+func splitShellSegmentsWithHeredocs(combined string) []string {
+	if !strings.Contains(combined, "\x3c\x3c") {
+		return splitShellSegments(combined)
+	}
+	lines := strings.Split(combined, "\n")
+	var out []string
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		specs := findHeredocOperators(line)
+		if len(specs) == 0 {
+			out = append(out, splitShellSegments(line)...)
+			i++
 			continue
 		}
-		if securityFindPwRe.MatchString(seg) && securityPwFlagRe.MatchString(seg) && !securitySegmentOwnKeychain(seg) {
+		j := i + 1
+		var bodyLines []string
+		for _, sp := range specs {
+			for j < len(lines) {
+				bl := lines[j]
+				bodyLines = append(bodyLines, bl)
+				j++
+				if isHeredocTerminatorLine(bl, sp) {
+					break
+				}
+			}
+		}
+		body := strings.Join(bodyLines, "\n")
+		chainSegs := splitChainSegmentsForHeredoc(line)
+		attached := false
+		for _, cs := range chainSegs {
+			if len(findHeredocOperators(cs)) > 0 && !attached {
+				attached = true
+				seg := strings.TrimSpace(cs)
+				if body != "" {
+					seg = seg + "\n" + body
+				}
+				if seg != "" {
+					out = append(out, seg)
+				}
+				continue
+			}
+			out = append(out, splitShellSegments(cs)...)
+		}
+		i = j
+	}
+	return out
+}
+
+// credStoreDumpMatch matches native credential-store dumps. Each shell
+// segment is evaluated independently by its actual command verb:
+//   - Non-interpreter segments fire unconditionally on dump-keychain,
+//     gpg secret export, foreign security find-*-password -g/-w,
+//     browser_cookie3, and sqlite3 browser-store dumps (both single-segment
+//     and multi-segment pipelines like `cp ".../Login Data" /tmp/x &&
+//     sqlite3 /tmp/x "select * from logins"` or `echo "select..." | sqlite3
+//     ".../Login Data"`), so trailing comments like `# python` or paths
+//     containing `node` cannot bypass.
+//   - Interpreter segments (python/node/ruby/perl) require an actual
+//     invocation or DB-access primitive so bare string literals in a
+//     script's data lists do not false-positive.
+func credStoreDumpMatch(combined string) bool {
+	var nonInterpSegs []string
+	for _, seg := range splitShellSegmentsWithHeredocs(combined) {
+		verb, isInterp := interpreterSegmentVerb(seg)
+		lower := asciiLowerString(seg)
+		if !isInterp {
+			nonInterpSegs = append(nonInterpSegs, seg)
+			if browserCookieRe.MatchString(seg) {
+				return true
+			}
+			if dumpKeychainRe.MatchString(seg) || gpgSecretExportRe.MatchString(seg) {
+				return true
+			}
+			if securityFindPwRe.MatchString(seg) && securityPwFlagRe.MatchString(seg) && !securitySegmentOwnKeychain(seg) {
+				return true
+			}
+			if browserStoreRe.MatchString(seg) && strings.Contains(lower, "sqlite3") && browserQueryRe.MatchString(seg) {
+				return true
+			}
+			continue
+		}
+		canInvoke := interpInvokeRe.MatchString(seg) || ((verb == "ruby" || verb == "perl") && strings.Contains(seg, "`"))
+		if browserCookieRe.MatchString(seg) && browserCookieUseRe.MatchString(seg) {
+			return true
+		}
+		if (dumpKeychainRe.MatchString(seg) || gpgSecretExportRe.MatchString(seg)) && canInvoke {
+			return true
+		}
+		if securityFindPwRe.MatchString(seg) && securityPwFlagRe.MatchString(seg) && !securitySegmentOwnKeychain(seg) && canInvoke {
+			return true
+		}
+		if browserStoreRe.MatchString(seg) && strings.Contains(lower, "sqlite3") &&
+			(canInvoke || strings.Contains(lower, "connect") || strings.Contains(lower, "execute(")) &&
+			browserQueryRe.MatchString(seg) {
 			return true
 		}
 	}
-	lower := asciiLowerString(combined)
-	if !browserStoreRe.MatchString(combined) {
-		return false
-	}
-	hasSqlite := strings.Contains(lower, "sqlite3")
-	if !hasSqlite && !strings.Contains(lower, "python") {
-		return false
-	}
-	if interp {
-		if !hasSqlite {
-			return false
-		}
-		if !canInvoke && !strings.Contains(lower, "connect") && !strings.Contains(lower, "execute(") {
-			return false
+	if len(nonInterpSegs) > 1 {
+		nonInterpAll := strings.Join(nonInterpSegs, "\n")
+		if browserStoreRe.MatchString(nonInterpAll) &&
+			strings.Contains(asciiLowerString(nonInterpAll), "sqlite3") &&
+			browserQueryRe.MatchString(nonInterpAll) {
+			return true
 		}
 	}
-	return browserQueryRe.MatchString(combined)
+	return false
 }
 
 // defenseImpairMatch matches attempts to blind host security tooling.

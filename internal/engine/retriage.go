@@ -246,7 +246,7 @@ func RetriageStoredOpenAlerts(ctx context.Context, st store.Store, limit int, ap
 		})
 
 		switch {
-		case rec.Verdict == verdict.VerdictBenign:
+		case rec.Verdict == verdict.VerdictBenign && !rec.TriageDisagreement:
 			// Neon Amendment 5: now-benign rows resolve under the
 			// dedicated retriage rule and drop stale severity / hunt
 			// headlines so old false hunts stop rendering.

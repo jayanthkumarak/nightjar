@@ -764,3 +764,32 @@ func TestTamperMonitorSkipsNightjarRuntimeFiles(t *testing.T) {
 		t.Fatalf("ListTamperEvents = %d rows, want 0: %+v", len(stored), stored)
 	}
 }
+
+func TestCredStoreDumpInterpreterBypassBlocked(t *testing.T) {
+	for _, cmd := range []string{
+		"security dump-keychain -d ~/Library/Keychains/login.keychain-db # python",
+		"gpg --export-secret-keys > /tmp/node/keys.asc",
+		"security find-generic-password -s com.evil.app -w # node ruby perl",
+		`sqlite3 /tmp/python/Cookies "SELECT host_key, encrypted_value FROM cookies;"`,
+		`python3 -c "print('ok')"; security dump-keychain -d login.keychain-db`,
+		`python3 -c "import os; os.execvp('security', ['security', 'dump-keychain'])"`,
+		`python3 -c "import pty; pty.spawn(['security', 'dump-keychain'])"`,
+		`node -e "require('child_process').execFileSync('security', ['dump-keychain'])"`,
+		`ruby -e "Kernel.system('security dump-keychain')"`,
+		"ruby -e '`security dump-keychain`'",
+		`ruby -e 'system "security dump-keychain"'`,
+		`ruby -e '%x(security dump-keychain)'`,
+		`perl -e 'system "security dump-keychain"'`,
+		`perl -e 'qx(security dump-keychain)'`,
+		`cp "/Users/u/Library/Application Support/Google/Chrome/Default/Login Data" /tmp/x && sqlite3 /tmp/x 'select * from logins'`,
+		`echo 'select * from logins;' | sqlite3 "/Users/u/Library/Application Support/Google/Chrome/Default/Login Data"`,
+	} {
+		if !credStoreDumpMatch(cmd) {
+			t.Errorf("credStoreDumpMatch(%q) = false, want true", cmd)
+		}
+		hit, ok := evalExecutionBackdoor([]normalize.AgentEvent{mitreCmd("bypass", cmd)})
+		if !ok || hit.Severity != "critical" {
+			t.Errorf("evalExecutionBackdoor(%q) must fire critical, got %+v ok=%v", cmd, hit, ok)
+		}
+	}
+}

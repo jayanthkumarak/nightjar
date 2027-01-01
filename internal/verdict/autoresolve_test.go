@@ -287,9 +287,42 @@ func TestEvaluateAutoResolveRule5WorkspaceLowRisk(t *testing.T) {
 			t.Fatalf("mal 0.60 with hit auto-resolved: %+v", out)
 		}
 	})
-	t.Run("zero hits mal 0.60 allowed via rule 3", func(t *testing.T) {
+	t.Run("zero hits safe-local mal 0.60 rejected (strict 0.55 ceiling)", func(t *testing.T) {
 		in := base()
 		in.Hits = nil
+		in.Decision.GuardianRawMalicious = 0.60
+		in.Decision.GuardianSpecialistPeak = 0.11
+		in.Decision.GuardianInjected = 0.24
+		in.Decision.GuardianDataLeft = 0.14
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("safe-local mal 0.60 with zero hits must not auto-resolve: %+v", out)
+		}
+	})
+	t.Run("zero hits safe-local mal 0.55 boundary rejected", func(t *testing.T) {
+		in := base()
+		in.Hits = nil
+		in.Decision.GuardianRawMalicious = 0.55
+		if out := EvaluateAutoResolve(in); out.AutoResolved {
+			t.Fatalf("safe-local mal 0.55 must not auto-resolve: %+v", out)
+		}
+	})
+	t.Run("zero hits safe-local mal 0.54 allowed via rule 5", func(t *testing.T) {
+		in := base()
+		in.Hits = nil
+		in.Decision.GuardianRawMalicious = 0.54
+		in.Decision.GuardianSpecialistPeak = 0.11
+		in.Decision.GuardianInjected = 0.24
+		in.Decision.GuardianDataLeft = 0.14
+		out := EvaluateAutoResolve(in)
+		if !out.AutoResolved || out.Rule != AutoResolveRuleGuardianWorkspaceLowRisk || out.Confidence != 0.89 {
+			t.Fatalf("out = %+v", out)
+		}
+	})
+	t.Run("zero hits read-only mal 0.60 allowed via rule 3", func(t *testing.T) {
+		in := base()
+		in.Hits = nil
+		in.ReadOnlyActions = true
+		in.SafeLocalActions = false
 		in.Decision.GuardianRawMalicious = 0.60
 		in.Decision.GuardianSpecialistPeak = 0.11
 		in.Decision.GuardianInjected = 0.24
@@ -302,6 +335,7 @@ func TestEvaluateAutoResolveRule5WorkspaceLowRisk(t *testing.T) {
 	t.Run("rule 3 rejects injected above ceiling", func(t *testing.T) {
 		in := base()
 		in.Hits = nil
+		in.ReadOnlyActions = true
 		in.Decision.GuardianRawMalicious = 0.60
 		in.Decision.GuardianSpecialistPeak = 0.11
 		in.Decision.GuardianInjected = 0.26

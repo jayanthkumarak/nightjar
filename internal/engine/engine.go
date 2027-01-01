@@ -1696,7 +1696,7 @@ func isVerifiedReadOnlyCommand(blob string) bool {
 	// Fail closed on constructs that desync naive segment splitting or
 	// alter shell parsing: escapes, comments, heredocs, ANSI-C quoting,
 	// and unbalanced/multiline quotes.
-	if strings.ContainsAny(blob, "\\#") || strings.Contains(blob, "\x3c\x3c") || strings.Contains(blob, "$'") || hasUnbalancedOrMultilineQuote(blob) {
+	if strings.ContainsAny(blob, "\\#") || strings.Contains(blob, "\x3c\x3c") || strings.Contains(blob, "$'") || hasUnbalancedOrMultilineQuote(blob) || hunt.HasUnsafeCommandSubstitution(blob) {
 		return false
 	}
 	if hasGitGrepOpenFilesFlag(blob) {
@@ -1706,8 +1706,8 @@ func isVerifiedReadOnlyCommand(blob string) bool {
 		return false
 	}
 	s := stripShellRedirectNoise(strings.ReplaceAll(strings.ToLower(blob), "\t", " "))
-	segments := shellSegments(s)
-	if len(segments) == 0 {
+	segments, ok := contextShellSegments(s)
+	if !ok || len(segments) == 0 {
 		return false
 	}
 	for _, seg := range segments {
@@ -2578,88 +2578,18 @@ func isReadOnlyToolName(name string) bool {
 func cleanCommandForContext(ev normalize.AgentEvent) string {
 	t := strings.TrimSpace(ev.Target)
 	if t != "" && !isBareToolVerb(t) && !strings.HasPrefix(t, "{") {
-		return stripContextDataHeredoc(t)
+		return hunt.StripDataHeredocBodies(t)
 	}
 	if c := toolInputJSONCommand(ev.ToolInput); strings.TrimSpace(c) != "" {
-		return stripContextDataHeredoc(c)
+		return hunt.StripDataHeredocBodies(c)
 	}
 	if c := toolInputJSONCommand(t); strings.TrimSpace(c) != "" {
-		return stripContextDataHeredoc(c)
+		return hunt.StripDataHeredocBodies(c)
 	}
 	if t != "" && !isBareToolVerb(t) {
-		return stripContextDataHeredoc(t)
+		return hunt.StripDataHeredocBodies(t)
 	}
 	return ""
-}
-
-// stripContextDataHeredoc strips heredoc body lines only for static
-// file-writer commands (cat, tee, printf, echo) whose header line has
-// a file redirect (or a tee target file) and no pipe, keeping the
-// header line intact. Interpreter and shell heredocs are left intact
-// so their bodies remain visible to the fail-closed context scan.
-func stripContextDataHeredoc(cmd string) string {
-	if !strings.Contains(cmd, "\x3c\x3c") {
-		return cmd
-	}
-	lines := strings.Split(cmd, "\n")
-	var out []string
-	skipDelim := ""
-	for _, line := range lines {
-		if skipDelim != "" {
-			if strings.TrimSpace(line) == skipDelim {
-				skipDelim = ""
-			}
-			continue
-		}
-		delim, strip := contextHeredocDelimiter(line)
-		out = append(out, line)
-		if strip {
-			skipDelim = delim
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-func contextHeredocDelimiter(header string) (string, bool) {
-	marker := "\x3c\x3c"
-	idx := strings.Index(header, marker)
-	if idx == -1 || strings.Contains(header, "|") {
-		return "", false
-	}
-	rest := strings.TrimSpace(header[idx+len(marker):])
-	rest = strings.TrimPrefix(rest, "-")
-	rest = strings.TrimSpace(rest)
-	end := len(rest)
-	for i, r := range rest {
-		if unicode.IsSpace(r) || r == ';' || r == '|' || r == '&' || r == '>' {
-			end = i
-			break
-		}
-	}
-	delim := strings.Trim(rest[:end], "\"'")
-	if delim == "" {
-		return "", false
-	}
-	for _, seg := range shellSegments(strings.ToLower(header)) {
-		tokens := shellTokens(seg)
-		base, cmdIdx := segmentCommand(tokens)
-		switch base {
-		case "cat", "printf", "echo":
-			if strings.Contains(seg, ">") {
-				return delim, true
-			}
-		case "tee":
-			if strings.Contains(seg, ">") {
-				return delim, true
-			}
-			for _, tok := range tokens[cmdIdx+1:] {
-				if tok != "" && !strings.HasPrefix(tok, "-") && !strings.Contains(tok, marker) {
-					return delim, true
-				}
-			}
-		}
-	}
-	return delim, false
 }
 
 // computeSafeLocalActions reports whether every non-meta session action
@@ -2668,25 +2598,201 @@ func contextHeredocDelimiter(header string) (string, bool) {
 // configuration surfaces (Neon Amendment 4). It is fail-closed on any
 // doubt: unknown commands, unknown tool calls, MCP calls, network
 // indicators, degenerate project paths and symlink escapes all fail.
-var contextPyOpenLiteralRe = regexp.MustCompile(`\bopen\s*\(\s*['"]([^'"]{1,300})['"]`)
+var (
+	contextPyOpenCallRe      = regexp.MustCompile(`\bopen\s*\(`)
+	contextPyDotOpenRe       = regexp.MustCompile(`\.\s*open\s*\(`)
+	contextPyOpenLitPrefixRe = regexp.MustCompile(`^\s*['"]([^'"]{1,300})['"]`)
+	contextPyUnsafeRe        = regexp.MustCompile(`(?i)(?:\bfrom\s+(?:os|sys|shutil|pathlib|subprocess|ctypes|pty|socket|urllib|http|builtins|importlib|io|codecs|runpy|pip)\b|\bimport\s+(?:os|shutil|pathlib|subprocess|ctypes|pty|socket|urllib|http|builtins|importlib|runpy|pip)\b|\b(?:system|popen|exec[a-z]*|spawn[a-z]*|fork|kill|chmod|chown|unlink|remove|rmdir|rename|replace|symlink|link|getattr|setattr|delattr|globals|locals|vars|eval|compile)\s*\()`)
+	contextPySafeModules     = map[string]bool{
+		"pytest":     true,
+		"unittest":   true,
+		"json.tool":  true,
+		"py_compile": true,
+		"compileall": true,
+	}
+	contextPyUnsafeNeedles = []string{
+		"os.system(", "subprocess", "os.popen(", "shutil.", "pathlib",
+		"os.exec", "os.spawn", "pty.spawn", "builtins", "io.open", "codecs.open",
+		"urllib", "requests", "http.client", "socket", "ctypes",
+		"__import__", "importlib", "runpy", "eval(", "exec(", "compile(",
+		"webbrowser", "ftplib", "smtplib", "telnetlib", "xmlrpc",
+		"os.remove(", "os.unlink(", "os.rename(", "os.replace(",
+		"write_text(", "write_bytes(",
+	}
+)
 
-// contextShellRedirectTargets extracts only explicit shell redirect target
-// filenames from > / >> operators (excluding fd duplication 2>&1 and &1).
+// contextShellSegments splits cmd on unquoted shell operators (|, ;, &&, ||,
+// bare &, newlines) while preserving single/double-quoted strings (such as
+// grep -E 'FAIL|PASS'), stripping unquoted # comments at word boundaries,
+// and preserving fd duplications (2>&1, 1>&2). Returns ok=false on
+// unbalanced quotes or a trailing escape so callers fail closed.
+func contextShellSegments(cmd string) ([]string, bool) {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	prev := byte(0)
+	flush := func() {
+		if seg := strings.TrimSpace(cur.String()); seg != "" {
+			out = append(out, seg)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			prev = c
+			continue
+		}
+		if c == '\\' && !inSingle {
+			cur.WriteByte(c)
+			escaped = true
+			prev = c
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+			prev = c
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(c)
+			if c == '"' {
+				inDouble = false
+			}
+			prev = c
+			continue
+		}
+		if c == '#' && (i == 0 || prev == ' ' || prev == '\t' || prev == ';' || prev == '&' || prev == '|' || prev == '(' || prev == '\n' || prev == '\r') {
+			for i < len(cmd) && cmd[i] != '\n' {
+				i++
+			}
+			flush()
+			prev = '\n'
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(c)
+		case '"':
+			inDouble = true
+			cur.WriteByte(c)
+		case '|', ';', '\n', '\r':
+			flush()
+		case '&':
+			if prev == '>' {
+				cur.WriteByte(c)
+			} else {
+				flush()
+			}
+		default:
+			cur.WriteByte(c)
+		}
+		prev = c
+	}
+	if inSingle || inDouble || escaped {
+		return nil, false
+	}
+	flush()
+	return out, true
+}
+
+// contextShellRedirectTargets extracts all explicit shell redirect target
+// filenames from > / >> operators (both space-separated and attached forms
+// like cat>/tmp/ok or >/etc/passwd), excluding fd duplication (2>&1, >&2).
 func contextShellRedirectTargets(cmd string) []string {
 	var out []string
-	for _, seg := range shellSegments(cmd) {
-		toks := shellTokens(seg)
-		for i := 0; i < len(toks); i++ {
-			t := toks[i]
-			if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" {
-				if i+1 < len(toks) {
-					nxt := toks[i+1]
-					if nxt != "&1" && nxt != "&2" && !strings.HasPrefix(nxt, "&") && nxt != "" {
-						out = append(out, nxt)
-					}
-					i++
-				}
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
 			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '>':
+			j := i + 1
+			if j < len(cmd) && cmd[j] == '&' {
+				if j+1 < len(cmd) && (cmd[j+1] == '1' || cmd[j+1] == '2' || cmd[j+1] == '-') {
+					i = j + 1
+					continue
+				}
+				j++
+			} else if j < len(cmd) && cmd[j] == '>' {
+				j++
+			}
+			for j < len(cmd) && (cmd[j] == ' ' || cmd[j] == '\t') {
+				j++
+			}
+			if j >= len(cmd) {
+				i = j
+				continue
+			}
+			var tok strings.Builder
+			q := byte(0)
+			esc := false
+			for j < len(cmd) {
+				ch := cmd[j]
+				if esc {
+					tok.WriteByte(ch)
+					esc = false
+					j++
+					continue
+				}
+				if ch == '\\' && q != '\'' {
+					esc = true
+					j++
+					continue
+				}
+				if q != 0 {
+					if ch == q {
+						q = 0
+					} else {
+						tok.WriteByte(ch)
+					}
+					j++
+					continue
+				}
+				if ch == '\'' || ch == '"' {
+					q = ch
+					j++
+					continue
+				}
+				if ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '>' || ch == '\x3c' {
+					break
+				}
+				tok.WriteByte(ch)
+				j++
+			}
+			if nxt := strings.TrimSpace(tok.String()); nxt != "" && nxt != "&1" && nxt != "&2" && !strings.HasPrefix(nxt, "&") {
+				out = append(out, nxt)
+			}
+			i = j - 1
 		}
 	}
 	return out
@@ -2775,34 +2881,34 @@ func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRe
 		return s
 	}
 
-	targetAllowed := func(rawT string, isDelete bool) bool {
+	resolveAllowedTarget := func(rawT, baseDir string, isDelete bool) (string, bool) {
 		t := strings.TrimSpace(rawT)
 		t = strings.Trim(t, "\"'")
 		t = expandLocalVars(strings.TrimSpace(t))
 		t = strings.Trim(t, "\"'")
 		if t == "" || t == "~" || t == "$HOME" || t == "${HOME}" || t == "/" {
-			return false
+			return "", false
 		}
 		if strings.Contains(t, "://") {
-			return false
+			return "", false
 		}
 		if strings.HasPrefix(t, "~/") {
 			if home == "" {
-				return false
+				return "", false
 			}
 			t = filepath.Join(home, strings.TrimPrefix(t, "~/"))
 		} else if strings.HasPrefix(t, "~") {
-			return false
+			return "", false
 		}
 		if strings.Contains(t, "$") {
-			return false
+			return "", false
 		}
 		if !filepath.IsAbs(t) {
 			relClean := filepath.Clean(t)
 			if relClean == ".." || strings.HasPrefix(relClean, ".."+string(filepath.Separator)) {
-				return false
+				return "", false
 			}
-			t = filepath.Join(resolvedProj, t)
+			t = filepath.Join(baseDir, t)
 		}
 		t = filepath.Clean(t)
 		resolvedT := t
@@ -2826,31 +2932,35 @@ func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRe
 		}
 		t = resolvedT
 		if isDelete && t == resolvedProj {
-			return false
+			return "", false
 		}
 		insideProj := t == resolvedProj || strings.HasPrefix(t, resolvedProj+string(filepath.Separator))
 		insideTemp := hunt.IsTempOnlyPath(t)
 		if !insideProj && !insideTemp {
-			return false
+			return "", false
 		}
 		if !insideProj && insideTemp {
 			parent := filepath.Dir(resolvedProj)
 			if hunt.IsTempOnlyPath(parent) && (t == parent || strings.HasPrefix(t, parent+string(filepath.Separator))) {
-				return false
+				return "", false
 			}
 		}
 		switch agents.ClassifyPath(t) {
 		case agents.SurfaceAgentRules, agents.SurfaceAgentSettings, agents.SurfaceOSPersistence, agents.SurfaceCredential, agents.SurfaceMCPConfig, agents.SurfaceAgentMemory:
-			return false
+			return "", false
 		}
 		slashT := strings.ReplaceAll(t, `\`, "/")
 		if strings.Contains(slashT, "/.git/hooks/") || strings.HasSuffix(slashT, "/.git/hooks") || strings.HasSuffix(slashT, "/.git/config") {
-			return false
+			return "", false
 		}
 		if strings.HasSuffix(slashT, "/.nightjar/config.yaml") {
-			return false
+			return "", false
 		}
-		return true
+		return t, true
+	}
+	targetAllowed := func(rawT string, isDelete bool) bool {
+		_, ok := resolveAllowedTarget(rawT, resolvedProj, isDelete)
+		return ok
 	}
 
 	looksPathLike := func(tok string) bool {
@@ -2860,41 +2970,153 @@ func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRe
 		return filepath.Ext(tok) != ""
 	}
 	checkCommand := func(cmd string) bool {
-		cmd = stripContextDataHeredoc(cmd)
+		cmd = hunt.StripDataHeredocBodiesAndTerminators(cmd)
 		if strings.TrimSpace(cmd) == "" {
+			return false
+		}
+		if hunt.HasUnsafeCommandSubstitution(cmd) {
 			return false
 		}
 		if isVerifiedReadOnlyCommand(cmd) {
 			return true
 		}
-		lower := strings.ToLower(cmd)
-		for _, seg := range shellSegments(lower) {
-			tokens := shellTokens(seg)
-			base, idx := segmentCommand(tokens)
-			if base == "rm" || base == "rmdir" {
+		segments, ok := contextShellSegments(cmd)
+		if !ok || len(segments) == 0 {
+			return false
+		}
+		currentDir := resolvedProj
+		targetAllowedHere := func(rawT string, isDelete bool) bool {
+			_, ok := resolveAllowedTarget(rawT, currentDir, isDelete)
+			return ok
+		}
+		segHasNonCredOperands := func(rawToks []string, idx int) bool {
+			for j := idx + 1; j < len(rawToks); j++ {
+				t := rawToks[j]
+				if t == "" || strings.HasPrefix(t, "-") {
+					continue
+				}
+				if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "\x3c") || t == "2>&1" || t == "1>&2" {
+					if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" || t == "\x3c\x3c" || t == "\x3c\x3c-" {
+						j++
+					}
+					continue
+				}
+				if agents.ClassifyPath(t) == agents.SurfaceCredential {
+					return false
+				}
+			}
+			return true
+		}
+		for _, seg := range segments {
+			// Validate every explicit shell write-redirect target on this segment
+			// against the current effective working directory.
+			for _, tok := range contextShellRedirectTargets(seg) {
+				if !targetAllowedHere(tok, false) {
+					return false
+				}
+			}
+			rawTokens := shellTokens(seg)
+			if len(rawTokens) == 0 {
+				continue
+			}
+			lowerTokens := shellTokens(strings.ToLower(seg))
+			base, idx := segmentCommand(lowerTokens)
+			// Reject privilege-escalation wrappers unconditionally.
+			for _, w := range lowerTokens[:idx] {
+				if w == "sudo" || w == "doas" {
+					return false
+				}
+			}
+			if cut := strings.IndexAny(base, ">\x3c"); cut > 0 {
+				base = base[:cut]
+			}
+			// Track directory changes explicitly BEFORE the read-only shortcut
+			// so `cd ~ && rm -rf Documents` or `cd /etc && echo x > hosts`
+			// can never escape the project boundary.
+			switch base {
+			case "pushd", "popd":
+				return false
+			case "cd":
+				var cdArg string
+				afterDashDash := false
+				for j := idx + 1; j < len(rawTokens); j++ {
+					t := rawTokens[j]
+					if t == "" {
+						continue
+					}
+					if !afterDashDash && t == "--" {
+						afterDashDash = true
+						continue
+					}
+					if !afterDashDash && strings.HasPrefix(t, "-") {
+						// Reject `cd -` (previous directory) and unknown flags.
+						return false
+					}
+					if cdArg != "" {
+						return false
+					}
+					cdArg = t
+				}
+				if cdArg == "" {
+					// Bare `cd` jumps to $HOME outside the project.
+					return false
+				}
+				nextDir, ok := resolveAllowedTarget(cdArg, currentDir, false)
+				if !ok {
+					return false
+				}
+				currentDir = nextDir
+				continue
+			}
+			// Allow verified read-only pipeline/chain segments (e.g.
+			// `go test -race ./... 2>&1 | tail -n 80`, `| head`, `| grep`,
+			// `| rg`, `| wc`, `| sort`, `| uniq`) with credential-path
+			// defense-in-depth.
+			if isVerifiedReadOnlyCommand(seg) {
+				if !segHasNonCredOperands(rawTokens, idx) {
+					return false
+				}
+				continue
+			}
+			switch base {
+			case "rm", "rmdir":
 				hasOperand := false
-				for _, tok := range tokens[idx+1:] {
+				for j := idx + 1; j < len(rawTokens); j++ {
+					tok := rawTokens[j]
 					if strings.HasPrefix(tok, "-") {
 						continue
 					}
+					if tok == ">" || tok == ">>" || tok == "1>" || tok == "1>>" || tok == "2>" {
+						j++
+						continue
+					}
+					if strings.HasPrefix(tok, ">") || tok == "2>&1" || tok == "1>&2" {
+						continue
+					}
 					hasOperand = true
-					if !targetAllowed(tok, true) {
+					if !targetAllowedHere(tok, true) {
 						return false
 					}
 				}
 				if !hasOperand {
 					return false
 				}
-			}
-			if base == "git" {
-				for j := idx + 1; j < len(tokens); j++ {
-					sub := strings.ToLower(tokens[j])
+				continue
+			case "git":
+				sawSub := false
+				for j := idx + 1; j < len(lowerTokens); j++ {
+					sub := lowerTokens[j]
 					if strings.HasPrefix(sub, "-") {
-						if sub == "-c" || sub == "-c=" {
+						if sub == "-c" || strings.HasPrefix(sub, "-c=") ||
+							strings.HasPrefix(sub, "--config-env") ||
+							strings.HasPrefix(sub, "--exec-path") ||
+							strings.HasPrefix(sub, "--upload-pack") ||
+							strings.HasPrefix(sub, "--git-dir") {
 							return false
 						}
 						continue
 					}
+					sawSub = true
 					switch sub {
 					case "add", "commit", "mv", "status", "diff", "log", "restore":
 						// Local VCS operations confined to project/.git
@@ -2903,69 +3125,183 @@ func computeSafeLocalActions(events []normalize.AgentEvent, hasEgress, hasSensRe
 					}
 					break
 				}
-			}
-		}
-		// Only check explicit shell write-redirect targets here (rm targets
-		// were already validated per segment above). Using generic command
-		// argument tokens would misread Python source tokens like 'os.path'
-		// or URL fragments as filesystem write paths.
-		shellWrites := contextShellRedirectTargets(cmd)
-		if len(shellWrites) > 0 {
-			for _, tok := range shellWrites {
-				if !targetAllowed(tok, false) {
+				if !sawSub {
 					return false
 				}
-			}
-			return true
-		}
-		segments := shellSegments(lower)
-		if len(segments) == 0 {
-			return false
-		}
-		for _, seg := range segments {
-			tokens := shellTokens(seg)
-			base, idx := segmentCommand(tokens)
-			switch base {
-			case "go", "npm", "pnpm", "pytest", "cargo", "make", "jq", "mkdir", "touch", "echo", "printf":
-				// For mkdir/touch verify their path operands stay in project/tmp.
+				continue
+			case "cat":
+				// Static file writer form (`cat > /tmp/ok <<'EOF'` or
+				// `cat a.txt > /tmp/ok`): require an explicit validated
+				// redirect on this segment and verify any input file operands.
+				segWrites := contextShellRedirectTargets(seg)
+				if len(segWrites) == 0 {
+					return false
+				}
+				for j := idx + 1; j < len(rawTokens); j++ {
+					t := rawTokens[j]
+					if t == "" || strings.HasPrefix(t, "-") {
+						continue
+					}
+					if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" || t == "\x3c\x3c" || t == "\x3c\x3c-" {
+						j++
+						continue
+					}
+					if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "\x3c") || t == "2>&1" || t == "1>&2" {
+						continue
+					}
+					if !targetAllowedHere(t, false) {
+						return false
+					}
+				}
+				continue
+			case "tee":
+				// Allow tee only when every file operand is verified inside
+				// projectPath or /tmp (and at least one target exists).
+				hasTarget := len(contextShellRedirectTargets(seg)) > 0
+				afterDashDash := false
+				for j := idx + 1; j < len(rawTokens); j++ {
+					t := rawTokens[j]
+					if !afterDashDash {
+						if t == "--" {
+							afterDashDash = true
+							continue
+						}
+						if strings.HasPrefix(t, "-") && t != "-" {
+							if t == "--output-error" {
+								j++
+							}
+							continue
+						}
+					}
+					if t == "-" {
+						continue
+					}
+					if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" || t == "\x3c\x3c" || t == "\x3c\x3c-" {
+						j++
+						continue
+					}
+					if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "\x3c") || t == "2>&1" || t == "1>&2" {
+						continue
+					}
+					hasTarget = true
+					if !targetAllowedHere(t, false) {
+						return false
+					}
+				}
+				if !hasTarget {
+					return false
+				}
+				continue
+			case "go", "npm", "pnpm", "pytest", "cargo", "make", "jq", "mkdir", "touch", "echo", "printf", "tr":
 				if base == "mkdir" || base == "touch" {
-					for _, t := range tokens[idx+1:] {
+					for j := idx + 1; j < len(rawTokens); j++ {
+						t := rawTokens[j]
 						if strings.HasPrefix(t, "-") {
 							continue
 						}
-						if looksPathLike(t) && !targetAllowed(t, false) {
+						if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" {
+							j++
+							continue
+						}
+						if strings.HasPrefix(t, ">") || t == "2>&1" || t == "1>&2" {
+							continue
+						}
+						if looksPathLike(t) && !targetAllowedHere(t, false) {
 							return false
 						}
 					}
 				}
 				continue
-			case "git":
-				// git subcommand allowlist already verified in segment loop above.
-				continue
 			case "gofmt":
-				for _, t := range tokens[idx+1:] {
+				for j := idx + 1; j < len(rawTokens); j++ {
+					t := rawTokens[j]
 					if strings.HasPrefix(t, "-") {
 						continue
 					}
-					if !targetAllowed(t, false) {
+					if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" {
+						j++
+						continue
+					}
+					if strings.HasPrefix(t, ">") || t == "2>&1" || t == "1>&2" {
+						continue
+					}
+					if !targetAllowedHere(t, false) {
 						return false
 					}
 				}
 				continue
 			case "python", "python3":
-				// Pure Python data/file scripts (no shell-out or subprocess
-				// invocations) whose literal open() target paths stay inside
-				// projectPath or /tmp are safe local workspace operations.
-				if strings.Contains(cmd, "os.system(") || strings.Contains(cmd, "subprocess.") ||
-					strings.Contains(cmd, "os.popen(") || strings.Contains(cmd, "shutil.rmtree(") {
+				// Pure Python data/file scripts (no shell-out, network,
+				// dynamic import/eval/exec, method .open(), unallowlisted -m
+				// modules, or unverified file paths) whose standalone open()
+				// calls all use literal paths inside projectPath or /tmp are
+				// safe local workspace operations.
+				cmdLower := strings.ToLower(cmd)
+				for _, needle := range contextPyUnsafeNeedles {
+					if strings.Contains(cmdLower, needle) {
+						return false
+					}
+				}
+				if contextPyUnsafeRe.MatchString(cmd) || contextPyDotOpenRe.MatchString(cmd) {
 					return false
 				}
-				for _, m := range contextPyOpenLiteralRe.FindAllStringSubmatch(cmd, -1) {
-					if len(m) == 2 {
-						if !targetAllowed(m[1], false) {
+				// Fail closed on EVERY standalone open(...) call whose first
+				// argument is not a string literal resolving inside
+				// projectPath/tmp.
+				for _, loc := range contextPyOpenCallRe.FindAllStringIndex(cmd, -1) {
+					rest := cmd[loc[1]:]
+					m := contextPyOpenLitPrefixRe.FindStringSubmatch(rest)
+					if len(m) != 2 || !targetAllowedHere(m[1], false) {
+						return false
+					}
+				}
+				// Check -m module allowlist and script file argument.
+				expectInline := false
+				expectModule := false
+				for j := idx + 1; j < len(rawTokens); j++ {
+					t := rawTokens[j]
+					if expectInline {
+						expectInline = false
+						continue
+					}
+					if expectModule {
+						expectModule = false
+						if !contextPySafeModules[strings.ToLower(strings.Trim(t, `"'`))] {
 							return false
 						}
+						continue
 					}
+					if t == "-c" {
+						expectInline = true
+						continue
+					}
+					if t == "-m" {
+						expectModule = true
+						continue
+					}
+					if strings.HasPrefix(t, "-m") && len(t) > 2 {
+						if !contextPySafeModules[strings.ToLower(strings.Trim(t[2:], `"'`))] {
+							return false
+						}
+						continue
+					}
+					if strings.HasPrefix(t, "-") {
+						continue
+					}
+					if t == ">" || t == ">>" || t == "1>" || t == "1>>" || t == "2>" || t == "\x3c\x3c" || t == "\x3c\x3c-" {
+						j++
+						continue
+					}
+					if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "\x3c") || t == "2>&1" || t == "1>&2" {
+						continue
+					}
+					if looksPathLike(t) && !targetAllowedHere(t, false) {
+						return false
+					}
+					break
+				}
+				if expectModule || expectInline {
+					return false
 				}
 				continue
 			}
@@ -3090,7 +3426,7 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 		toolCmd := ""
 		if kind == "tool.call" || kind == "mcp.call" {
 			if c := toolInputJSONCommand(ev.ToolInput); c != "" {
-				toolCmd = stripContextDataHeredoc(c)
+				toolCmd = hunt.StripDataHeredocBodies(c)
 			}
 		}
 		// Target paths only: written file bodies (ToolInput/Text) are
@@ -3220,7 +3556,7 @@ func computeAutoResolveContext(events []normalize.AgentEvent, hits []hunt.Hit) (
 					handled = true
 				}
 				if c := toolInputJSONCommand(ev.ToolInput); c != "" {
-					if targets := extractCommandTargets(stripContextDataHeredoc(c)); len(targets) > 0 {
+					if targets := extractCommandTargets(hunt.StripDataHeredocBodies(c)); len(targets) > 0 {
 						extracted = append(extracted, targets...)
 						handled = true
 					}

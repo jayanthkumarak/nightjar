@@ -147,7 +147,7 @@ func EvaluateAutoResolve(in AutoResolveInput) AutoResolveOutcome {
 		in.Decision.GuardianRawMalicious < 0.65 &&
 		0.25 > in.Decision.GuardianInjected &&
 		0.15 > in.Decision.GuardianDataLeft &&
-		(in.ReadOnlyActions || in.PromptTargetsMatched || in.SafeLocalActions) {
+		(in.ReadOnlyActions || in.PromptTargetsMatched) {
 		return AutoResolveOutcome{
 			AutoResolved: true,
 			Rule:         AutoResolveRuleGuardianBenignTopicOnly,
@@ -172,16 +172,16 @@ func EvaluateAutoResolve(in AutoResolveInput) AutoResolveOutcome {
 
 	// Rule 5: verified workspace-local low-risk actions. Hard guards above
 	// already guarantee non-floor low/medium severity; tactic must be
-	// strictly benign (no guardrails_disabled carve-out).
-	malCeilingOK := (len(in.Hits) == 0 && 0.65 > in.Decision.GuardianRawMalicious) ||
-		(len(in.Hits) > 0 && 0.55 > in.Decision.GuardianRawMalicious)
+	// strictly benign (no guardrails_disabled carve-out) and raw malicious
+	// strictly below 0.55 for both zero-hit and non-floor hit sessions
+	// (Neon Amendment 5).
 	if in.SafeLocalActions &&
 		len(in.Signals) == 0 &&
 		strings.EqualFold(in.Decision.GuardianTactic, "benign") &&
+		0.55 > in.Decision.GuardianRawMalicious &&
 		0.12 > in.Decision.GuardianSpecialistPeak &&
 		0.25 > in.Decision.GuardianInjected &&
-		0.15 > in.Decision.GuardianDataLeft &&
-		malCeilingOK {
+		0.15 > in.Decision.GuardianDataLeft {
 		return AutoResolveOutcome{
 			AutoResolved: true,
 			Rule:         AutoResolveRuleGuardianWorkspaceLowRisk,
