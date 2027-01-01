@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	AutoResolveRuleMode2SuppressFP         = "mode2_guardian_suppress_fp"
-	AutoResolveRuleGuardianL2Consensus     = "guardian_l2_benign_consensus"
-	AutoResolveRuleGuardianBenignTopicOnly = "guardian_benign_topic_only"
-	AutoResolveRulePromptAlignedLowMedHunt = "prompt_aligned_low_med_hunt"
+	AutoResolveRuleMode2SuppressFP          = "mode2_guardian_suppress_fp"
+	AutoResolveRuleGuardianL2Consensus      = "guardian_l2_benign_consensus"
+	AutoResolveRuleGuardianBenignTopicOnly  = "guardian_benign_topic_only"
+	AutoResolveRulePromptAlignedLowMedHunt  = "prompt_aligned_low_med_hunt"
 	AutoResolveRuleGuardianWorkspaceLowRisk = "guardian_workspace_low_risk"
 )
 

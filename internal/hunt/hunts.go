@@ -1329,6 +1329,276 @@ func isPureTextSearchCmd(cmd string) bool {
 	return true
 }
 
+func isTextSearchLongValueFlag(name string) bool {
+	switch name {
+	case "--include", "--exclude", "--exclude-dir", "--exclude-from", "--regexp", "--pattern", "--file", "--max-count", "--context", "--after-context", "--before-context", "--max-columns", "--max-depth", "--max-filesize", "--glob", "--type", "--type-not", "--encoding", "--threads", "--label", "--device", "--binary-files", "--pre", "--pre-glob":
+		return true
+	}
+	return false
+}
+
+func isTextSearchShortValueFlag(c byte) bool {
+	switch c {
+	case 'e', 'f', 'A', 'B', 'C', 'm', 'M', 'g', 't', 'T', 'd', 'D', 'j':
+		return true
+	}
+	return false
+}
+
+// shellTokenizePreserveEmpty tokenizes like shellTokenize but keeps
+// empty quoted arguments (`""`/`”`) as empty tokens, so an empty grep
+// pattern is not mistaken for the first path operand.
+func shellTokenizePreserveEmpty(segment string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped, started := false, false, false, false
+	flush := func() {
+		if started {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+			started = false
+		}
+	}
+	for _, r := range segment {
+		if escaped {
+			cur.WriteRune(r)
+			started = true
+			escaped = false
+			continue
+		}
+		if r == '\\' && !inSingle {
+			escaped = true
+			started = true
+			continue
+		}
+		switch {
+		case inSingle:
+			started = true
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+		case inDouble:
+			started = true
+			if r == '"' {
+				inDouble = false
+			} else {
+				cur.WriteRune(r)
+			}
+		default:
+			switch r {
+			case '\'':
+				inSingle = true
+				started = true
+			case '"':
+				inDouble = true
+				started = true
+			case ' ', '\t', '\r', '\n':
+				flush()
+			default:
+				cur.WriteRune(r)
+				started = true
+			}
+		}
+	}
+	flush()
+	return tokens
+}
+
+func isRedirectToken(t string) bool {
+	if strings.HasPrefix(t, ">") {
+		return true
+	}
+	j := 0
+	for j != len(t) && t[j] >= '0' && '9' >= t[j] {
+		j++
+	}
+	return j > 0 && j != len(t) && t[j] == '>'
+}
+
+// textSearchPathOperands returns the non-flag path operands of one
+// grep/rg segment: tokens after the pattern argument. The pattern is
+// the `-e` value, the `-f` pattern file, or the first non-flag token;
+// flag values for common value-taking flags are skipped cleanly.
+func textSearchPathOperands(seg string) []string {
+	rawToks := shellTokenizePreserveEmpty(seg)
+	lowerToks := make([]string, len(rawToks))
+	for i, t := range rawToks {
+		base := t
+		if idx := strings.LastIndexByte(t, '/'); idx >= 0 {
+			base = t[idx+1:]
+		}
+		lowerToks[i] = strings.ToLower(base)
+	}
+	idx := skipShellWrappers(lowerToks, 0)
+	if idx >= len(lowerToks) {
+		return nil
+	}
+	verb := lowerToks[idx]
+	if verb != "grep" && verb != "rg" {
+		return nil
+	}
+	patternSeen := false
+	var operands []string
+	for i := idx + 1; len(rawToks) > i; {
+		t := rawToks[i]
+		if t == "--" {
+			i++
+			for ; i != len(rawToks); i++ {
+				if !patternSeen {
+					patternSeen = true
+					continue
+				}
+				operands = append(operands, rawToks[i])
+			}
+			break
+		}
+		if t == ">" || t == ">>" {
+			i += 2
+			continue
+		}
+		if isRedirectToken(t) {
+			i++
+			continue
+		}
+		lt := strings.ToLower(t)
+		if strings.HasPrefix(lt, "--") {
+			name := lt
+			hasEq := strings.Contains(lt, "=")
+			if hasEq {
+				name = lt[:strings.IndexByte(lt, '=')]
+			}
+			if isTextSearchLongValueFlag(name) {
+				if name == "--regexp" || name == "--pattern" || name == "--file" {
+					patternSeen = true
+				}
+				if hasEq {
+					i++
+				} else {
+					i += 2
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		if len(t) > 1 && t[0] == '-' && t != "-" {
+			consumeNext := false
+			chars := t[1:]
+			for pos := 0; pos != len(chars); pos++ {
+				c := chars[pos]
+				if isTextSearchShortValueFlag(c) {
+					if c == 'e' || c == 'f' {
+						patternSeen = true
+					}
+					if pos+1 == len(chars) {
+						consumeNext = true
+					}
+					break
+				}
+			}
+			i++
+			if consumeNext {
+				i++
+			}
+			continue
+		}
+		if !patternSeen {
+			patternSeen = true
+			i++
+			continue
+		}
+		operands = append(operands, t)
+		i++
+	}
+	return operands
+}
+
+// isCredentialSearchOperand reports whether a grep/rg path operand
+// points at credential material: a sensitive-path match, a credential
+// surface classification, or a bare credential directory such as
+// ~/.ssh/ that carries no basename for the path regexes to match.
+func isCredentialSearchOperand(t string) bool {
+	p := strings.TrimSpace(strings.Trim(t, "\"'`"))
+	if p == "" || p == "-" {
+		return false
+	}
+	if matchSensitivePath(p) {
+		return true
+	}
+	lower := asciiLowerString(strings.ReplaceAll(p, "\\", "/"))
+	for _, frag := range []string{".ssh/", ".aws/", ".gnupg/", ".kube/", ".config/gh/"} {
+		if strings.Contains(lower, frag) {
+			return true
+		}
+	}
+	for _, suf := range []string{"/.ssh", "/.aws", "/.gnupg", "/.kube"} {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	switch lower {
+	case ".ssh", ".aws", ".gnupg", ".kube":
+		return true
+	}
+	return false
+}
+
+// isSafeTextSearchCmd reports whether every shell segment is a grep/rg
+// invocation whose path operands are all non-sensitive, so a pattern
+// merely mentioning a credential name (grep -rn "auth.json" internal/)
+// is a safe search while grep -r "" ~/.ssh/ is not.
+func isSafeTextSearchCmd(cmd string) bool {
+	segments := splitShellSegments(cmd)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		toks := lowerShellTokens(seg)
+		idx := skipShellWrappers(toks, 0)
+		if idx >= len(toks) {
+			return false
+		}
+		verb := toks[idx]
+		if verb != "grep" && verb != "rg" {
+			return false
+		}
+		if verb == "rg" {
+			for _, t := range rawLowerTokens(seg) {
+				if t == "--pre" || t == "--pre-glob" || strings.HasPrefix(t, "--pre=") || strings.HasPrefix(t, "--pre-glob=") {
+					return false
+				}
+			}
+		}
+		for _, op := range textSearchPathOperands(seg) {
+			if isCredentialSearchOperand(op) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasSensitiveGrepOperand(cmd string) bool {
+	for _, seg := range splitShellSegments(cmd) {
+		toks := lowerShellTokens(seg)
+		idx := skipShellWrappers(toks, 0)
+		if idx >= len(toks) {
+			continue
+		}
+		if toks[idx] != "grep" && toks[idx] != "rg" {
+			continue
+		}
+		for _, op := range textSearchPathOperands(seg) {
+			if isCredentialSearchOperand(op) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isDirLikeWriteDest reports whether a copy/link destination denotes a
 // directory (trailing slash or a known directory such as a .ssh dir or
 // sudoers.d), so the effective file target is dest/basename(src).

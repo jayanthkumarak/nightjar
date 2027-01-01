@@ -1994,6 +1994,7 @@ func TestCockpitAlertsSupplementalEnrichment(t *testing.T) {
 		t.Fatalf("guardian story lacks supplemental wording: %q", gs.Story)
 	}
 }
+
 // TestIntentDriftBadgeGate pins the R7 gate: low alignment alone never
 // badges Intent Drift on benign-tactic, low-malicious, or auto-resolved
 // alerts; a live non-benign alert with low alignment does.

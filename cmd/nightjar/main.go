@@ -992,6 +992,33 @@ func cmdWatch(args []string) error {
 		if *openBrowser {
 			openLocalURL("http://" + *cockpitAddr)
 		}
+		// Offline historical re-triage in the background (0ms added
+		// startup latency): re-evaluate stored open alerts under current
+		// rules with a 45s-capped context derived from the watch context.
+		// The deferred join here is registered after defer st.Close(), so
+		// LIFO order runs it first at return: the goroutine cancels and
+		// finishes (retriage checks ctx.Err() per alert, and never
+		// touches st after cancellation) before the store closes.
+		retriCtx, cancelRetri := context.WithTimeout(ctx, 45*time.Second)
+		retriDone := make(chan struct{})
+		go func() {
+			defer close(retriDone)
+			defer cancelRetri()
+			res, rerr := engine.RetriageStoredOpenAlerts(retriCtx, st, 2000, true)
+			if rerr != nil {
+				if retriCtx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "retriage: %v\n", rerr)
+				}
+				return
+			}
+			fmt.Printf("retriage: scanned=%d benign=%d auto_resolved=%d updated=%d left_open=%d human_locked=%d\n",
+				res.Scanned, res.Benign, res.AutoResolved, res.Updated, res.LeftOpen, res.HumanLocked)
+			ck.Broadcast("overview", nil)
+		}()
+		defer func() {
+			cancelRetri()
+			<-retriDone
+		}()
 	}
 
 	updMgr.StartLoop(ctx, func(rep updater.Report) {
@@ -2190,6 +2217,53 @@ func cmdAlerts(args []string) error {
 		}
 		fmt.Printf("[%s]%s %s | %s | %s | %s\n",
 			strings.ToUpper(a.Severity), flagTag, a.Verdict, a.SessionKey, a.Agent, a.Reason)
+	}
+	return nil
+}
+
+func cmdRetriage(args []string) error {
+	_, defDB, _ := defaultPaths()
+	fs := flag.NewFlagSet("retriage", flag.ContinueOnError)
+	dbPath := fs.String("db", defDB, "SQLite database path")
+	apply := fs.Bool("apply", false, "Apply auto-resolutions (default is dry-run preview)")
+	limit := fs.Int("limit", 2000, "Maximum open alerts to re-evaluate")
+	asJSON := fs.Bool("json", false, "Emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("nightjar retriage takes no arguments (got %q)", fs.Arg(0))
+	}
+	st, err := store.OpenSQLite(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	res, err := engine.RetriageStoredOpenAlerts(context.Background(), st, *limit, *apply)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+		return nil
+	}
+	mode := "dry-run"
+	if *apply {
+		mode = "apply"
+	}
+	fmt.Printf("Retriage (%s, %s)\n", *dbPath, mode)
+	fmt.Printf("  Scanned: %d\n", res.Scanned)
+	fmt.Printf("  Now benign (retriage_now_benign): %d\n", res.Benign)
+	fmt.Printf("  Auto-resolved (policy): %d\n", res.AutoResolved)
+	fmt.Printf("  Total to auto-resolve (updated): %d\n", res.Updated)
+	fmt.Printf("  Still open: %d\n", res.LeftOpen)
+	fmt.Printf("  Human-locked (untouched): %d\n", res.HumanLocked)
+	if !*apply {
+		fmt.Println("Dry run (no changes written). Re-run with --apply to apply.")
 	}
 	return nil
 }
