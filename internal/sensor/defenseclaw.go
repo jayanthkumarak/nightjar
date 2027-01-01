@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -220,12 +221,14 @@ func parseFlexTime(raw json.RawMessage) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var n float64
-	if err := json.Unmarshal(raw, &n); err == nil {
+	if err := json.Unmarshal(raw, &n); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
 		var t time.Time
 		if n >= 1e12 {
-			t = time.UnixMilli(int64(n))
+			msWhole, msFrac := math.Modf(n)
+			t = time.UnixMilli(int64(msWhole)).Add(time.Duration(math.Round(msFrac * 1e6)))
 		} else {
-			t = time.Unix(int64(n), 0)
+			secWhole, secFrac := math.Modf(n)
+			t = time.Unix(int64(secWhole), int64(math.Round(secFrac*1e9)))
 		}
 		return t.UTC(), true
 	}

@@ -334,6 +334,7 @@ func fleetParseIngestCount(raw []byte, fallback int) int {
 		Accepted *int `json:"accepted"`
 		Stored   *int `json:"stored"`
 		Ingested *int `json:"ingested"`
+		Recorded *int `json:"recorded"`
 		Count    *int `json:"count"`
 	}
 	var ack ingestAck
@@ -345,6 +346,8 @@ func fleetParseIngestCount(raw []byte, fallback int) int {
 			return *ack.Stored
 		case ack.Ingested != nil:
 			return *ack.Ingested
+		case ack.Recorded != nil:
+			return *ack.Recorded
 		case ack.Count != nil:
 			return *ack.Count
 		}

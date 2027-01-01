@@ -872,3 +872,39 @@ func TestOpenAICompatModelsCorrelated(t *testing.T) {
 		t.Fatal("nil runner ModelsCorrelated() = true, want false")
 	}
 }
+
+func TestOpenRouterZDREmitsProviderRouting(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		respPayload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": openAITestReportContent()}},
+			},
+		})
+		_, _ = w.Write(respPayload)
+	}))
+	defer srv.Close()
+
+	runner, err := NewOpenAICompatRunner(OpenAICompatConfig{
+		BaseURL:       srv.URL + "/v1",
+		APIKey:        "sk-or-test",
+		ModelL2:       "meta-llama/llama-4-maverick",
+		OpenRouterZDR: true,
+		Client:        srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatRunner: %v", err)
+	}
+	if _, err := runner.RunL2(context.Background(), Packet{SessionKey: "s-zdr"}); err != nil {
+		t.Fatalf("RunL2: %v", err)
+	}
+	if !strings.Contains(string(gotBody), `"provider":{"zdr":true,"data_collection":"deny"}`) {
+		t.Fatalf("OpenRouter ZDR provider routing missing from payload: %s", string(gotBody))
+	}
+}

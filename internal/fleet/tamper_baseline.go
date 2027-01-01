@@ -4,10 +4,12 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -35,12 +37,73 @@ var ErrTokenReplayed = errors.New("maintenance token nonce already used")
 // time-bounded, device-scoped, single-use MaintenanceToken re-baselines the
 // specific changed paths.
 type ApprovedBaseline struct {
-	mu            sync.Mutex
-	deviceID      string
-	pinnedPub     ed25519.PublicKey
-	approved      map[string]string // path -> expected sha256 hex
-	policyVersion int64
-	usedNonces    map[string]time.Time
+	mu             sync.Mutex
+	deviceID       string
+	pinnedPub      ed25519.PublicKey
+	approved       map[string]string // path -> expected sha256 hex
+	policyVersion  int64
+	usedNonces     map[string]time.Time // nonce -> token expires_at
+	nonceStorePath string
+}
+
+// SetNonceStorePath configures a durable 0600 JSON file that persists consumed
+// MaintenanceToken nonces across daemon restarts until their ExpiresAt time.
+func (b *ApprovedBaseline) SetNonceStorePath(path string) error {
+	if b == nil {
+		return errors.New("approved baseline is nil")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nonceStorePath = strings.TrimSpace(path)
+	if b.nonceStorePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(b.nonceStorePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read nonce store: %w", err)
+	}
+	var persisted map[string]time.Time
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		return fmt.Errorf("parse nonce store: %w", err)
+	}
+	if b.usedNonces == nil {
+		b.usedNonces = make(map[string]time.Time)
+	}
+	for k, exp := range persisted {
+		b.usedNonces[k] = exp
+	}
+	return nil
+}
+
+func (b *ApprovedBaseline) persistNoncesLocked(now time.Time) error {
+	if b.nonceStorePath == "" {
+		return nil
+	}
+	for k, exp := range b.usedNonces {
+		if !exp.IsZero() && now.After(exp) {
+			delete(b.usedNonces, k)
+		}
+	}
+	data, err := json.Marshal(b.usedNonces)
+	if err != nil {
+		return fmt.Errorf("marshal nonce store: %w", err)
+	}
+	dir := filepath.Dir(b.nonceStorePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create nonce store dir: %w", err)
+	}
+	tmp := b.nonceStorePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write nonce store tmp: %w", err)
+	}
+	if err := os.Rename(tmp, b.nonceStorePath); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("commit nonce store: %w", err)
+	}
+	return nil
 }
 
 // NewApprovedBaseline creates a baseline seeded from an approved path->sha256
@@ -207,7 +270,10 @@ func (b *ApprovedBaseline) RebaselineWithToken(tok MaintenanceToken, paths []str
 	for _, p := range cleaned {
 		b.approved[p] = updated[p]
 	}
-	b.usedNonces[tok.Nonce] = now
+	b.usedNonces[tok.Nonce] = tok.ExpiresAt
+	if err := b.persistNoncesLocked(now); err != nil {
+		return err
+	}
 	return nil
 }
 

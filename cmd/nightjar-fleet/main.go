@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -136,9 +137,22 @@ func runServe(args []string) error {
 	pubKeyFile := fs.String("policy-pub", "", "Path to base64 Ed25519 policy public key")
 	privKeyFile := fs.String("policy-key", "", "Path to base64 Ed25519 policy private key (optional for online signing)")
 	staleAfter := fs.Duration("stale-after", 5*time.Minute, "Mark endpoints stale after this heartbeat silence")
+	tlsCertFile := fs.String("tls-cert", "", "Path to TLS server certificate PEM (enables native TLS 1.2+)")
+	tlsKeyFile := fs.String("tls-key", "", "Path to TLS server private key PEM")
+	behindTLSProxy := fs.Bool("behind-tls-proxy", false, "Acknowledge that non-loopback HTTP is terminated by a trusted TLS reverse proxy")
 	insecureCookies := fs.Bool("insecure-loopback-cookies", false, "Allow non-Secure session cookies on localhost HTTP development")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	host, _, splitErr := net.SplitHostPort(*addr)
+	isLoopback := splitErr == nil && (host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost"))
+	hasTLS := strings.TrimSpace(*tlsCertFile) != "" || strings.TrimSpace(*tlsKeyFile) != ""
+	if hasTLS && (strings.TrimSpace(*tlsCertFile) == "" || strings.TrimSpace(*tlsKeyFile) == "") {
+		return errors.New("both --tls-cert and --tls-key must be provided together")
+	}
+	if !isLoopback && !hasTLS && !*behindTLSProxy {
+		return errors.New("refusing plaintext HTTP listener on non-loopback address; provide --tls-cert/--tls-key or --behind-tls-proxy")
 	}
 
 	st, err := fleet.OpenFleetStore(*dbPath)
@@ -184,14 +198,13 @@ func runServe(args []string) error {
 		return err
 	}
 
-	// Only permit insecure cookies if explicitly requested AND listening on loopback.
+	// Only permit insecure cookies if explicitly requested AND listening on loopback without TLS.
 	allowInsecure := false
 	if *insecureCookies {
-		host, _, splitErr := net.SplitHostPort(*addr)
-		if splitErr == nil && (host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")) {
+		if isLoopback && !hasTLS {
 			allowInsecure = true
 		} else {
-			return errors.New("--insecure-loopback-cookies is only allowed on loopback listen addresses")
+			return errors.New("--insecure-loopback-cookies is only allowed on plaintext loopback listen addresses")
 		}
 	}
 
@@ -212,6 +225,9 @@ func runServe(args []string) error {
 	}
 
 	httpSrv := srv.NewHTTPServer(*addr)
+	if hasTLS {
+		httpSrv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -221,11 +237,18 @@ func runServe(args []string) error {
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
+	defer srv.Close()
 
-	log.Printf("nightjar-fleet listening on %s (saml=%v guardian=%v triage=%v siem_shipper=%v)",
-		*addr, samlProv != nil, decClient != nil, triRunner != nil, shipper != nil)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	log.Printf("nightjar-fleet listening on %s (tls=%v saml=%v guardian=%v triage=%v siem_shipper=%v)",
+		*addr, hasTLS, samlProv != nil, decClient != nil, triRunner != nil, shipper != nil)
+	var serveErr error
+	if hasTLS {
+		serveErr = httpSrv.ListenAndServeTLS(*tlsCertFile, *tlsKeyFile)
+	} else {
+		serveErr = httpSrv.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return serveErr
 	}
 	return nil
 }

@@ -140,7 +140,8 @@ func (p HostProbe) DetectSensors() []fleet.SensorStatus {
 }
 
 // probePathSensor reports a sensor as installed when any of the given binary
-// names resolves on PATH. It never executes the binary.
+// names resolves on PATH. It never executes the binary, so Active stays false
+// until confirmed by a runtime process/daemon check.
 func probePathSensor(kind string, lookPath func(string) (string, error), names ...string) fleet.SensorStatus {
 	for _, name := range names {
 		path, err := lookPath(name)
@@ -148,9 +149,9 @@ func probePathSensor(kind string, lookPath func(string) (string, error), names .
 			return fleet.SensorStatus{
 				Kind:      kind,
 				Installed: true,
-				Active:    true,
+				Active:    false,
 				Mode:      "n.a.",
-				Detail:    "detected " + name + " on PATH at " + path,
+				Detail:    "detected " + name + " on PATH at " + path + " (runtime activity not probed)",
 			}
 		}
 	}
@@ -165,9 +166,9 @@ func probeSantaSensor(stat func(string) (os.FileInfo, error), lookPath func(stri
 			return fleet.SensorStatus{
 				Kind:      KindSanta,
 				Installed: true,
-				Active:    true,
+				Active:    false,
 				Mode:      "n.a.",
-				Detail:    "detected " + path,
+				Detail:    "detected " + path + " (runtime activity not probed)",
 			}
 		}
 	}
@@ -175,9 +176,9 @@ func probeSantaSensor(stat func(string) (os.FileInfo, error), lookPath func(stri
 		return fleet.SensorStatus{
 			Kind:      KindSanta,
 			Installed: true,
-			Active:    true,
+			Active:    false,
 			Mode:      "n.a.",
-			Detail:    "detected santactl on PATH at " + path,
+			Detail:    "detected santactl on PATH at " + path + " (runtime activity not probed)",
 		}
 	}
 	return fleet.SensorStatus{Kind: KindSanta, Installed: false, Active: false, Mode: "n.a."}

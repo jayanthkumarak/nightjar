@@ -450,20 +450,7 @@ WHERE id = ? AND uses < max_uses`, tokenID)
 INSERT INTO fleet_devices
 	(device_id, hostname, os, arch, agent_version, user_ref, status,
 	 policy_version, sensors_json, token_hash, enrolled_at, last_seen_at, revoked_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
-ON CONFLICT(device_id) DO UPDATE SET
-	hostname      = excluded.hostname,
-	os            = excluded.os,
-	arch          = excluded.arch,
-	agent_version = excluded.agent_version,
-	user_ref      = excluded.user_ref,
-	status        = excluded.status,
-	policy_version = excluded.policy_version,
-	sensors_json  = excluded.sensors_json,
-	token_hash    = excluded.token_hash,
-	enrolled_at   = excluded.enrolled_at,
-	last_seen_at  = excluded.last_seen_at,
-	revoked_at    = ''`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
 		dev.DeviceID, dev.Hostname, dev.OS, dev.Arch, dev.AgentVersion, dev.UserRef,
 		dev.Status, dev.PolicyVersion, string(sensorsJSON), dev.TokenHash,
 		fleetFmtTS(dev.EnrolledAt), fleetFmtTS(dev.LastSeenAt))
@@ -694,10 +681,9 @@ func (s *FleetStore) UpsertFleetAlerts(ctx context.Context, deviceID, sensorKind
 
 	for i := range alerts {
 		rec := alerts[i]
-		newStatus := rec.ResolutionStatus
-		if newStatus == "" {
-			newStatus = "open"
-		}
+		// Endpoints are untrusted for alert resolution: new alerts always open
+		// as "open" so a compromised host cannot suppress its own detections.
+		rec.ResolutionStatus = "open"
 		payload, err := json.Marshal(rec)
 		if err != nil {
 			return 0, fmt.Errorf("marshal alert %s: %w", rec.AlertID, err)
@@ -718,9 +704,9 @@ FROM fleet_alerts WHERE device_id = ? AND alert_id = ?`, deviceID, rec.AlertID).
 INSERT INTO fleet_alerts
 	(device_id, alert_id, sensor_kind, record_json, severity, resolution_status,
 	 resolved_by, received_at, received_at_epoch, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, 'open', '', ?, ?, ?)`,
 				deviceID, rec.AlertID, sensorKind, string(payload), rec.Severity,
-				newStatus, fleetFmtTS(now), now.UnixNano(), fleetFmtTS(now))
+				fleetFmtTS(now), now.UnixNano(), fleetFmtTS(now))
 			if err != nil {
 				return 0, fmt.Errorf("insert alert %s: %w", rec.AlertID, err)
 			}
@@ -730,10 +716,21 @@ VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
 			return 0, fmt.Errorf("lookup alert %s: %w", rec.AlertID, err)
 		}
 
-		// Preserve a human resolution unless the alert escalated in severity.
-		finalStatus, finalBy := newStatus, ""
-		if existingStatus == "resolved" && fleetSeverityRank(rec.Severity) <= fleetSeverityRank(existingSev) {
-			finalStatus, finalBy = existingStatus, existingBy
+		// Never allow an endpoint to downgrade severity or self-resolve an alert.
+		// Keep the higher severity and existing resolution, reopening only when
+		// severity strictly escalates.
+		finalSev := existingSev
+		finalStatus, finalBy := existingStatus, existingBy
+		if fleetSeverityRank(rec.Severity) > fleetSeverityRank(existingSev) {
+			finalSev = rec.Severity
+			finalStatus = "open"
+			finalBy = ""
+		}
+		rec.Severity = finalSev
+		rec.ResolutionStatus = finalStatus
+		updatedPayload, mErr := json.Marshal(rec)
+		if mErr != nil {
+			return 0, fmt.Errorf("marshal alert %s: %w", rec.AlertID, mErr)
 		}
 		_, err = tx.ExecContext(ctx, `
 UPDATE fleet_alerts SET
@@ -744,7 +741,7 @@ UPDATE fleet_alerts SET
 	resolved_by       = ?,
 	updated_at        = ?
 WHERE device_id = ? AND alert_id = ?`,
-			sensorKind, string(payload), rec.Severity, finalStatus, finalBy,
+			sensorKind, string(updatedPayload), finalSev, finalStatus, finalBy,
 			fleetFmtTS(now), deviceID, rec.AlertID)
 		if err != nil {
 			return 0, fmt.Errorf("update alert %s: %w", rec.AlertID, err)
@@ -809,14 +806,17 @@ LEFT JOIN fleet_devices d ON d.device_id = a.device_id`
 	return out, rows.Err()
 }
 
-// ResolveFleetAlert sets an alert's resolution status. Valid statuses are
-// open, resolved, and auto_resolved. Returns ErrNotFound when the alert id
-// does not exist.
-func (s *FleetStore) ResolveFleetAlert(ctx context.Context, alertID, status, actor string, now time.Time) error {
+// ResolveFleetAlert sets an alert's resolution status scoped strictly to
+// (deviceID, alertID). Valid statuses are open, resolved, and auto_resolved.
+// Returns ErrNotFound when no matching row exists.
+func (s *FleetStore) ResolveFleetAlert(ctx context.Context, deviceID, alertID, status, actor string, now time.Time) error {
 	switch status {
 	case "open", "resolved", "auto_resolved":
 	default:
 		return fmt.Errorf("%w: %q", ErrInvalidResolutionStatus, status)
+	}
+	if strings.TrimSpace(deviceID) == "" || strings.TrimSpace(alertID) == "" {
+		return ErrNotFound
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -825,7 +825,7 @@ func (s *FleetStore) ResolveFleetAlert(ctx context.Context, alertID, status, act
 	}
 	res, err := s.db.ExecContext(ctx, `
 UPDATE fleet_alerts SET resolution_status = ?, resolved_by = ?, updated_at = ?
-WHERE alert_id = ?`, status, actor, fleetFmtTS(now), alertID)
+WHERE device_id = ? AND alert_id = ?`, status, actor, fleetFmtTS(now), deviceID, alertID)
 	if err != nil {
 		return fmt.Errorf("resolve fleet alert: %w", err)
 	}
@@ -1043,24 +1043,13 @@ func (s *FleetStore) Overview(ctx context.Context, staleAfter time.Duration, now
 		}
 	}
 
-	alertStats := []struct {
-		dst      *int
-		severity string
-	}{
-		{&ov.OpenAlerts, ""},
-		{&ov.CriticalAlerts, "critical"},
-		{&ov.HighAlerts, "high"},
-	}
-	for _, st := range alertStats {
-		q := `SELECT COUNT(*) FROM fleet_alerts WHERE resolution_status = ?`
-		args := []any{"open"}
-		if st.severity != "" {
-			q += ` AND severity = ?`
-			args = append(args, st.severity)
-		}
-		if err := s.db.QueryRowContext(ctx, q, args...).Scan(st.dst); err != nil {
-			return FleetOverview{}, fmt.Errorf("overview alert count: %w", err)
-		}
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*),
+       COALESCE(SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END), 0)
+FROM fleet_alerts WHERE resolution_status = ?`, "open").
+		Scan(&ov.OpenAlerts, &ov.CriticalAlerts, &ov.HighAlerts); err != nil {
+		return FleetOverview{}, fmt.Errorf("overview alert count: %w", err)
 	}
 
 	since24h := now.Add(-24 * time.Hour)

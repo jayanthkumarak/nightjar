@@ -483,11 +483,14 @@
     bar.appendChild(el("span", { className: "pill pill-role" }, state.principal.role));
     const logoutBtn = el("button", { type: "button", className: "btn" }, "Sign out");
     logoutBtn.addEventListener("click", async function() {
-      try {
-        if (!state.bearerToken) {
+      if (!state.bearerToken) {
+        try {
           await apiFetch("/auth/logout", { method: "POST" });
+        } catch (e) {
+          showBanner("Sign out failed: " + e.message, true);
+          return;
         }
-      } catch (_) {}
+      }
       state.bearerToken = "";
       state.csrfToken = "";
       showAuthGate();
@@ -556,7 +559,7 @@
       stTd.appendChild(statusPill(d.status));
       tr.appendChild(stTd);
       tr.appendChild(el("td", { className: "mono" }, "v" + String(d.policy_version || 0)));
-      const sensorNames = (d.sensors || []).filter(function(x) { return x.active; }).map(function(x) { return x.kind; }).join(", ") || "none";
+      const sensorNames = (d.sensors || []).filter(function(x) { return x.active || x.installed; }).map(function(x) { return x.kind; }).join(", ") || "none";
       tr.appendChild(el("td", { className: "mono" }, sensorNames));
       tr.appendChild(el("td", { className: "mono" }, d.last_seen_at || "-"));
       const actTd = el("td");
@@ -619,7 +622,7 @@
           try {
             await apiFetch("/api/v1/admin/alerts/" + encodeURIComponent(a.alert_id) + "/resolve", {
               method: "POST",
-              body: { status: "resolved" }
+              body: { device_id: a.device_id, status: "resolved" }
             });
             showBanner("Resolved alert " + a.alert_id, false);
             await loadAll();

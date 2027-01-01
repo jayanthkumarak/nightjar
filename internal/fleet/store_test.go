@@ -536,7 +536,7 @@ func TestAlertUpsertAndResolution(t *testing.T) {
 	}
 
 	// Human resolution.
-	if err := s.ResolveFleetAlert(ctx, "al-1", "resolved", "jane", fleetTestNow.Add(time.Minute)); err != nil {
+	if err := s.ResolveFleetAlert(ctx, "dev-alert", "al-1", "resolved", "jane", fleetTestNow.Add(time.Minute)); err != nil {
 		t.Fatalf("ResolveFleetAlert: %v", err)
 	}
 	resolved, err := s.ListFleetAlerts(ctx, "resolved", "", 0)
@@ -584,11 +584,75 @@ func TestAlertUpsertAndResolution(t *testing.T) {
 		t.Fatalf("escalated alert not reopened: %+v", openCritical)
 	}
 
+	// H2: Compromised endpoint cannot self-resolve on insert or downgrade severity on upsert.
+	selfResolved := mk("al-3", "high")
+	selfResolved.ResolutionStatus = "resolved"
+	if _, err := s.UpsertFleetAlerts(ctx, "dev-alert", "numbat", []store.AlertRecord{selfResolved}, fleetTestNow.Add(4*time.Minute)); err != nil {
+		t.Fatalf("self-resolved ingest: %v", err)
+	}
+	downgraded := mk("al-1", "low")
+	downgraded.ResolutionStatus = "resolved"
+	if _, err := s.UpsertFleetAlerts(ctx, "dev-alert", "numbat", []store.AlertRecord{downgraded}, fleetTestNow.Add(5*time.Minute)); err != nil {
+		t.Fatalf("downgraded ingest: %v", err)
+	}
+	allAfterH2, err := s.ListFleetAlerts(ctx, "", "", 0)
+	if err != nil {
+		t.Fatalf("ListFleetAlerts after H2: %v", err)
+	}
+	for _, a := range allAfterH2 {
+		if a.AlertID == "al-3" && a.ResolutionStatus != "open" {
+			t.Fatalf("H2 violated: endpoint self-resolved alert on insert: %+v", a)
+		}
+		if a.AlertID == "al-1" && (a.Record.Severity != "critical" || a.ResolutionStatus != "open") {
+			t.Fatalf("H2 violated: endpoint downgraded or closed alert: %+v", a)
+		}
+	}
+
+	// H3: Resolving colliding alert_id on dev-alert must not affect dev-alert-2.
+	tok2 := fleetMintToken(t, "tok-alert-2", 2, fleetTestNow.Add(time.Hour))
+	if err := s.CreateEnrollmentToken(ctx, tok2); err != nil {
+		t.Fatalf("CreateEnrollmentToken 2: %v", err)
+	}
+	_, hash2, _ := GenerateOpaqueToken("njf_dev_")
+	if _, err := s.ConsumeEnrollmentTokenAndEnroll(ctx, tok2.TokenHash, Device{
+		DeviceID:  "dev-alert-2",
+		Hostname:  "alert-host-2",
+		TokenHash: hash2,
+	}, fleetTestNow); err != nil {
+		t.Fatalf("enroll dev-alert-2: %v", err)
+	}
+	if _, err := s.UpsertFleetAlerts(ctx, "dev-alert-2", "numbat", []store.AlertRecord{mk("al-1", "critical")}, fleetTestNow.Add(6*time.Minute)); err != nil {
+		t.Fatalf("ingest colliding alert on dev-alert-2: %v", err)
+	}
+	if err := s.ResolveFleetAlert(ctx, "dev-alert", "al-1", "resolved", "jane", fleetTestNow.Add(7*time.Minute)); err != nil {
+		t.Fatalf("ResolveFleetAlert scoped: %v", err)
+	}
+	openAfterScoped, err := s.ListFleetAlerts(ctx, "open", "critical", 0)
+	if err != nil {
+		t.Fatalf("ListFleetAlerts open critical: %v", err)
+	}
+	if len(openAfterScoped) != 1 || openAfterScoped[0].DeviceID != "dev-alert-2" {
+		t.Fatalf("H3 violated: resolving dev-alert/al-1 affected dev-alert-2: %+v", openAfterScoped)
+	}
+
+	// H1: Re-enrolling an existing/revoked device_id must fail instead of overwriting it.
+	if err := s.RevokeDevice(ctx, "dev-alert-2", fleetTestNow.Add(8*time.Minute)); err != nil {
+		t.Fatalf("RevokeDevice: %v", err)
+	}
+	_, hash3, _ := GenerateOpaqueToken("njf_dev_")
+	if _, err := s.ConsumeEnrollmentTokenAndEnroll(ctx, tok2.TokenHash, Device{
+		DeviceID:  "dev-alert-2",
+		Hostname:  "hijacked-host",
+		TokenHash: hash3,
+	}, fleetTestNow.Add(9*time.Minute)); err == nil {
+		t.Fatal("H1 violated: re-enrolling existing revoked device_id succeeded")
+	}
+
 	// Invalid resolution status and unknown alert id.
-	if err := s.ResolveFleetAlert(ctx, "al-1", "bogus", "jane", fleetTestNow); err == nil {
+	if err := s.ResolveFleetAlert(ctx, "dev-alert", "al-1", "bogus", "jane", fleetTestNow); err == nil {
 		t.Fatal("invalid resolution status accepted")
 	}
-	if err := s.ResolveFleetAlert(ctx, "ghost-alert", "resolved", "jane", fleetTestNow); !errors.Is(err, ErrNotFound) {
+	if err := s.ResolveFleetAlert(ctx, "dev-alert", "ghost-alert", "resolved", "jane", fleetTestNow); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown alert err = %v, want ErrNotFound", err)
 	}
 
@@ -805,6 +869,9 @@ func TestOverview(t *testing.T) {
 	}
 	if _, err := s.UpsertFleetAlerts(ctx, "ov-active", "numbat", openRecs, now); err != nil {
 		t.Fatalf("UpsertFleetAlerts: %v", err)
+	}
+	if err := s.ResolveFleetAlert(ctx, "ov-active", "ov-old", "resolved", "sec-analyst", now); err != nil {
+		t.Fatalf("ResolveFleetAlert ov-old: %v", err)
 	}
 
 	// Tamper: one inside 24h, one outside.

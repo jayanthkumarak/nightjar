@@ -534,8 +534,8 @@ func TestHostProbeDetectSensors(t *testing.T) {
 
 	for _, kind := range []string{KindNumbat, KindOSQuery, KindPipelock, KindSanta} {
 		v, ok := byKind[kind]
-		if !ok || !v.installed || !v.active {
-			t.Fatalf("%s should be installed and active, got %+v", kind, v)
+		if !ok || !v.installed || v.active {
+			t.Fatalf("%s should be installed=true, active=false (presence probe only), got %+v", kind, v)
 		}
 	}
 	for _, kind := range []string{KindDefenseClaw, KindMAKI, KindSRT} {
@@ -570,6 +570,35 @@ func TestHostProbeDefaultsWithoutInjection(t *testing.T) {
 		if statuses[i-1].Kind >= statuses[i].Kind {
 			t.Fatalf("statuses not sorted by kind: %+v", statuses)
 		}
+	}
+}
+
+func TestFractionalUnixTimestampsPreserved(t *testing.T) {
+	// G3: Both DefenseClaw and Santa fractional Unix timestamps must preserve sub-second precision.
+	dcRaw := []byte(`{"timestamp":1767225600.5,"decision":"deny","action":"exec","tool_name":"bash"}`)
+	dcEnv, err := DefenseClawAdapter{}.ParseLine(dcRaw, "dev-1", testReceivedAt)
+	if err != nil {
+		t.Fatalf("DefenseClaw ParseLine fractional ts: %v", err)
+	}
+	var dcRec map[string]any
+	if err := json.Unmarshal(dcEnv.Record, &dcRec); err != nil {
+		t.Fatalf("unmarshal DefenseClaw record: %v", err)
+	}
+	if ts, _ := dcRec["timestamp"].(string); !strings.Contains(ts, ".5") {
+		t.Fatalf("DefenseClaw fractional timestamp lost precision: got %q", ts)
+	}
+
+	saRaw := []byte(`{"timestamp":1767225600.25,"event_type":"file_access","decision":"DENY","path":"/etc/nightjar/policy.json"}`)
+	saEnv, err := SantaAdapter{}.ParseLine(saRaw, "dev-1", testReceivedAt)
+	if err != nil {
+		t.Fatalf("Santa ParseLine fractional ts: %v", err)
+	}
+	var saRec map[string]any
+	if err := json.Unmarshal(saEnv.Record, &saRec); err != nil {
+		t.Fatalf("unmarshal Santa record: %v", err)
+	}
+	if ts, _ := saRec["timestamp"].(string); !strings.Contains(ts, ".25") {
+		t.Fatalf("Santa fractional timestamp lost precision: got %q", ts)
 	}
 }
 

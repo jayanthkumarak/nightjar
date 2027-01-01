@@ -408,7 +408,16 @@ func NewTelemetryShipper(cfg TelemetryShipperConfig) (*TelemetryShipper, error) 
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
+	} else if hc.CheckRedirect == nil {
+		cloned := *hc
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		hc = &cloned
 	}
 	return &TelemetryShipper{
 		endpoint:   u.String(),

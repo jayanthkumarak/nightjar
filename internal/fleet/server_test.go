@@ -171,15 +171,51 @@ func TestFleetServerFullLifecycleAndBroker(t *testing.T) {
 		t.Fatalf("unexpected heartbeat result: %+v pol=%+v", hbResp, verifiedPol)
 	}
 
-	if _, err := fc.ShipAlerts(context.Background(), "numbat", []store.AlertRecord{
+	if n, err := fc.ShipAlerts(context.Background(), "numbat", []store.AlertRecord{
 		{AlertID: "alert-100", Reason: "Reverse shell attempt", Severity: "critical"},
-	}); err != nil {
-		t.Fatalf("ShipAlerts: %v", err)
+	}); err != nil || n != 1 {
+		t.Fatalf("ShipAlerts: n=%d err=%v", n, err)
 	}
-	if _, err := fc.ShipTamper(context.Background(), "nightjar", []store.TamperEvent{
+	if n, err := fc.ShipTamper(context.Background(), "nightjar", []store.TamperEvent{
 		{Kind: "binary_drift", Target: "/usr/local/bin/nightjar"},
-	}); err != nil {
-		t.Fatalf("ShipTamper: %v", err)
+	}); err != nil || n != 1 {
+		t.Fatalf("G2: ShipTamper returned n=%d err=%v, want n=1", n, err)
+	}
+
+	// H3: Resolving an alert requires device_id; missing device_id returns 400, valid returns 200.
+	badResReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/admin/alerts/alert-100/resolve",
+		strings.NewReader(`{"status":"resolved"}`))
+	badResReq.Header.Set("Authorization", adminHeader)
+	badResResp, err := ts.Client().Do(badResReq)
+	if err != nil {
+		t.Fatalf("bad resolve: %v", err)
+	}
+	badResResp.Body.Close()
+	if badResResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("H3: resolve without device_id status = %d, want 400", badResResp.StatusCode)
+	}
+	goodResReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/admin/alerts/alert-100/resolve",
+		strings.NewReader(`{"device_id":"`+enrollResp.DeviceID+`","status":"resolved"}`))
+	goodResReq.Header.Set("Authorization", adminHeader)
+	goodResResp, err := ts.Client().Do(goodResReq)
+	if err != nil {
+		t.Fatalf("good resolve: %v", err)
+	}
+	goodResResp.Body.Close()
+	if goodResResp.StatusCode != http.StatusOK {
+		t.Fatalf("H3: resolve with device_id status = %d, want 200", goodResResp.StatusCode)
+	}
+
+	// H4: Oversized enroll hostname is rejected with 400.
+	bigHostReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/fleet/enroll",
+		strings.NewReader(`{"enrollment_token":"`+tokOut.PlainToken+`","hostname":"`+strings.Repeat("a", 300)+`"}`))
+	bigHostResp, err := ts.Client().Do(bigHostReq)
+	if err != nil {
+		t.Fatalf("oversized enroll: %v", err)
+	}
+	bigHostResp.Body.Close()
+	if bigHostResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("H4: oversized hostname status = %d, want 400", bigHostResp.StatusCode)
 	}
 
 	// 6. Broker Decide + Triage + per-device hourly quota enforcement (cap = 2).
@@ -326,21 +362,54 @@ func TestFleetServerSAMLSSORBACCSRFAndTelemetryShipping(t *testing.T) {
 		t.Fatalf("unexpected metadata response: status=%d body=%s", metaResp.StatusCode, metaBuf.String())
 	}
 
-	// 2. Helper to perform full SP-initiated SAML login for a user & group set.
+	// 2. Helper to perform full SP-initiated SAML login via GET /auth/saml/login
+	// so the browser-bound SAML request cookie (M1 Login CSRF mitigation) is verified.
 	loginViaSAML := func(email string, groups []string) (sessionCookie *http.Cookie, csrfToken string) {
 		t.Helper()
-		_, reqID, err := samlProv.StartLogin("/console")
+		loginResp, err := noRedirectClient.Get(ts.URL + "/auth/saml/login?next=/console")
 		if err != nil {
-			t.Fatalf("StartLogin: %v", err)
+			t.Fatalf("GET /auth/saml/login: %v", err)
 		}
+		loginResp.Body.Close()
+		if loginResp.StatusCode != http.StatusFound {
+			t.Fatalf("login redirect status = %d, want 302", loginResp.StatusCode)
+		}
+		var reqCookie *http.Cookie
+		for _, c := range loginResp.Cookies() {
+			if c.Name == srv.samlReqCookieName() {
+				reqCookie = c
+			}
+		}
+		if reqCookie == nil || !reqCookie.HttpOnly || reqCookie.Value == "" {
+			t.Fatalf("missing HttpOnly SAML request binding cookie: %+v", loginResp.Cookies())
+		}
+		reqID := reqCookie.Value
+
 		b64Resp := makeSignedSAMLResponse(t, idpKey, idpCert, "https://idp.corp.local/meta",
 			spEntity, acsURL, reqID, "assert-"+email+"-"+reqID, email, groups, now)
 
+		// M1: Submitting the valid signed SAMLResponse WITHOUT the browser-bound request cookie
+		// (SAML Login CSRF) must fail with 401 and leave the pending request unconsumed.
+		csrfForm := url.Values{}
+		csrfForm.Set("SAMLResponse", b64Resp)
+		csrfACSReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/auth/saml/acs", strings.NewReader(csrfForm.Encode()))
+		csrfACSReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		csrfACSResp, err := noRedirectClient.Do(csrfACSReq)
+		if err != nil {
+			t.Fatalf("POST ACS without req cookie: %v", err)
+		}
+		csrfACSResp.Body.Close()
+		if csrfACSResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("M1 violated: ACS without browser request cookie status = %d, want 401", csrfACSResp.StatusCode)
+		}
+
+		// Now submit with the matching browser-bound request cookie -> succeeds.
 		form := url.Values{}
 		form.Set("SAMLResponse", b64Resp)
 		form.Set("RelayState", "https://evil.example/phish") // must be sanitized to "/"
 		acsReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/auth/saml/acs", strings.NewReader(form.Encode()))
 		acsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		acsReq.AddCookie(reqCookie)
 		acsResp, err := noRedirectClient.Do(acsReq)
 		if err != nil {
 			t.Fatalf("POST ACS: %v", err)
@@ -476,11 +545,15 @@ func TestFleetServerSAMLSSORBACCSRFAndTelemetryShipping(t *testing.T) {
 		t.Fatalf("unexpected telemetry export: status=%d body=%s", expResp.StatusCode, expBuf.String())
 	}
 
-	mu.Lock()
-	gotShipped, gotHMAC := len(shipped), hmacGood
-	mu.Unlock()
-	if gotShipped == 0 || gotHMAC != gotShipped {
-		t.Fatalf("SIEM webhook shipping mismatch: shipped=%d hmacGood=%d", gotShipped, gotHMAC)
+	// M3: POST /auth/logout without a session cookie must return 401 and emit NO Set-Cookie header.
+	noCookieLogoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/auth/logout", nil)
+	noCookieLogoutResp, err := noRedirectClient.Do(noCookieLogoutReq)
+	if err != nil {
+		t.Fatalf("cookieless logout: %v", err)
+	}
+	noCookieLogoutResp.Body.Close()
+	if noCookieLogoutResp.StatusCode != http.StatusUnauthorized || len(noCookieLogoutResp.Cookies()) != 0 {
+		t.Fatalf("M3 violated: cookieless logout status=%d cookies=%+v", noCookieLogoutResp.StatusCode, noCookieLogoutResp.Cookies())
 	}
 
 	// 6. Admin logout with CSRF revokes session.
@@ -494,5 +567,88 @@ func TestFleetServerSAMLSSORBACCSRFAndTelemetryShipping(t *testing.T) {
 	loResp.Body.Close()
 	if loResp.StatusCode != http.StatusOK {
 		t.Fatalf("logout status = %d, want 200", loResp.StatusCode)
+	}
+
+	// Flush async SIEM telemetry queue before asserting webhook delivery.
+	srv.Close()
+	mu.Lock()
+	gotShipped, gotHMAC := len(shipped), hmacGood
+	mu.Unlock()
+	if gotShipped == 0 || gotHMAC != gotShipped {
+		t.Fatalf("SIEM webhook shipping mismatch: shipped=%d hmacGood=%d", gotShipped, gotHMAC)
+	}
+}
+
+func TestBrokerQuotaConcurrentEnforcement(t *testing.T) {
+	// H5: Concurrent broker calls from the same device must not bypass the hourly cap.
+	dbPath := filepath.Join(t.TempDir(), "fleet-race.db")
+	st, err := OpenFleetStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenFleetStore: %v", err)
+	}
+	defer st.Close()
+
+	pub, _, err := GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	now := time.Date(2027, 1, 1, 20, 0, 0, 0, time.UTC)
+	srv, err := NewServer(ServerConfig{
+		Store:        st,
+		AdminToken:   "njf_adm_race_token",
+		PolicyPubKey: pub,
+		Budget: BrokerBudget{
+			MaxDeviceCallsPerHour: 3,
+			MaxFleetCallsPerDay:   100,
+			MaxFleetUSDPerDay:     50.0,
+		},
+		Decider: &stubBrokerDecider{resp: decider.Response{Model: "guardian-race"}},
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	plainEnr, hashEnr, _ := GenerateOpaqueToken("njf_enr_")
+	if err := st.CreateEnrollmentToken(context.Background(), EnrollmentToken{
+		ID: "tok-race", Label: "race", TokenHash: hashEnr, MaxUses: 1,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateEnrollmentToken: %v", err)
+	}
+	fc, err := NewFleetClient(ClientConfig{BaseURL: ts.URL, HTTPClient: ts.Client()})
+	if err != nil {
+		t.Fatalf("NewFleetClient: %v", err)
+	}
+	if _, err := fc.Enroll(context.Background(), EnrollRequest{
+		EnrollmentToken: plainEnr, Hostname: "race-host",
+	}); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+
+	brokerDec := &BrokerDeciderClient{Client: fc}
+	const workers = 12
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		allowed int
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := brokerDec.Score(context.Background(), hunt.EvidenceSlice{SessionKey: "s"}, nil); err == nil {
+				mu.Lock()
+				allowed++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if allowed != 3 {
+		t.Fatalf("H5 violated: concurrent broker allowed=%d, want exactly 3", allowed)
 	}
 }

@@ -438,3 +438,40 @@ func TestApprovedBaselineConcurrentCheck(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestApprovedBaselineNoncePersistenceAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "a.conf")
+	w3WriteFile(t, fileA, "v1")
+	hashA := w3HashFile(t, fileA)
+	noncePath := filepath.Join(dir, "used-nonces.json")
+
+	pub, priv, err := GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	now := time.Date(2027, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	b1 := NewApprovedBaseline("dev-persist", pub, map[string]string{fileA: hashA})
+	if err := b1.SetNonceStorePath(noncePath); err != nil {
+		t.Fatalf("SetNonceStorePath b1: %v", err)
+	}
+	w3WriteFile(t, fileA, "v2")
+	tok, err := MintMaintenanceToken("dev-persist", "sec-admin", "upgrade", time.Hour, priv, now)
+	if err != nil {
+		t.Fatalf("MintMaintenanceToken: %v", err)
+	}
+	if err := b1.RebaselineWithToken(tok, []string{fileA}, now); err != nil {
+		t.Fatalf("b1 RebaselineWithToken: %v", err)
+	}
+
+	// Simulate process restart: fresh ApprovedBaseline loads persisted nonces and rejects replay.
+	b2 := NewApprovedBaseline("dev-persist", pub, map[string]string{fileA: w3HashFile(t, fileA)})
+	if err := b2.SetNonceStorePath(noncePath); err != nil {
+		t.Fatalf("SetNonceStorePath b2: %v", err)
+	}
+	w3WriteFile(t, fileA, "v3-attacker")
+	if err := b2.RebaselineWithToken(tok, []string{fileA}, now.Add(5*time.Minute)); !errors.Is(err, ErrTokenReplayed) {
+		t.Fatalf("M7 violated: expected ErrTokenReplayed after restart, got %v", err)
+	}
+}

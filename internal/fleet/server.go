@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jayanthkumarak/nightjar/internal/decider"
@@ -27,6 +29,18 @@ const (
 	estimatedL2Cost         = 0.003
 	estimatedL3Cost         = 0.015
 	telemetryShipTimeoutSec = 5
+	telemetryQueueCapacity  = 256
+	maxEnrollHostnameBytes  = 253
+	maxEnrollFieldBytes     = 128
+	maxEnrollSensors        = 32
+	maxAuditFieldBytes      = 256
+	maxAuditDetailBytes     = 512
+	publicRateWindow        = time.Minute
+	publicRateMaxPerIP      = 30
+	publicRateMaxTrackedIPs = 4096
+	samlReqCookieMaxAgeSec  = 300
+	secureSAMLReqCookieName = "__Host-nightjar_saml_req"
+	plainSAMLReqCookieName  = "nightjar_saml_req"
 )
 
 // BrokerDecider scores redacted evidence slices centrally so managed endpoints
@@ -58,6 +72,11 @@ type ServerConfig struct {
 	Now              func() time.Time
 }
 
+type ipRateWindow struct {
+	windowStart time.Time
+	count       int
+}
+
 // Server serves the Nightjar Fleet control plane API, SAML 2.0 SSO endpoints,
 // keyless inference broker, SIEM telemetry export, and embedded Fleet Console UI.
 type Server struct {
@@ -74,6 +93,15 @@ type Server struct {
 	triager        BrokerTriager
 	now            func() time.Time
 	mux            *http.ServeMux
+
+	brokerMu sync.Mutex
+
+	rateMu  sync.Mutex
+	rateIPs map[string]ipRateWindow
+
+	telemetryCh   chan TelemetryEvent
+	telemetryDone chan struct{}
+	closeOnce     sync.Once
 }
 
 // NewServer constructs a Fleet HTTP server. At least one administrative auth
@@ -127,12 +155,38 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		triager:       cfg.Triager,
 		now:           nowFn,
 		mux:           http.NewServeMux(),
+		rateIPs:       make(map[string]ipRateWindow),
 	}
 	if adminTok != "" {
 		s.adminTokenHash = HashToken(adminTok)
 	}
+	if s.shipper != nil {
+		s.telemetryCh = make(chan TelemetryEvent, telemetryQueueCapacity)
+		s.telemetryDone = make(chan struct{})
+		go s.runTelemetryWorker()
+	}
 	s.registerRoutes()
 	return s, nil
+}
+
+// Close flushes queued async SIEM telemetry events and stops the background
+// shipper goroutine cleanly.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.telemetryCh != nil {
+			close(s.telemetryCh)
+			<-s.telemetryDone
+		}
+	})
+}
+
+func (s *Server) runTelemetryWorker() {
+	defer close(s.telemetryDone)
+	for ev := range s.telemetryCh {
+		shipCtx, cancel := context.WithTimeout(context.Background(), telemetryShipTimeoutSec*time.Second)
+		_ = s.shipper.Ship(shipCtx, []TelemetryEvent{ev})
+		cancel()
+	}
 }
 
 // NewHTTPServer builds an *http.Server with hardened timeouts for serving s.
@@ -196,6 +250,46 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/policies", s.withIAM(RoleAdmin, s.handlePublishPolicy))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance-tokens", s.withIAM(RoleAdmin, s.handleMintMaintenanceToken))
 	s.mux.HandleFunc("POST /api/v1/admin/sessions/revoke-subject", s.withIAM(RoleAdmin, s.handleRevokeSubjectSessions))
+}
+
+// --- Public Endpoint Rate Limiter ---
+
+func (s *Server) allowPublicIP(r *http.Request) bool {
+	ip := clientIPFromRemoteAddr(r.RemoteAddr)
+	now := s.now()
+
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+
+	if len(s.rateIPs) >= publicRateMaxTrackedIPs {
+		for k, v := range s.rateIPs {
+			if now.Sub(v.windowStart) >= publicRateWindow {
+				delete(s.rateIPs, k)
+			}
+		}
+		if len(s.rateIPs) >= publicRateMaxTrackedIPs {
+			return false
+		}
+	}
+	entry := s.rateIPs[ip]
+	if entry.windowStart.IsZero() || now.Sub(entry.windowStart) >= publicRateWindow {
+		s.rateIPs[ip] = ipRateWindow{windowStart: now, count: 1}
+		return true
+	}
+	if entry.count >= publicRateMaxPerIP {
+		return false
+	}
+	entry.count++
+	s.rateIPs[ip] = entry
+	return true
+}
+
+func clientIPFromRemoteAddr(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(remoteAddr)
 }
 
 // --- Auth & IAM middleware ---
@@ -303,6 +397,38 @@ func isMutatingMethod(m string) bool {
 	}
 }
 
+func (s *Server) samlReqCookieName() string {
+	if strings.HasPrefix(s.sessions.CookieName(), "__Host-") {
+		return secureSAMLReqCookieName
+	}
+	return plainSAMLReqCookieName
+}
+
+func (s *Server) samlReqCookie(reqID string) *http.Cookie {
+	secure := strings.HasPrefix(s.sessions.CookieName(), "__Host-")
+	sameSite := http.SameSiteLaxMode
+	if secure {
+		// Cross-site POST from corporate IdP to /auth/saml/acs requires SameSite=None + Secure.
+		sameSite = http.SameSiteNoneMode
+	}
+	return &http.Cookie{
+		Name:     s.samlReqCookieName(),
+		Value:    reqID,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+		MaxAge:   samlReqCookieMaxAgeSec,
+	}
+}
+
+func (s *Server) clearSAMLReqCookie() *http.Cookie {
+	c := s.samlReqCookie("")
+	c.MaxAge = -1
+	c.Expires = time.Unix(0, 0).UTC()
+	return c
+}
+
 // --- Liveness & Console UI ---
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +477,10 @@ func (s *Server) handleSAMLLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "SAML SSO is not enabled")
 		return
 	}
+	if !s.allowPublicIP(r) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many login attempts")
+		return
+	}
 	relay := r.URL.Query().Get("next")
 	if relay == "" {
 		relay = r.URL.Query().Get("RelayState")
@@ -360,7 +490,8 @@ func (s *Server) handleSAMLLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "failed to start SAML login")
 		return
 	}
-	s.recordAuditAndShip(r.Context(), "anonymous", "iam.saml.login.start", reqID, "SP-initiated AuthnRequest")
+	// Bind the AuthnRequest ID to this browser via an HttpOnly cookie to prevent SAML Login CSRF.
+	http.SetCookie(w, s.samlReqCookie(reqID))
 	http.Redirect(w, r, redirectURL, http.StatusFound)
 }
 
@@ -370,9 +501,19 @@ func (s *Server) handleSAMLACS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "SAML SSO is not enabled")
 		return
 	}
-	principal, relayState, err := s.saml.ConsumeACS(w, r)
+	if !s.allowPublicIP(r) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many authentication attempts")
+		return
+	}
+	expectedReqID := ""
+	if c, err := r.Cookie(s.samlReqCookieName()); err == nil {
+		expectedReqID = strings.TrimSpace(c.Value)
+	}
+	http.SetCookie(w, s.clearSAMLReqCookie())
+
+	principal, relayState, err := s.saml.ConsumeACSWithRequestID(w, r, expectedReqID)
 	if err != nil {
-		s.recordAuditAndShip(r.Context(), "anonymous", "iam.saml.login.failed", "/auth/saml/acs", err.Error())
+		s.recordAuditAndShip(r.Context(), "anonymous", "iam.saml.login.failed", "/auth/saml/acs", truncateString(err.Error(), maxAuditDetailBytes))
 		writeJSONError(w, http.StatusUnauthorized, "SAML authentication failed")
 		return
 	}
@@ -389,17 +530,21 @@ func (s *Server) handleSAMLACS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Require a present session cookie so a cross-site POST (whose SameSite=Lax
+	// cookie is omitted) cannot force-clear an authenticated user's session.
 	c, err := r.Cookie(s.sessions.CookieName())
-	if err == nil && strings.TrimSpace(c.Value) != "" {
-		sess, authErr := s.sessions.Authenticate(c.Value)
-		if authErr == nil {
-			if err := s.sessions.VerifyCSRF(sess, r.Header.Get(csrfHeaderName)); err != nil {
-				writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
-				return
-			}
-			s.sessions.Revoke(c.Value)
-			s.recordAuditAndShip(r.Context(), sess.Principal.Subject, "iam.logout", sess.SessionID, "session revoked")
+	if err != nil || strings.TrimSpace(c.Value) == "" {
+		writeJSONError(w, http.StatusUnauthorized, "no active session cookie")
+		return
+	}
+	sess, authErr := s.sessions.Authenticate(c.Value)
+	if authErr == nil {
+		if err := s.sessions.VerifyCSRF(sess, r.Header.Get(csrfHeaderName)); err != nil {
+			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
 		}
+		s.sessions.Revoke(c.Value)
+		s.recordAuditAndShip(r.Context(), sess.Principal.Subject, "iam.logout", sess.SessionID, "session revoked")
 	}
 	http.SetCookie(w, s.sessions.ClearCookie())
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
@@ -409,6 +554,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if !s.allowPublicIP(r) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many enrollment attempts")
+		return
+	}
 	var req EnrollRequest
 	if err := decodeJSONBody(w, r, &req, maxFleetJSONBodyBytes); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -418,8 +567,22 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "enrollment_token is required")
 		return
 	}
-	if strings.TrimSpace(req.Hostname) == "" {
-		writeJSONError(w, http.StatusBadRequest, "hostname is required")
+	hostname := strings.TrimSpace(req.Hostname)
+	if hostname == "" || len(hostname) > maxEnrollHostnameBytes {
+		writeJSONError(w, http.StatusBadRequest, "hostname is required and must be <= 253 bytes")
+		return
+	}
+	osName := strings.TrimSpace(req.OS)
+	arch := strings.TrimSpace(req.Arch)
+	agentVer := strings.TrimSpace(req.AgentVersion)
+	userRef := strings.TrimSpace(req.UserRef)
+	if len(osName) > maxEnrollFieldBytes || len(arch) > maxEnrollFieldBytes ||
+		len(agentVer) > maxEnrollFieldBytes || len(userRef) > maxEnrollFieldBytes {
+		writeJSONError(w, http.StatusBadRequest, "enroll metadata field exceeds maximum length")
+		return
+	}
+	if len(req.Sensors) > maxEnrollSensors {
+		writeJSONError(w, http.StatusBadRequest, "too many sensors reported")
 		return
 	}
 
@@ -429,20 +592,22 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now()
+	// Always assign DeviceID server-side (empty DeviceID -> random dev-...) so
+	// no enrollment token holder can overwrite or un-revoke an existing device.
 	dev := Device{
-		DeviceID:     strings.TrimSpace(req.DeviceID),
-		Hostname:     strings.TrimSpace(req.Hostname),
-		OS:           strings.TrimSpace(req.OS),
-		Arch:         strings.TrimSpace(req.Arch),
-		AgentVersion: strings.TrimSpace(req.AgentVersion),
-		UserRef:      strings.TrimSpace(req.UserRef),
+		DeviceID:     "",
+		Hostname:     hostname,
+		OS:           osName,
+		Arch:         arch,
+		AgentVersion: agentVer,
+		UserRef:      userRef,
 		Status:       DeviceStatusActive,
 		Sensors:      req.Sensors,
 		TokenHash:    hashDevToken,
 	}
 	enrolled, err := s.store.ConsumeEnrollmentTokenAndEnroll(r.Context(), HashToken(req.EnrollmentToken), dev, now)
 	if errors.Is(err, ErrInvalidEnrollmentToken) {
-		s.recordAuditAndShip(r.Context(), req.Hostname, "device.enroll.rejected", req.Hostname, "invalid or exhausted enrollment token")
+		s.recordAuditAndShip(r.Context(), hostname, "device.enroll.rejected", hostname, "invalid or exhausted enrollment token")
 		writeJSONError(w, http.StatusUnauthorized, "invalid or exhausted enrollment token")
 		return
 	}
@@ -513,7 +678,7 @@ func (s *Server) handleAlertIngest(w http.ResponseWriter, r *http.Request, dev D
 		return
 	}
 	if n > 0 {
-		s.emitTelemetry(r.Context(), TelemetryEvent{
+		s.emitTelemetry(TelemetryEvent{
 			Schema:    TelemetrySchemaVersion,
 			Timestamp: s.now(),
 			Category:  "alert",
@@ -540,7 +705,7 @@ func (s *Server) handleTamperIngest(w http.ResponseWriter, r *http.Request, dev 
 		return
 	}
 	if n > 0 {
-		s.emitTelemetry(r.Context(), TelemetryEvent{
+		s.emitTelemetry(TelemetryEvent{
 			Schema:    TelemetrySchemaVersion,
 			Timestamp: s.now(),
 			Category:  "tamper",
@@ -555,9 +720,16 @@ func (s *Server) handleTamperIngest(w http.ResponseWriter, r *http.Request, dev 
 	writeJSON(w, http.StatusOK, map[string]any{"recorded": n})
 }
 
-func (s *Server) checkBrokerBudget(ctx context.Context, deviceID string, now time.Time) error {
+// reserveBrokerCall atomically checks per-device and fleet-wide quotas and
+// persists the usage reservation BEFORE dispatching the upstream inference
+// call, preventing concurrent TOCTOU bursts and client-disconnect accounting drops.
+func (s *Server) reserveBrokerCall(ctx context.Context, deviceID, tier, model string, cost float64, now time.Time) error {
+	s.brokerMu.Lock()
+	defer s.brokerMu.Unlock()
+
+	dbCtx := context.WithoutCancel(ctx)
 	if s.budget.MaxDeviceCallsPerHour > 0 {
-		n, err := s.store.DeviceBrokerCallsSince(ctx, deviceID, now.Add(-1*time.Hour))
+		n, err := s.store.DeviceBrokerCallsSince(dbCtx, deviceID, now.Add(-1*time.Hour))
 		if err != nil {
 			return err
 		}
@@ -566,18 +738,24 @@ func (s *Server) checkBrokerBudget(ctx context.Context, deviceID string, now tim
 		}
 	}
 	if s.budget.MaxFleetCallsPerDay > 0 || s.budget.MaxFleetUSDPerDay > 0 {
-		sum, err := s.store.FleetBrokerUsageSince(ctx, now.Add(-24*time.Hour))
+		sum, err := s.store.FleetBrokerUsageSince(dbCtx, now.Add(-24*time.Hour))
 		if err != nil {
 			return err
 		}
 		if s.budget.MaxFleetCallsPerDay > 0 && sum.Calls >= s.budget.MaxFleetCallsPerDay {
 			return errors.New("fleet daily broker call quota exceeded")
 		}
-		if s.budget.MaxFleetUSDPerDay > 0 && sum.CostUSD >= s.budget.MaxFleetUSDPerDay {
+		if s.budget.MaxFleetUSDPerDay > 0 && sum.CostUSD+cost > s.budget.MaxFleetUSDPerDay {
 			return errors.New("fleet daily broker spend cap exceeded")
 		}
 	}
-	return nil
+	return s.store.RecordBrokerUsage(dbCtx, BrokerUsageRecord{
+		DeviceID:  deviceID,
+		Tier:      tier,
+		Model:     model,
+		CostUSD:   cost,
+		CreatedAt: now,
+	})
 }
 
 func (s *Server) handleBrokerDecide(w http.ResponseWriter, r *http.Request, dev Device) {
@@ -591,7 +769,7 @@ func (s *Server) handleBrokerDecide(w http.ResponseWriter, r *http.Request, dev 
 		return
 	}
 	now := s.now()
-	if err := s.checkBrokerBudget(r.Context(), dev.DeviceID, now); err != nil {
+	if err := s.reserveBrokerCall(r.Context(), dev.DeviceID, "guardian", "guardian-decider", estimatedGuardianCost, now); err != nil {
 		writeJSONError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
@@ -600,13 +778,6 @@ func (s *Server) handleBrokerDecide(w http.ResponseWriter, r *http.Request, dev 
 		writeJSONError(w, http.StatusBadGateway, "guardian scoring failed")
 		return
 	}
-	_ = s.store.RecordBrokerUsage(r.Context(), BrokerUsageRecord{
-		DeviceID:  dev.DeviceID,
-		Tier:      "guardian",
-		Model:     "guardian-decider",
-		CostUSD:   estimatedGuardianCost,
-		CreatedAt: now,
-	})
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -625,34 +796,28 @@ func (s *Server) handleBrokerTriage(w http.ResponseWriter, r *http.Request, dev 
 		writeJSONError(w, http.StatusBadRequest, "tier must be l2 or l3")
 		return
 	}
+	cost := estimatedL2Cost
+	if tier == "l3" {
+		cost = estimatedL3Cost
+	}
 	now := s.now()
-	if err := s.checkBrokerBudget(r.Context(), dev.DeviceID, now); err != nil {
+	if err := s.reserveBrokerCall(r.Context(), dev.DeviceID, tier, "triage-"+tier, cost, now); err != nil {
 		writeJSONError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	var (
-		rep  triage.Report
-		err  error
-		cost float64
+		rep triage.Report
+		err error
 	)
 	if tier == "l2" {
 		rep, err = s.triager.RunL2(r.Context(), req.Packet)
-		cost = estimatedL2Cost
 	} else {
 		rep, err = s.triager.RunL3(r.Context(), req.Packet, req.L2Report, req.DisagreementReason)
-		cost = estimatedL3Cost
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "triage broker failed")
 		return
 	}
-	_ = s.store.RecordBrokerUsage(r.Context(), BrokerUsageRecord{
-		DeviceID:  dev.DeviceID,
-		Tier:      tier,
-		Model:     rep.Model,
-		CostUSD:   cost,
-		CreatedAt: now,
-	})
 	writeJSON(w, http.StatusOK, rep)
 }
 
@@ -719,17 +884,23 @@ func (s *Server) handleResolveAlert(w http.ResponseWriter, r *http.Request, ic i
 		return
 	}
 	var body struct {
-		Status string `json:"status"`
+		DeviceID string `json:"device_id"`
+		Status   string `json:"status"`
 	}
 	if err := decodeJSONBody(w, r, &body, 64<<10); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	deviceID := strings.TrimSpace(body.DeviceID)
+	if deviceID == "" {
+		writeJSONError(w, http.StatusBadRequest, "device_id is required")
 		return
 	}
 	status := strings.TrimSpace(body.Status)
 	if status == "" {
 		status = "resolved"
 	}
-	err := s.store.ResolveFleetAlert(r.Context(), alertID, status, ic.Principal.Subject, s.now())
+	err := s.store.ResolveFleetAlert(r.Context(), deviceID, alertID, status, ic.Principal.Subject, s.now())
 	if errors.Is(err, ErrInvalidResolutionStatus) {
 		writeJSONError(w, http.StatusBadRequest, "invalid resolution status")
 		return
@@ -742,8 +913,13 @@ func (s *Server) handleResolveAlert(w http.ResponseWriter, r *http.Request, ic i
 		writeJSONError(w, http.StatusInternalServerError, "failed to resolve alert")
 		return
 	}
-	s.recordAuditAndShip(r.Context(), ic.Principal.Subject, "alert.resolve", alertID, "status="+status)
-	writeJSON(w, http.StatusOK, map[string]any{"alert_id": alertID, "status": status, "resolved_by": ic.Principal.Subject})
+	s.recordAuditAndShip(r.Context(), ic.Principal.Subject, "alert.resolve", deviceID+"/"+alertID, "status="+status)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":   deviceID,
+		"alert_id":    alertID,
+		"status":      status,
+		"resolved_by": ic.Principal.Subject,
+	})
 }
 
 func (s *Server) handleListTamper(w http.ResponseWriter, r *http.Request, ic iamContext) {
@@ -849,7 +1025,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 	now := s.now()
 	tok := EnrollmentToken{
 		ID:        "tok-" + hash[:12],
-		Label:     strings.TrimSpace(req.Label),
+		Label:     truncateString(strings.TrimSpace(req.Label), maxEnrollFieldBytes),
 		TokenHash: hash,
 		MaxUses:   req.MaxUses,
 		ExpiresAt: now.Add(time.Duration(req.TTLHours) * time.Hour),
@@ -1033,6 +1209,10 @@ func (s *Server) handleRevokeSubjectSessions(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) recordAuditAndShip(ctx context.Context, actor, action, target, detail string) {
 	now := s.now()
+	actor = truncateString(actor, maxAuditFieldBytes)
+	action = truncateString(action, maxAuditFieldBytes)
+	target = truncateString(target, maxAuditFieldBytes)
+	detail = truncateString(detail, maxAuditDetailBytes)
 	_ = s.store.AppendAudit(ctx, actor, action, target, detail, now)
 	if s.shipper != nil {
 		ev := TelemetryEventFromAudit(AuditEntry{
@@ -1043,17 +1223,26 @@ func (s *Server) recordAuditAndShip(ctx context.Context, actor, action, target, 
 			Detail:    detail,
 			CreatedAt: now,
 		})
-		s.emitTelemetry(ctx, ev)
+		s.emitTelemetry(ev)
 	}
 }
 
-func (s *Server) emitTelemetry(ctx context.Context, ev TelemetryEvent) {
-	if s.shipper == nil {
+func (s *Server) emitTelemetry(ev TelemetryEvent) {
+	if s.telemetryCh == nil {
 		return
 	}
-	shipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), telemetryShipTimeoutSec*time.Second)
-	defer cancel()
-	_ = s.shipper.Ship(shipCtx, []TelemetryEvent{ev})
+	select {
+	case s.telemetryCh <- ev:
+	default:
+		// Drop rather than stalling HTTP handlers if SIEM webhook is slow/down.
+	}
+}
+
+func truncateString(v string, maxLen int) string {
+	if maxLen <= 0 || len(v) <= maxLen {
+		return v
+	}
+	return v[:maxLen]
 }
 
 // --- JSON helpers ---

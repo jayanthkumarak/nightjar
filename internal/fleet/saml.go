@@ -254,13 +254,25 @@ func (p *SAMLProvider) RegisterPendingRequest(requestID string) {
 	p.pendingRequests[requestID] = now.Add(pendingRequestTTL)
 }
 
-// ConsumeACS validates a SAML HTTP-POST callback from the IdP, enforcing:
-// 1. Bounded body size (256 KiB).
-// 2. Single-use InResponseTo request tracking (unless AllowIDPInitiated is set).
-// 3. XML-DSig signature, Audience, Recipient, and time-window verification via crewjam/saml v0.6.5.
-// 4. Assertion ID replay rejection.
-// 5. Fail-closed group-to-role RBAC mapping.
+// ConsumeACS validates a SAML HTTP-POST callback from the IdP without an
+// external browser request-binding cookie. HTTP servers serving browsers should
+// prefer ConsumeACSWithRequestID to prevent SAML Login CSRF.
 func (p *SAMLProvider) ConsumeACS(w http.ResponseWriter, r *http.Request) (Principal, string, error) {
+	return p.consumeACS(w, r, "")
+}
+
+// ConsumeACSWithRequestID validates a SAML HTTP-POST callback from the IdP and
+// binds InResponseTo strictly to expectedRequestID (stored in an HttpOnly
+// browser cookie issued during GET /auth/saml/login), preventing SAML Login CSRF.
+func (p *SAMLProvider) ConsumeACSWithRequestID(w http.ResponseWriter, r *http.Request, expectedRequestID string) (Principal, string, error) {
+	expectedRequestID = strings.TrimSpace(expectedRequestID)
+	if !p.allowIDPInitiated && expectedRequestID == "" {
+		return Principal{}, "/", ErrInvalidRequestID
+	}
+	return p.consumeACS(w, r, expectedRequestID)
+}
+
+func (p *SAMLProvider) consumeACS(w http.ResponseWriter, r *http.Request, expectedRequestID string) (Principal, string, error) {
 	if r.Method != http.MethodPost {
 		return Principal{}, "/", errors.New("saml acs requires POST")
 	}
@@ -271,7 +283,14 @@ func (p *SAMLProvider) ConsumeACS(w http.ResponseWriter, r *http.Request) (Princ
 	relayState := ValidateRelayState(r.PostForm.Get("RelayState"))
 
 	now := p.now().UTC()
-	possibleIDs := p.snapshotPendingIDs(now)
+	var possibleIDs []string
+	if expectedRequestID != "" {
+		if p.hasPendingID(expectedRequestID, now) {
+			possibleIDs = []string{expectedRequestID}
+		}
+	} else {
+		possibleIDs = p.snapshotPendingIDs(now)
+	}
 	if !p.allowIDPInitiated && len(possibleIDs) == 0 {
 		return Principal{}, relayState, ErrInvalidRequestID
 	}
@@ -287,6 +306,9 @@ func (p *SAMLProvider) ConsumeACS(w http.ResponseWriter, r *http.Request) (Princ
 	// Consume the matching pending request ID so it cannot be reused.
 	if !p.allowIDPInitiated {
 		inRespTo := extractInResponseTo(assertion)
+		if expectedRequestID != "" && inRespTo != expectedRequestID {
+			return Principal{}, relayState, ErrInvalidRequestID
+		}
 		if !p.consumePendingID(inRespTo, now) {
 			return Principal{}, relayState, ErrInvalidRequestID
 		}
@@ -347,6 +369,17 @@ func (p *SAMLProvider) mapRole(groups []string) string {
 		return RoleAnalyst
 	}
 	return ""
+}
+
+func (p *SAMLProvider) hasPendingID(id string, now time.Time) bool {
+	if id == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prunePendingLocked(now)
+	exp, ok := p.pendingRequests[id]
+	return ok && !now.After(exp)
 }
 
 func (p *SAMLProvider) snapshotPendingIDs(now time.Time) []string {
